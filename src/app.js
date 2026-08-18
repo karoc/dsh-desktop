@@ -24,37 +24,98 @@ function setState(text, failed = false) {
   openDataBtn.hidden = !failed;
 }
 
-// ── 片尾字幕滚动（丝滑，无补偿逻辑）──
-// 内容块从视口顶部开始（.credits top:0），rAF 每帧 translateY 上移；
-// 行滚出视口顶自然被裁剪（不移除、不补偿——避免 offset 漂移）。
-// 内容全部滚出视口或超过 MAX_ROWS 时「换幕」：清空回到顶部重滚。
-// 追加快时内容在视口下方积累、持续滚入，绝不会"只看到一行就空"。
-const MAX_ROWS = 100;
-const SCROLL_SPEED = 28; // px/s
+// ── 5 行替换 + 光辉扫过（demo-K 效果）────────────────────
+// 固定 5 行：新行直接替换到顶部，最旧一行移除（直接模式，无动画）。
+// 光辉从视口下方向上扫过，扫出顶部后按当前停止时间休息，再扫下一次。
+// 安装期间：以停止时间为步进节奏——速度 200→999 分 9 次递增、停止
+// 700→20ms 分 9 次递减，第 9 次同到顶点 → 停止扫描、所有行全部点亮。
+const MAX_ROWS = 5;
+const GLOW_RADIUS = 40;
+const GLOW_BASE = 0.28;
+const RAMP_COUNT = 9;
 const creditsViewport = document.querySelector('.credits-viewport');
-let offset = 0;
-let lastTs = 0;
-let rafId = null;
+const REDUCED_MOTION = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+let rows = [];
+let scanPos = null, restUntil = 0, lastTs = 0, rafId = null;
+let allLit = false, installActive = false;
+let GLOW_SPEED = 200, REST_MS = 700, step = 0;
 
-function ensureScrolling() {
-  if (rafId !== null) return;
-  lastTs = 0;
-  rafId = requestAnimationFrame(tick);
+function lightRow(el) {
+  el.style.opacity = '1';
+  el.style.textShadow = '0 0 12px rgba(120,200,255,0.9), 0 0 28px rgba(31,111,235,0.6)';
 }
 
-function tick(ts) {
+function lightAll() {
+  allLit = true;
+  rows.forEach(lightRow);
+}
+
+// 以停止时间为步进节奏：每次扫完才推进一次（9 次后到顶点并全部点亮）
+function advanceStep() {
+  step++;
+  if (step >= RAMP_COUNT) {
+    GLOW_SPEED = 999; REST_MS = 20;
+    stopSweep();
+    lightAll();
+    return;
+  }
+  GLOW_SPEED = Math.min(999, Math.round(200 + (799 / RAMP_COUNT) * step));
+  REST_MS = Math.max(20, Math.round(700 - (680 / RAMP_COUNT) * step));
+}
+
+function scanTick(ts) {
+  if (allLit) { rafId = null; return; }
   if (!lastTs) lastTs = ts;
   const dt = Math.min((ts - lastTs) / 1000, 0.1);
   lastTs = ts;
-  offset -= SCROLL_SPEED * dt;
-  const contentH = creditsEl.scrollHeight;
-  const viewH = creditsViewport.clientHeight;
-  if (contentH > 0 && offset <= -(contentH + viewH)) {
-    creditsEl.textContent = ''; // 全部滚出 → 换幕：清空回到顶部
-    offset = 0;
+  const VH = creditsViewport.clientHeight;
+  if (scanPos === null) {
+    if (ts >= restUntil) scanPos = VH + 40;   // 休息结束，从视口下方重新起扫（向上）
+  } else {
+    scanPos -= GLOW_SPEED * dt;               // 向上移动
+    if (scanPos < -40) {
+      scanPos = null;
+      restUntil = ts + REST_MS;               // 按当前停止时间休息
+      if (installActive) {
+        advanceStep();                        // 安装期间：扫完即推进
+        if (allLit) return;                   // 顶点：lightAll 已点亮全部 → 不再渲染/调度
+      }
+    }
   }
-  creditsEl.style.transform = `translateY(${offset}px)`;
-  rafId = requestAnimationFrame(tick);
+  rows.forEach((el, i) => {
+    const y = i * 26 + 13;
+    let lit = GLOW_BASE;
+    if (scanPos !== null) {
+      const d = Math.abs(y - scanPos);
+      if (d < GLOW_RADIUS) lit = Math.max(GLOW_BASE, 1 - Math.pow(d / GLOW_RADIUS, 1.6));
+    }
+    const glow = 10 + 30 * lit;
+    el.style.textShadow = `0 0 ${glow.toFixed(1)}px rgba(120,200,255,0.9)`;
+    el.style.opacity = (0.22 + 0.78 * lit).toFixed(3);
+  });
+  rafId = requestAnimationFrame(scanTick);
+}
+
+function startSweep() {
+  if (REDUCED_MOTION || allLit || rafId !== null) return;
+  lastTs = 0;
+  rafId = requestAnimationFrame(scanTick);
+}
+
+function stopSweep() {
+  if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+}
+
+// 安装开始时归零：光辉重新从 200/700 起步
+function resetSweep() {
+  stopSweep();
+  allLit = false;
+  step = 0;
+  GLOW_SPEED = 200;
+  REST_MS = 700;
+  scanPos = null;
+  restUntil = 0;
+  lastTs = 0;
 }
 
 function appendLog(line) {
@@ -62,15 +123,14 @@ function appendLog(line) {
   el.className = 'credit-line';
   el.textContent = line;
   el.title = line; // 长内容 ellipsis 截断，悬停看全文
-  creditsEl.appendChild(el);
-  if (creditsEl.children.length > MAX_ROWS) {
-    // 缓冲上限：清掉最旧的一半，回到顶部重滚（保持滚动体验）
-    while (creditsEl.children.length > MAX_ROWS / 2) {
-      creditsEl.removeChild(creditsEl.firstElementChild);
-    }
-    offset = 0;
+  creditsEl.insertBefore(el, creditsEl.firstChild); // 新行直接替换到顶部
+  rows.unshift(el);
+  while (rows.length > MAX_ROWS) {
+    const old = rows.pop();
+    if (old.parentNode) old.parentNode.removeChild(old);
   }
-  ensureScrolling();
+  if (allLit) { lightRow(el); return; }
+  if (installActive) startSweep(); // 仅安装期间跑光辉扫动
 }
 
 // ── 卡住 / 失败处理 ──────────────────────────────────────
@@ -113,6 +173,8 @@ if (tauri && tauri.event) {
     clearTimeout(launchStallTimer);
     clearTimeout(installStallTimer);
     installProgress.hidden = true;
+    installActive = false;
+    stopSweep();
     showActionable('dsh 服务已退出。', '完整日志见数据目录里的 manager.log');
   });
 
@@ -124,6 +186,8 @@ if (tauri && tauri.event) {
       installStartAt = Date.now();
       retryBtn.hidden = false; // 安装中也可重试（中断当前安装，备份不丢插件）
       setState(`正在安装 dsh ${p.version || ''}…`);
+      installActive = true;
+      resetSweep(); // 新一轮安装：光辉重新从 200/700 起步
       clearTimeout(installStallTimer);
       installStallTimer = setTimeout(() => {
         setState('安装仍在进行 — 若长时间无进展，可点击「重试」中断后重新安装');
@@ -137,9 +201,15 @@ if (tauri && tauri.event) {
       clearTimeout(installStallTimer);
       retryBtn.hidden = true;
       setState('安装完成，正在启动服务…');
+      installActive = false;
+      if (!allLit) lightAll(); // 安装完成 → 所有数据全部点亮
     } else if (p.phase === 'error') {
       installProgress.hidden = true;
       clearTimeout(installStallTimer);
+      installActive = false;
+      stopSweep();
+      allLit = false;
+      rows.forEach((el) => { el.style.opacity = ''; el.style.textShadow = ''; }); // 回到基础样式
       const msg = String(p.error || '');
       let hint = '';
       if (/registry|网络|timeout|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|超时|ESOCKET/i.test(msg)) {
@@ -165,7 +235,9 @@ retryBtn.addEventListener('click', async () => {
   setState('正在重启 dsh 服务…');
   installProgress.hidden = true;
   creditsEl.textContent = '';
-  offset = 0; // 重置滚动起点
+  rows = [];
+  installActive = false;
+  resetSweep(); // 重置光辉状态
   try {
     await tauri.core.invoke('restart_server');
   } catch (err) {

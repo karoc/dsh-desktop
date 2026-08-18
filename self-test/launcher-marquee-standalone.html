@@ -1,0 +1,807 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Launcher Marquee 集成自测（真实 app.js + styles.css）</title>
+    <style>
+:root {
+  color-scheme: dark;
+  --bg: #0d1117;
+  --card: #161b22;
+  --border: #30363d;
+  --fg: #e6edf3;
+  --muted: #8b949e;
+  --accent: #1f6feb;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+
+.shell {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 30px;
+  padding: 24px;
+}
+
+/* 顶部信息区：无框，直接浮在深色背景上 */
+.hero {
+  text-align: center;
+}
+
+.logo {
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 12px;
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.logo img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+h1 { font-size: 18px; margin: 0 0 8px; }
+
+.state { color: var(--muted); font-size: 14px; min-height: 1.4em; margin: 8px 0 18px; }
+
+.spinner {
+  width: 28px;
+  height: 28px;
+  margin: 0 auto;
+  border: 3px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* ── 5 行替换 + 光辉扫过（demo-K 效果）─────────────────────
+   无边框 / 无背景 / 无滚动条 / 无遮罩：日志浮在深色背景上，
+   固定 5 行，新行从顶部直接替换，光辉从下向上扫过。 */
+.credits-viewport {
+  position: relative;
+  width: min(760px, 90vw);
+  height: calc(5 * 26px);
+  overflow: hidden;
+}
+
+.credits {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  text-align: center;
+  font-size: 13px;
+  line-height: 26px;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.credit-line {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: text-shadow 0.5s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .credits {
+    top: 0; /* 静态：内容直接可见，不滚动 */
+  }
+}
+
+button {
+  margin-top: 14px;
+  margin-right: 6px;
+  padding: 8px 20px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+button.secondary {
+  background: transparent;
+  color: var(--muted);
+  border-color: var(--border);
+}
+
+/* 安装/更新进度：流动条纹表达"推进中"，不承诺确定性百分比；
+   配合状态文字的秒数心跳，让用户能区分"正在下载"与"卡死"。 */
+.install-progress {
+  width: 240px;
+  height: 6px;
+  margin: 14px auto 0;
+  border-radius: 3px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.install-progress-bar {
+  width: 100%;
+  height: 100%;
+  background: linear-gradient(90deg,
+    var(--accent) 0%, #58a6ff 25%, var(--accent) 50%, #58a6ff 75%, var(--accent) 100%);
+  background-size: 200% 100%;
+  animation: install-slide 1.4s linear infinite;
+}
+
+@keyframes install-slide {
+  from { background-position: 200% 0; }
+  to   { background-position: 0 0; }
+}
+
+/* ── 设置入口按钮（启动视图右上角） ──────────────────────── */
+.settings-btn {
+  position: fixed;
+  top: 12px;
+  right: 14px;
+  z-index: 20;
+  width: 34px;
+  height: 34px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.settings-btn:hover {
+  color: var(--fg);
+  border-color: var(--muted);
+}
+
+/* ── 设置视图（代理配置） ────────────────────────────────── */
+.settings {
+  height: 100%;
+  overflow-y: auto;
+  background: var(--bg);
+  padding: 20px 24px 32px;
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+.settings-head h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.settings-head button { margin: 0; }
+
+.settings-body { display: flex; flex-direction: column; gap: 18px; }
+
+.set-group {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+
+.set-group h3 { margin: 0 0 10px; font-size: 14px; }
+.set-group h4 { margin: 12px 0 6px; font-size: 13px; color: var(--muted); font-weight: 600; }
+
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.row.check { cursor: pointer; }
+
+.row input[type="text"],
+.row input[type="password"],
+.row input[type="number"] {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13px;
+}
+
+.row input[type="number"] { flex: 0 0 110px; }
+
+.row input:focus { outline: none; border-color: var(--accent); }
+
+.host-list { display: flex; flex-direction: column; gap: 6px; }
+
+.host-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+  color: var(--fg);
+  word-break: break-all;
+}
+
+.host-check input { accent-color: var(--accent); }
+
+.muted { color: var(--muted); }
+.muted.small { font-size: 12px; margin: 2px 0 0; }
+.row.actions { margin-top: 2px; align-items: center; }
+
+/* dsh 就绪提示（设置视图中不自动跳转，改用手动返回） */
+.ready-banner {
+  position: fixed;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  margin: 0;
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.ready-banner a { color: var(--accent); cursor: pointer; }
+
+</style>
+    <style>
+      /* 测试页自身的控制面板，不影响被测试的启动器样式 */
+      #tester {
+        position: fixed;
+        top: 12px;
+        left: 14px;
+        z-index: 50;
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        max-width: 560px;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: rgba(13, 17, 23, 0.92);
+        font-size: 12px;
+        color: var(--muted);
+      }
+      #tester button {
+        margin: 0;
+        padding: 4px 10px;
+        font-size: 12px;
+        border-radius: 6px;
+      }
+      #tester button.ghost { background: transparent; color: var(--muted); border-color: var(--border); }
+      #tester .note { width: 100%; margin: 0; }
+    </style>
+  </head>
+  <body>
+    <!-- 控制面板（仅测试用） -->
+    <div id="tester">
+      <button id="tStart" class="ghost">模拟安装开始</button>
+      <button id="tLine" class="ghost">+ 一行</button>
+      <button id="tDone" class="ghost">安装完成(done)</button>
+      <button id="tErr" class="ghost">安装失败(error)</button>
+      <button id="tAuto">▶ 自动演示</button>
+      <p class="note">这个页面加载真实的 <code>src/app.js</code> + <code>src/styles.css</code>，用 mock 的 Tauri 事件驱动：安装开始 → 每 300ms 一行 → 完成。光辉 9 次递增 → 全部点亮。</p>
+    </div>
+
+    <button id="settingsBtn" class="settings-btn" title="代理设置" aria-label="代理设置">⚙</button>
+
+    <!-- 与 index.html 相同的启动视图 -->
+    <main class="shell" id="launchView">
+      <div class="hero">
+        <div class="logo" aria-hidden="true"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" width="64" height="64" alt="" draggable="false"></div>
+        <h1>DeepSeek Harness</h1>
+        <p class="state" id="state">正在启动 dsh 服务…</p>
+        <div class="spinner" id="spinner" aria-hidden="true"></div>
+        <div class="install-progress" id="installProgress" hidden aria-hidden="true">
+          <div class="install-progress-bar"></div>
+        </div>
+        <button id="retry" hidden>重试</button>
+        <button id="opendata" class="secondary" hidden>打开数据目录（看 manager.log）</button>
+      </div>
+      <div class="credits-viewport">
+        <div class="credits" id="credits" aria-live="polite"></div>
+      </div>
+      <p class="ready-banner" id="readyBanner" hidden>dsh 已就绪 — <a href="#" id="readyBack">点此返回</a></p>
+    </main>
+
+    <!-- 设置视图（app.js 引用了这些元素，必须存在） -->
+    <section class="settings" id="settingsView" hidden>
+      <header class="settings-head">
+        <h2>代理设置</h2>
+        <button id="settingsClose" class="secondary">← 返回</button>
+      </header>
+      <div class="settings-body">
+        <section class="set-group">
+          <h3>上游代理（可选）</h3>
+          <label class="row check"><input type="checkbox" id="proxyEnabled" /> 启用上游代理</label>
+          <div class="row"><input id="proxyHost" placeholder="代理主机" autocomplete="off" spellcheck="false" /></div>
+          <div class="row"><input id="proxyPort" placeholder="端口" type="number" min="1" max="65535" /></div>
+          <div class="row"><input id="proxyUser" placeholder="用户名（可选）" autocomplete="off" spellcheck="false" /></div>
+          <div class="row"><input id="proxyPass" placeholder="密码（可选）" type="password" autocomplete="new-password" /></div>
+        </section>
+        <section class="set-group">
+          <h3>走代理的主机</h3>
+          <div class="host-list" id="providerHosts"></div>
+          <div class="host-list" id="otherHosts"></div>
+        </section>
+        <div class="row actions">
+          <button id="saveProxy" class="primary">保存</button>
+          <span class="muted" id="saveStatus"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- mock Tauri：必须在 app.js 之前定义 -->
+    <script>
+      window.__TAURI__ = {
+        event: {
+          listen(name, handler) {
+            (window.__dshEvents = window.__dshEvents || {})[name] =
+              (window.__dshEvents[name] || []).concat([handler]);
+          },
+        },
+        core: { invoke: async (cmd) => { console.log('[mock invoke]', cmd); return {}; } },
+      };
+      window.dshEmit = (name, payload) => {
+        for (const h of window.__dshEvents[name] || []) h({ payload });
+      };
+    </script>
+
+    <!-- 被测的真实启动器代码 -->
+    <script>
+// DSH Desktop launcher page (local, tauri://localhost).
+// Two views: 'launch' (wait for the dsh web loopback URL, then navigate) and
+// 'settings' (proxy config panel; opened via the tray "代理设置…" or ⚙).
+const VIEW = new URLSearchParams(window.location.search).get('view') || 'launch';
+const tauri = globalThis.__TAURI__;
+
+const stateEl = document.getElementById('state');
+const creditsEl = document.getElementById('credits');
+const retryBtn = document.getElementById('retry');
+const openDataBtn = document.getElementById('opendata');
+const spinner = document.getElementById('spinner');
+const installProgress = document.getElementById('installProgress');
+const launchView = document.getElementById('launchView');
+const settingsView = document.getElementById('settingsView');
+const settingsBtn = document.getElementById('settingsBtn');
+const readyBanner = document.getElementById('readyBanner');
+const readyBack = document.getElementById('readyBack');
+
+function setState(text, failed = false) {
+  stateEl.textContent = text;
+  stateEl.style.color = failed ? '#f85149' : '';
+  spinner.hidden = failed;
+  retryBtn.hidden = !failed;
+  openDataBtn.hidden = !failed;
+}
+
+// ── 5 行替换 + 光辉扫过（demo-K 效果）────────────────────
+// 固定 5 行：新行直接替换到顶部，最旧一行移除（直接模式，无动画）。
+// 光辉从视口下方向上扫过，扫出顶部后按当前停止时间休息，再扫下一次。
+// 安装期间：以停止时间为步进节奏——速度 200→999 分 9 次递增、停止
+// 700→20ms 分 9 次递减，第 9 次同到顶点 → 停止扫描、所有行全部点亮。
+const MAX_ROWS = 5;
+const GLOW_RADIUS = 40;
+const GLOW_BASE = 0.28;
+const RAMP_COUNT = 9;
+const creditsViewport = document.querySelector('.credits-viewport');
+const REDUCED_MOTION = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+let rows = [];
+let scanPos = null, restUntil = 0, lastTs = 0, rafId = null;
+let allLit = false, installActive = false;
+let GLOW_SPEED = 200, REST_MS = 700, step = 0;
+
+function lightRow(el) {
+  el.style.opacity = '1';
+  el.style.textShadow = '0 0 12px rgba(120,200,255,0.9), 0 0 28px rgba(31,111,235,0.6)';
+}
+
+function lightAll() {
+  allLit = true;
+  rows.forEach(lightRow);
+}
+
+// 以停止时间为步进节奏：每次扫完才推进一次（9 次后到顶点并全部点亮）
+function advanceStep() {
+  step++;
+  if (step >= RAMP_COUNT) {
+    GLOW_SPEED = 999; REST_MS = 20;
+    stopSweep();
+    lightAll();
+    return;
+  }
+  GLOW_SPEED = Math.min(999, Math.round(200 + (799 / RAMP_COUNT) * step));
+  REST_MS = Math.max(20, Math.round(700 - (680 / RAMP_COUNT) * step));
+}
+
+function scanTick(ts) {
+  if (allLit) { rafId = null; return; }
+  if (!lastTs) lastTs = ts;
+  const dt = Math.min((ts - lastTs) / 1000, 0.1);
+  lastTs = ts;
+  const VH = creditsViewport.clientHeight;
+  if (scanPos === null) {
+    if (ts >= restUntil) scanPos = VH + 40;   // 休息结束，从视口下方重新起扫（向上）
+  } else {
+    scanPos -= GLOW_SPEED * dt;               // 向上移动
+    if (scanPos < -40) {
+      scanPos = null;
+      restUntil = ts + REST_MS;               // 按当前停止时间休息
+      if (installActive) {
+        advanceStep();                        // 安装期间：扫完即推进
+        if (allLit) return;                   // 顶点：lightAll 已点亮全部 → 不再渲染/调度
+      }
+    }
+  }
+  rows.forEach((el, i) => {
+    const y = i * 26 + 13;
+    let lit = GLOW_BASE;
+    if (scanPos !== null) {
+      const d = Math.abs(y - scanPos);
+      if (d < GLOW_RADIUS) lit = Math.max(GLOW_BASE, 1 - Math.pow(d / GLOW_RADIUS, 1.6));
+    }
+    const glow = 10 + 30 * lit;
+    el.style.textShadow = `0 0 ${glow.toFixed(1)}px rgba(120,200,255,0.9)`;
+    el.style.opacity = (0.22 + 0.78 * lit).toFixed(3);
+  });
+  rafId = requestAnimationFrame(scanTick);
+}
+
+function startSweep() {
+  if (REDUCED_MOTION || allLit || rafId !== null) return;
+  lastTs = 0;
+  rafId = requestAnimationFrame(scanTick);
+}
+
+function stopSweep() {
+  if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+}
+
+// 安装开始时归零：光辉重新从 200/700 起步
+function resetSweep() {
+  stopSweep();
+  allLit = false;
+  step = 0;
+  GLOW_SPEED = 200;
+  REST_MS = 700;
+  scanPos = null;
+  restUntil = 0;
+  lastTs = 0;
+}
+
+function appendLog(line) {
+  const el = document.createElement('div');
+  el.className = 'credit-line';
+  el.textContent = line;
+  el.title = line; // 长内容 ellipsis 截断，悬停看全文
+  creditsEl.insertBefore(el, creditsEl.firstChild); // 新行直接替换到顶部
+  rows.unshift(el);
+  while (rows.length > MAX_ROWS) {
+    const old = rows.pop();
+    if (old.parentNode) old.parentNode.removeChild(old);
+  }
+  if (allLit) { lightRow(el); return; }
+  if (installActive) startSweep(); // 仅安装期间跑光辉扫动
+}
+
+// ── 卡住 / 失败处理 ──────────────────────────────────────
+// 安装 30 秒无进展 → 提示可重试（中断当前安装，备份机制保证插件不丢）；
+// 启动 60 秒无 URL 且无安装进行 → 提示可能卡住，可重试或看日志。
+const INSTALL_STALL_MS = 30000;
+const LAUNCH_STALL_MS = 60000;
+let installStartAt = 0;
+let installStallTimer = null;
+let launchStallTimer = null;
+let gotUrl = false;
+
+function showActionable(stateText, helpText) {
+  setState(stateText, true); // 红字 + 显示重试/打开数据目录
+  if (helpText) appendLog(helpText);
+}
+
+if (tauri && tauri.event) {
+  tauri.event.listen('server-url', (ev) => {
+    const url = ev.payload;
+    if (typeof url !== 'string' || !/^https?:\/\//.test(url)) return;
+    gotUrl = true;
+    if (VIEW === 'settings') {
+      // Settings view: never auto-navigate away; just tell the user it's ready.
+      readyBanner.hidden = false;
+      return;
+    }
+    clearTimeout(launchStallTimer);
+    setState('dsh 已就绪，正在打开界面…');
+    window.location.href = url;
+  });
+
+  tauri.event.listen('server-log', (ev) => {
+    if (typeof ev.payload === 'string') {
+      appendLog(ev.payload);
+    }
+  });
+
+  tauri.event.listen('server-down', () => {
+    clearTimeout(launchStallTimer);
+    clearTimeout(installStallTimer);
+    installProgress.hidden = true;
+    installActive = false;
+    stopSweep();
+    showActionable('dsh 服务已退出。', '完整日志见数据目录里的 manager.log');
+  });
+
+  // 安装/更新 dsh 的进度反馈：阶段事件 + 秒数心跳 + 卡住处理。
+  tauri.event.listen('install-status', (ev) => {
+    const p = ev.payload || {};
+    if (p.phase === 'start') {
+      installProgress.hidden = false;
+      installStartAt = Date.now();
+      retryBtn.hidden = false; // 安装中也可重试（中断当前安装，备份不丢插件）
+      setState(`正在安装 dsh ${p.version || ''}…`);
+      installActive = true;
+      resetSweep(); // 新一轮安装：光辉重新从 200/700 起步
+      clearTimeout(installStallTimer);
+      installStallTimer = setTimeout(() => {
+        setState('安装仍在进行 — 若长时间无进展，可点击「重试」中断后重新安装');
+      }, INSTALL_STALL_MS);
+    } else if (p.phase === 'running') {
+      installProgress.hidden = false;
+      retryBtn.hidden = false;
+      setState(`正在安装 dsh… 已进行 ${p.seconds || 0} 秒`);
+    } else if (p.phase === 'done') {
+      installProgress.hidden = true;
+      clearTimeout(installStallTimer);
+      retryBtn.hidden = true;
+      setState('安装完成，正在启动服务…');
+      installActive = false;
+      if (!allLit) lightAll(); // 安装完成 → 所有数据全部点亮
+    } else if (p.phase === 'error') {
+      installProgress.hidden = true;
+      clearTimeout(installStallTimer);
+      installActive = false;
+      stopSweep();
+      allLit = false;
+      rows.forEach((el) => { el.style.opacity = ''; el.style.textShadow = ''; }); // 回到基础样式
+      const msg = String(p.error || '');
+      let hint = '';
+      if (/registry|网络|timeout|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|超时|ESOCKET/i.test(msg)) {
+        hint = '疑似网络问题：可设置镜像源加速后重试（环境变量 DSH_DESKTOP_REGISTRY=https://registry.npmmirror.com），或检查网络后重试。';
+      } else {
+        hint = '可点击「重试」重新安装，或打开数据目录查看完整日志。';
+      }
+      showActionable(`安装失败：${msg || '未知错误'}`, hint);
+    }
+  });
+
+  // 启动卡住检测：60 秒内既没等到 URL、也没有安装在进行 → 提示可操作。
+  launchStallTimer = setTimeout(() => {
+    if (!gotUrl && installProgress.hidden) {
+      showActionable('启动似乎卡住了。', '可点击「重试」重启服务，或打开数据目录查看 manager.log。');
+    }
+  }, LAUNCH_STALL_MS);
+} else {
+  setState('Tauri IPC 不可用，无法启动服务。', true);
+}
+
+retryBtn.addEventListener('click', async () => {
+  setState('正在重启 dsh 服务…');
+  installProgress.hidden = true;
+  creditsEl.textContent = '';
+  rows = [];
+  installActive = false;
+  resetSweep(); // 重置光辉状态
+  try {
+    await tauri.core.invoke('restart_server');
+  } catch (err) {
+    setState('重启失败：' + String(err), true);
+  }
+});
+
+openDataBtn.addEventListener('click', async () => {
+  try {
+    await tauri.core.invoke('open_data_dir');
+  } catch (err) {
+    appendLog('打开数据目录失败：' + String(err));
+  }
+});
+
+// ── 视图切换 ──────────────────────────────────────────────
+function openSettings() {
+  const u = new URL(window.location.href);
+  u.searchParams.set('view', 'settings');
+  window.location.href = u.toString();
+}
+
+function closeSettings() {
+  const u = new URL(window.location.href);
+  u.searchParams.delete('view');
+  window.location.href = u.toString();
+}
+
+settingsBtn.addEventListener('click', openSettings);
+document.getElementById('settingsClose').addEventListener('click', () => {
+  // 回到 dsh（若有）或启动视图；由壳导航，避免页面自己猜 URL。
+  tauri.core.invoke('back_to_dsh').catch(() => closeSettings());
+});
+readyBack.addEventListener('click', (e) => {
+  e.preventDefault();
+  tauri.core.invoke('back_to_dsh').catch(() => closeSettings());
+});
+
+// ── 设置视图：代理配置 ────────────────────────────────────
+const proxyEnabled = document.getElementById('proxyEnabled');
+const proxyHost = document.getElementById('proxyHost');
+const proxyPort = document.getElementById('proxyPort');
+const proxyUser = document.getElementById('proxyUser');
+const proxyPass = document.getElementById('proxyPass');
+const providerHostsEl = document.getElementById('providerHosts');
+const otherHostsEl = document.getElementById('otherHosts');
+const saveStatus = document.getElementById('saveStatus');
+const saveProxyBtn = document.getElementById('saveProxy');
+
+function hostCheckbox(host, label, checked, onChange) {
+  const wrap = document.createElement('label');
+  wrap.className = 'host-check';
+  wrap.dataset.host = host; // 保存时读 data-host，标签可展示人类可读名
+  const cb = document.createElement('input');
+  cb.type = 'checkbox';
+  cb.checked = checked;
+  cb.addEventListener('change', onChange);
+  const span = document.createElement('span');
+  span.textContent = label;
+  wrap.append(cb, span);
+  return wrap;
+}
+
+function renderHostGroup(el, entries, proxied, onChange, emptyText) {
+  el.textContent = '';
+  if (!entries.length) {
+    const p = document.createElement('p');
+    p.className = 'muted small';
+    p.textContent = emptyText;
+    el.appendChild(p);
+    return;
+  }
+  for (const e of entries) {
+    el.appendChild(hostCheckbox(e.host, e.label, proxied.includes(e.host), onChange));
+  }
+}
+
+async function loadSettings() {
+  saveStatus.textContent = '';
+  try {
+    const cfg = await tauri.core.invoke('get_proxy_config');
+    const up = cfg.upstream || {};
+    proxyEnabled.checked = !!up.enabled;
+    proxyHost.value = up.host || '';
+    proxyPort.value = up.port ? String(up.port) : '';
+    proxyUser.value = up.username || '';
+    proxyPass.value = up.password || '';
+
+    const proxied = new Set(cfg.proxiedHosts || []);
+    // 模型提供方：settings.yaml 读到的 [{name, host}]，标签显示名字 + 主机。
+    const providers = (cfg.providers || []).map((p) => ({
+      label: p.name ? `${p.name}（${p.host}）` : p.host,
+      host: p.host,
+    }));
+    // 其它已观测主机：knownHosts（持久化）+ hosts（本次运行观测），去重、剔除提供方。
+    const providerHosts = new Set(providers.map((p) => p.host));
+    const seen = new Map();
+    for (const h of [...(cfg.knownHosts || []), ...(cfg.hosts || [])]) {
+      if (!providerHosts.has(h)) seen.set(h, h);
+    }
+    const others = [...seen.keys()].sort().map((h) => ({ label: h, host: h }));
+    const onChange = () => {
+      // 实时勾选 → 收集已选主机（仅前端状态，保存时提交）
+      saveStatus.textContent = '';
+    };
+    renderHostGroup(providerHostsEl, providers, [...proxied], onChange, '尚未读取到模型提供方（在 dsh 设置里配置模型后会自动出现）');
+    renderHostGroup(otherHostsEl, others, [...proxied], onChange, '暂无（dsh 访问过外部主机后会自动出现，含 registry.npmjs.org 等安装流量）');
+  } catch (err) {
+    saveStatus.textContent = '读取失败：' + String(err);
+  }
+}
+
+function collectProxiedHosts() {
+  const hosts = [];
+  for (const el of [providerHostsEl, otherHostsEl]) {
+    for (const input of el.querySelectorAll('.host-check input:checked')) {
+      const host = input.closest('.host-check').dataset.host;
+      if (host) hosts.push(host);
+    }
+  }
+  return hosts;
+}
+
+saveProxyBtn.addEventListener('click', async () => {
+  saveStatus.textContent = '保存中…';
+  const upstream = {
+    enabled: proxyEnabled.checked,
+    host: proxyHost.value.trim(),
+    port: Number(proxyPort.value) || 0,
+    username: proxyUser.value.trim(),
+    password: proxyPass.value,
+  };
+  try {
+    await tauri.core.invoke('set_proxy_config', {
+      upstream,
+      proxiedHosts: collectProxiedHosts(),
+    });
+    saveStatus.textContent = '✓ 已保存，立即生效（无需重启）';
+    setTimeout(() => { saveStatus.textContent = ''; }, 4000);
+  } catch (err) {
+    saveStatus.textContent = '保存失败：' + String(err);
+  }
+});
+
+// ── 视图初始化 ────────────────────────────────────────────
+if (VIEW === 'settings') {
+  launchView.hidden = true;
+  settingsView.hidden = false;
+  settingsBtn.hidden = true;
+  loadSettings();
+}
+
+</script>
+
+    <!-- 模拟器 -->
+    <script>
+      const PKGS = ['koffi', 'node-pty', 'typescript', 'chokidar', 'axios', 'react', 'lodash', 'semver', 'tar', 'glob', 'uuid', 'yaml', 'typescript', '@babel/core', 'use-sync-external-store'];
+      let n = 0, autoTimer = null;
+      function addLine() {
+        dshEmit('server-log', '⬇ 下载 ' + PKGS[n % PKGS.length] + '@1.2.' + (n % 10));
+        n++;
+      }
+      function autoDemo() {
+        if (autoTimer) clearInterval(autoTimer);
+        n = 0;
+        dshEmit('install-status', { phase: 'start', version: '0.2.1' });
+        autoTimer = setInterval(() => {
+          addLine();
+          if (n >= 40) {
+            clearInterval(autoTimer);
+            setTimeout(() => dshEmit('install-status', { phase: 'done' }), 800);
+          }
+        }, 300);
+      }
+      document.getElementById('tStart').addEventListener('click', () => { n = 0; dshEmit('install-status', { phase: 'start', version: '0.2.1' }); });
+      document.getElementById('tLine').addEventListener('click', addLine);
+      document.getElementById('tDone').addEventListener('click', () => dshEmit('install-status', { phase: 'done' }));
+      document.getElementById('tErr').addEventListener('click', () => dshEmit('install-status', { phase: 'error', error: 'ESOCKET timeout registry.npmjs.org' }));
+      document.getElementById('tAuto').addEventListener('click', autoDemo);
+      // 打开即自动演示
+      autoDemo();
+    </script>
+  </body>
+</html>
