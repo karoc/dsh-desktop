@@ -36,6 +36,7 @@ import {
   decidePatienceExtension, decideWatchdogRestart, PRE_DUMP_PATIENCE_MS, STARTUP_MUTE_MS,
   STALL_BUSY_CEILING_MS, STALL_PROBE_TIMEOUT_MS, STALL_SAMPLE_MS, WATCHDOG_TICK_MS,
 } from './lib/watchdog-policy.mjs'
+import { classifyInstallError, errorText } from './lib/install-error.mjs'
 
 const PACKAGE = '@deepseek-ai/dsh'
 
@@ -263,6 +264,12 @@ function npmLineToDisplay(raw) {
  * @param {{cwd?: string, timeoutMs?: number, stream?: boolean,
  *          throttleAll?: boolean, tool?: string}} opts
  */
+/** Last non-empty line of captured output, trimmed and capped for one log line. */
+function lastNonEmptyLine(text, max = 300) {
+  const lines = String(text ?? '').split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0)
+  return lines.length === 0 ? '' : lines[lines.length - 1].slice(0, max)
+}
+
 function runChild(cmdArgs, { cwd, timeoutMs = 600_000, stream = false, throttleAll = false, tool = 'npm', exe = process.execPath } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     // Native deps (koffi, node-pty) run `node` from PATH during postinstall,
@@ -360,7 +367,10 @@ function runChild(cmdArgs, { cwd, timeoutMs = 600_000, stream = false, throttleA
         flushPending()
         if (code === 0) resolvePromise(stdout)
         else {
-          const e = new Error(`${tool} 退出码 ${code}: ${stderr.trim().split('\n').pop() ?? ''}`)
+          // pnpm 的 append-only reporter 把真正的错误写在 stdout；只看 stderr 会得到
+          // 「pnpm 退出码 1: 」这种没有信息的报错（2026-11-28 alpha.3 连败时现场症状）。
+          const detail = lastNonEmptyLine(stderr) || lastNonEmptyLine(stdout) || '(无输出)'
+          const e = new Error(`${tool} 退出码 ${code}: ${detail}`)
           e.stderr = stderr
           e.stdout = stdout
           rejectPromise(e)
@@ -823,32 +833,67 @@ async function installDshUpdate({ force = false, version } = {}) {
       ? 'https://registry.npmmirror.com'
       : 'https://registry.npmjs.org/'
     const pnpmStore = join(args.runtimeDir, '.pnpm-store')
+    /**
+     * One install attempt against one registry. node-linker=hoisted keeps the
+     * runtime/node_modules flat: the preinstalled plugins (copied into the runtime
+     * root) import '@deepseek-ai/dsh-tools', which the pnpm isolated layout hides
+     * inside .pnpm (ERR_MODULE_NOT_FOUND → dsh web boot fails → black window).
+     * pnpm 11.22 honours this only as a CLI flag; a config-file entry does nothing.
+     */
+    const installAt = async (reg) => {
+      await pnpm(['install', `${PACKAGE}@${target}`, '--registry', reg, '--store-dir', pnpmStore, '--node-linker=hoisted'],
+        { cwd: args.runtimeDir, stream: true, timeoutMs: 600_000 })
+      log(`updated to ${target} from ${reg}`)
+      // 升级后一致性闸门：pnpm 的 hoisted 安装不会清理上一版留下的嵌套目录，而
+      // Node 解析时嵌套副本优先 → 残留的旧版内部包会让 dsh 启动即崩（见
+      // findStaleNestedDshPackages 的实测记录）。只删那些副本目录本身，不重建整棵树。
+      const removedStale = removeStaleNestedDshPackages(args.runtimeDir)
+      if (removedStale.length > 0) {
+        log(`清理了 ${removedStale.length} 个残留嵌套包（如 ${removedStale[0]}）`)
+      }
+    }
+    // Retry policy (lib/install-error.mjs): a local/resource failure retries the SAME
+    // registry (a mirror cannot fix ENOMEM); a network failure switches mirrors; when
+    // the mirror lacks a freshly-published version, go back to the primary once.
+    // Bounded to three attempts — never a loop.
     let lastErr = null
-    for (const reg of [REGISTRY, fallback]) {
+    let primaryKind = null
+    try {
+      await installAt(REGISTRY)
+    } catch (err) {
+      lastErr = err
+      primaryKind = classifyInstallError(errorText(err))
+      log(`[install] registry ${REGISTRY} 失败（分类=${primaryKind}）：${err.message}`)
+    }
+    if (lastErr !== null && primaryKind === 'local') {
+      log('[install] 本地资源类失败 ⇒ 2s 后重试同一 registry（不切镜像）')
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 2000))
       try {
-        // node-linker=hoisted: 让 runtime 的 node_modules 回到 npm 平铺兼容布局。
-        // pnpm 默认 isolated 布局只把直接依赖符号链接到根，dsh 的内部包
-        // （如 @deepseek-ai/dsh-tools）收在 .pnpm 里，导致复制到根目录的
-        // 预装插件（dsh-kanban 等）import '@deepseek-ai/dsh-tools' 时
-        // ERR_MODULE_NOT_FOUND → dsh web 启动崩溃 → 黑屏。hoisted 布局
-        // 把所有包提升到根，插件恢复可解析（等价旧 npm 布局）。
-        // 注意：pnpm 11.22 只在 CLI flag 上认 node-linker，放配置文件不生效。
-        await pnpm(['install', `${PACKAGE}@${target}`, '--registry', reg, '--store-dir', pnpmStore, '--node-linker=hoisted'],
-          { cwd: args.runtimeDir, stream: true, timeoutMs: 600_000 })
-        log(`updated to ${target}`)
-        // 升级后一致性闸门：pnpm 的 hoisted 安装不会清理上一版留下的嵌套目录，而
-        // Node 解析时嵌套副本优先 → 残留的旧版内部包会让 dsh 启动即崩（见
-        // findStaleNestedDshPackages 的实测记录）。只删那些副本目录本身，不重建整棵树。
-        const removedStale = removeStaleNestedDshPackages(args.runtimeDir)
-        if (removedStale.length > 0) {
-          log(`清理了 ${removedStale.length} 个残留嵌套包（如 ${removedStale[0]}）`)
-        }
+        await installAt(REGISTRY)
         lastErr = null
-        break
       } catch (err) {
         lastErr = err
-        // 明说下一步：失败会自动切到另一个默认镜像重试，用户不用干等。
-        log(`registry ${reg} 安装失败：${err.message} — 正在切换备用镜像 ${fallback} 重试`)
+        log(`[install] 主源重试仍失败（分类=${classifyInstallError(errorText(err))}）：${err.message}`)
+      }
+    } else if (lastErr !== null) {
+      log(`[install] 切换备用镜像 ${fallback} 重试`)
+      try {
+        await installAt(fallback)
+        lastErr = null
+      } catch (err) {
+        lastErr = err
+        const kind = classifyInstallError(errorText(err))
+        log(`[install] 镜像 ${fallback} 失败（分类=${kind}）：${err.message}`)
+        if (kind === 'version-missing' && primaryKind !== 'version-missing') {
+          log('[install] 镜像缺该版本 ⇒ 回主源再试一次')
+          try {
+            await installAt(REGISTRY)
+            lastErr = null
+          } catch (err2) {
+            lastErr = err2
+            log(`[install] 回主源仍失败：${err2.message}`)
+          }
+        }
       }
     }
     // Restore the protected plugins (whatever npm pruned comes back as-is,
@@ -2174,28 +2219,50 @@ async function ensurePnpm(runtimeDir) {
     ? 'https://registry.npmmirror.com'
     : 'https://registry.npmjs.org/'
   let lastErr = null
+  /** One npm attempt that installs the pinned pnpm into the runtime. */
+  const installPnpm = async (reg) => {
+    // 固定 pnpm 版本（11.24.0 在 node 24 全链路验证过；pnpm 12.x 在 node 24.18 上 cjs loader
+    // 启动崩溃——2026-09-06 smoke 踩到，且不固定会让用户机器升级/装插件时被上游新版本带崩）。
+    await npm(['install', 'pnpm@11.24.0', '--prefix', tmp, '--no-audit', '--no-fund', '--no-progress', '--loglevel=http', '--registry', reg], { stream: true, timeoutMs: 600_000 })
+    const src = join(tmp, 'node_modules', 'pnpm')
+    if (!existsSync(src)) throw new Error('npm 未产出 pnpm')
+    const dest = join(runtimeDir, 'node_modules', 'pnpm')
+    rmSync(dest, { recursive: true, force: true })
+    mkdirSync(dirname(dest), { recursive: true })
+    cpSync(src, dest, { recursive: true })
+    log('pnpm installed')
+    writePnpmShim(runtimeDir)
+  }
   try {
-    for (const reg of [REGISTRY, fallback]) {
-      try {
-        // 固定 pnpm 版本（11.24.0 在 node 24 全链路验证过；pnpm 12.x 在
-        // node 24.18 上 cjs loader 启动崩溃——2026-09-06 smoke 踩到，且
-        // 不固定会导致用户机器升级/装插件时被上游新版本带崩）。
-        await npm(['install', 'pnpm@11.24.0', '--prefix', tmp, '--no-audit', '--no-fund', '--no-progress', '--loglevel=http', '--registry', reg], { stream: true, timeoutMs: 600_000 })
-        const src = join(tmp, 'node_modules', 'pnpm')
-        if (!existsSync(src)) throw new Error('npm 未产出 pnpm')
-        const dest = join(runtimeDir, 'node_modules', 'pnpm')
-        rmSync(dest, { recursive: true, force: true })
-        mkdirSync(dirname(dest), { recursive: true })
-        cpSync(src, dest, { recursive: true })
-        log('pnpm installed')
-        writePnpmShim(runtimeDir)
-        return
-      } catch (err) {
-        lastErr = err
-        log(`pnpm install failed (${reg}): ${err.message}`)
+    try {
+      await installPnpm(REGISTRY)
+    } catch (err) {
+      lastErr = err
+      const kind = classifyInstallError(errorText(err))
+      log(`pnpm install failed (${REGISTRY}, 分类=${kind}): ${err.message}`)
+      if (kind === 'local') {
+        log('[install] pnpm 安装本地资源类失败 ⇒ 2s 后重试同一 registry')
+        await new Promise((resolveSleep) => setTimeout(resolveSleep, 2000))
+        try {
+          await installPnpm(REGISTRY)
+          lastErr = null
+        } catch (err2) {
+          lastErr = err2
+          log(`pnpm install retry failed (${REGISTRY}): ${err2.message}`)
+        }
+      } else {
+        try {
+          await installPnpm(fallback)
+          lastErr = null
+        } catch (err2) {
+          lastErr = err2
+          log(`pnpm install failed (${fallback}): ${err2.message}`)
+        }
       }
     }
-    throw new Error(`pnpm 安装失败：${lastErr?.message ?? 'unknown'}`)
+    if (lastErr !== null) {
+      throw new Error(`pnpm 安装失败：${lastErr?.message ?? 'unknown'}`)
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
