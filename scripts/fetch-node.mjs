@@ -156,8 +156,18 @@ async function main() {
   // Extract. Windows CI has PowerShell; POSIX has tar (tar.xz/.gz).
   if (t.type === 'zip') {
     if (process.platform === 'win32') {
-      const ps = spawnSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -Path '${archive}' -DestinationPath '${downloadDir}' -Force`], { stdio: 'inherit' })
-      if (ps.status !== 0) throw new Error('Expand-Archive failed')
+      // 2026-11-28：windows-latest 上 `Expand-Archive -Force` 实测报
+      //   Cannot find an overload for "ExtractToDirectory" and the argument count: "3"
+      // （PS 7.5 的 -Force 走 ZipFile.ExtractToDirectory(src,dst,overwrite) 三参重载，跑在 .NET Framework
+      //  程序集上时不存在）。改用 Windows 10+ 自带的 bsdtar 解 zip；失败再退到不带 -Force 的
+      // Expand-Archive（目标目录先清空，不需要覆盖语义）。
+      let ok = spawnSync('tar', ['-xf', archive, '-C', downloadDir], { stdio: 'inherit' }).status === 0
+      if (!ok) {
+        rmSync(join(downloadDir, t.name.replace(/\.zip$/, '')), { recursive: true, force: true })
+        const ps = spawnSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -Path '${archive}' -DestinationPath '${downloadDir}'`], { stdio: 'inherit' })
+        ok = ps.status === 0
+      }
+      if (!ok) throw new Error('node zip extraction failed (tar and Expand-Archive both failed)')
       const inner = join(downloadDir, t.name.replace(/\.zip$/, ''))
       cpSync(inner, outDir, { recursive: true, force: true })
       rmSync(inner, { recursive: true, force: true })
