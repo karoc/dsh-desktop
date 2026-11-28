@@ -191,6 +191,8 @@ import {
 // 运行时守卫：ROOT 工作树是否偏离 origin/main（与 dsh-watch / dsh-doctor 共用唯一实现，纯逻辑不 exit）。
 import { checkTreeDrift, formatTreeDrift } from './lib/tree-guard.mjs'
 import { releaseShippedFloor } from './lib/release-floor.mjs'
+// 目标逐级回退（2026-11-28）：不可适配的最高版本（如 alpha 破坏性变更）不能把整条链堵死。
+import { chooseTarget } from './lib/target-fallback.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
 const ROOT = join(dirname(SELF), '..')
@@ -223,6 +225,8 @@ const USAGE = `usage: node scripts/dsh-release-autopilot.mjs [--dry-run] [--stag
                      单实例锁 <dir>/locks/dsh-release-autopilot.lock、失败明细 <dir>/<tool>.detail.log
   --state-file <p>   直接指定退避状态文件
   --failure-threshold <n>  连续失败几次进入 broken（默认 3）
+  --failover-after <n>     同一目标版本连续失败几次后跳过它、降到下一个可用版本（默认 3；
+                           用于 alpha 等需要插件侧迁移的破坏性版本，避免整条链被堵死）
   --reset-state      重置本地退避状态为 healthy（不写 GitHub）后退出
   --no-backoff       禁用退避/状态记录（只给演练与负向对照）
   --no-release-resume 关闭「无新版时仍合并停摆的 release-please 版本 PR」兜底（默认开）
@@ -236,7 +240,7 @@ function parseArgs(argv) {
   const o = {
     dryRun: false, stage1: false, requireCanary: false, issue: null,
     json: false, jsonFile: null, waitMinutes: 40, pollSeconds: 20,
-    runtime: null, repo: null, assignee: null, canaryTimeout: 180,
+    runtime: null, repo: null, assignee: null, canaryTimeout: 180, failoverAfter: 3,
     devLog: null, managerLog: null, help: false,
     stateDir: null, stateFile: null, failureThreshold: 3, resetState: false, noBackoff: false,
     releaseResume: true, strictTree: false,
@@ -286,6 +290,11 @@ function parseArgs(argv) {
     else if (a === '--no-backoff') o.noBackoff = true
     else if (a === '--no-release-resume') o.releaseResume = false
     else if (a === '--strict-tree') o.strictTree = true
+    else if (a === '--failover-after' || eq === '--failover-after') {
+      const n = Number(take('--failover-after'))
+      if (!Number.isInteger(n) || n < 1) throw new UsageError('--failover-after 必须是正整数')
+      o.failoverAfter = n
+    }
     else if (a === '--failure-threshold' || eq === '--failure-threshold') {
       const n = Number(take('--failure-threshold'))
       if (!Number.isInteger(n) || n < 1) throw new UsageError('--failure-threshold 必须是正整数')
@@ -374,6 +383,19 @@ const HEARTBEAT_FILE = heartbeatFileFor(STATE_FILE)
 // 单实例锁：**必须在任何写操作之前**拿到（位置见下面的 flock re-exec 段）。`--state-file` 只改状态文件，
 // 不搬锁 —— 锁永远跟着 `--state-dir`，手工轮次与 timer 轮次才共享同一把。
 const LOCK_FILE = join(STATE_DIR, 'locks', `${TOOL}.lock`)
+// 每个目标版本的连续失败次数（目标回退用）。与退避状态分开存：退避是「本轮要不要干活」，
+// 这里是「这个版本还值不值得再试」。成功一次即清零。
+const ATTEMPTS_FILE = join(STATE_DIR, 'state', `${TOOL}-attempts.json`)
+function readAttempts() {
+  try { return JSON.parse(readFileSync(ATTEMPTS_FILE, 'utf8')) ?? {} } catch { return {} }
+}
+function saveAttempts(attempts) {
+  if (opts.dryRun) return
+  try {
+    mkdirSync(dirname(ATTEMPTS_FILE), { recursive: true })
+    writeFileSync(ATTEMPTS_FILE, JSON.stringify(attempts, null, 1) + '\n')
+  } catch (err) { log(`[warn] 目标失败计数写盘失败：${short(err.message, 200)}`) }
+}
 const UNDER_LOCK = process.env.DSH_AUTOPILOT_LOCK_HELD === '1'
 const STATE_WRITES_OK = !opts.dryRun
 const PERSISTENT_STATE = Boolean(opts.stateDir || opts.stateFile || process.env.DSH_STATE_DIR)
@@ -1529,6 +1551,28 @@ async function flow() {
   // ① 探测
   beginStage('① 探测')
   const probe = probeUpstream()
+  // 目标回退（2026-11-28）：最高版本连续失败 ≥ failoverAfter 次 ⇒ 降到下一个高于地板的候选；
+  // 全部候选都不可用 ⇒ 按「无新版」处理（仍会走 ⑥′ 收尾停摆的版本 PR）。
+  // 为什么需要：alpha 通道可能有需要插件侧迁移的破坏性改动（实测 0.2.3-alpha.2 删 seam
+  // settings.plugins.tab ⇒ 探针 RED），旧实现每轮都重试它，把可适配的次高版本挡了 10 天。
+  {
+    const attempts = readAttempts()
+    const pick = chooseTarget({
+      target: probe.target, channel: probe.channel, floor: probe.floor, tags: probe.tags,
+      attempts, failoverAfter: opts.failoverAfter,
+    })
+    if (pick.reason === 'fallback') {
+      log(`[fallback] ${pick.from.target}（${pick.from.channel}）已连续失败 ${attempts[pick.from.target] ?? 0} 次 ≥ ${opts.failoverAfter} ⇒ 降到 ${pick.target}（${pick.channel} 通道）`)
+      probe.target = pick.target
+      probe.channel = pick.channel
+    } else if (pick.reason === 'all-exhausted') {
+      const detail = pick.exhausted.map((x) => `${x.version}(${x.channel})×${x.attempts}`).join('、')
+      log(`[fallback] 所有高于地板的候选都已连续失败 ≥ ${opts.failoverAfter} 次（${detail}）—— 本轮按「无新版」处理，仍会收尾停摆的版本 PR`)
+      probe.fallbackExhausted = true
+      probe.target = null
+      probe.channel = null
+    }
+  }
   STATE.probe = probe
   STATE.floor = probe.floor
   STATE.target = probe.target
@@ -1537,7 +1581,9 @@ async function flow() {
     step('① 探测', 'skip', Date.now() - STATE.currentStageStarted,
       `地板 ${probe.floor}；latest=${probe.tags?.latest ?? '—'} next=${probe.tags?.next ?? '—'} alpha=${probe.tags?.alpha ?? '—'}`)
     log('')
-    log('无需适配（当前无新版）—— 地板已不低于 npm 任何通道，未开单、未推分支。')
+    log(probe.fallbackExhausted
+      ? '无需适配（候选版本均已连续失败达到阈值，见上方 [fallback] 行）—— 未开单、未推分支。'
+      : '无需适配（当前无新版）—— 地板已不低于 npm 任何通道，未开单、未推分支。')
     STATE.stage = 'no-update'
     STATE.currentStage = null
     if (opts.dryRun) {
@@ -1776,6 +1822,13 @@ try {
 } catch (err) {
   exitCode = err instanceof AutopilotError ? err.exitCode : 1
   STATE.error = { message: short(err.stack ?? err.message, 1500), exitCode }
+  // 目标失败计数（回退用）：只统计「探测出目标之后」的失败，成功一次会在下面清零。
+  if (STATE.target) {
+    const attempts = readAttempts()
+    attempts[STATE.target] = (Number(attempts[STATE.target]) || 0) + 1
+    saveAttempts(attempts)
+    log(`[fallback] ${STATE.target} 连续失败 ${attempts[STATE.target]} 次（≥ ${opts.failoverAfter} 次后降级）`)
+  }
   const stageName = STATE.currentStage ?? STATE.stage ?? 'unknown'
   step(`${stageName}（失败）`, 'fail', Date.now() - (STATE.currentStageStarted ?? T0), short(err.message, 800))
   if (!opts.dryRun && STATE.issue?.number && STATE.target) {
@@ -1787,6 +1840,11 @@ try {
   }
   STATE.stage = 'failed'
 } finally {
+  // 成功（或目标已由别人发布）⇒ 清零该目标的失败计数，下次同样的目标重新获得完整重试窗口。
+  if (exitCode === 0 && STATE.target && (STATE.stage === 'done' || STATE.stage === 'already-published')) {
+    const attempts = readAttempts()
+    if ((Number(attempts[STATE.target]) || 0) !== 0) { attempts[STATE.target] = 0; saveAttempts(attempts) }
+  }
   printSummary(exitCode)
   emitJson(exitCode)
 }
