@@ -51,6 +51,8 @@ import { classifyPendingVersions } from './lib/sla-pending.mjs'
 import { GIT_TIMEOUT_MS } from './lib/floor-source.mjs'
 // Release 正文 → 「已发布地板」判定（2026-11-18 事故：next 预发布被误当成已发布）。
 import { parseReleaseFloor, releaseShippedFloor } from './lib/release-floor.mjs'
+// 目标逐级回退（2026-11-28）：alpha 破坏性版本不能再把整条链堵死。
+import { chooseTarget } from './lib/target-fallback.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SELF = fileURLToPath(import.meta.url)
@@ -142,6 +144,18 @@ function skip(group, name, why) {
     `${mp.floor}|${mp.channel}|${mp.source}`)
   check('sla', '机器标记：只有 floor == target 才算「已发布该地板」', 'true', releaseShippedFloor(marked, '0.2.2-rc.4', 3))
   check('sla', '机器标记：别的版本不算（rc.1 不在本版正文里）', 'false', releaseShippedFloor(marked, '0.2.2-rc.1', 3))
+  // 目标回退：最高版本（alpha）不可适配时，不能把可适配的次高版本一起堵死。
+  {
+    const tags = { latest: '0.2.2-rc.5', next: '0.2.2-rc.5', alpha: '0.2.3-alpha.2' }
+    const pick = (attempts) => chooseTarget({ target: '0.2.3-alpha.2', channel: 'alpha', floor: '0.2.2-rc.1', tags, attempts, failoverAfter: 3 })
+    check('sla', '目标回退：未达阈值 ⇒ 保持原目标', 'keep|0.2.3-alpha.2', `${pick({}).reason}|${pick({}).target}`)
+    check('sla', '目标回退：alpha 连续失败 3 次 ⇒ 降到 next 的 rc.5', 'fallback|0.2.2-rc.5|next',
+      `${pick({ '0.2.3-alpha.2': 3 }).reason}|${pick({ '0.2.3-alpha.2': 3 }).target}|${pick({ '0.2.3-alpha.2': 3 }).channel}`)
+    check('sla', '目标回退：所有候选都达阈值 ⇒ 返回 null（按无新版处理，放行版本 PR）', 'all-exhausted|null',
+      `${pick({ '0.2.3-alpha.2': 3, '0.2.2-rc.5': 3 }).reason}|${pick({ '0.2.3-alpha.2': 3, '0.2.2-rc.5': 3 }).target}`)
+    check('sla', '目标回退：没有高于地板的候选 ⇒ none-above-floor', 'none-above-floor',
+      chooseTarget({ target: '0.2.2-rc.5', channel: 'latest', floor: '0.2.2-rc.5', tags: { latest: '0.2.2-rc.5' } }).reason)
+  }
 }
 
 // ── 子进程工具 ──────────────────────────────────────────────────────────────
