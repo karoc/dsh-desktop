@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.28.2](https://github.com/karoc/dsh-desktop/compare/v0.28.1...v0.28.2) (2026-11-28)
+
+
+### Bug Fixes
+
+* **manager:** 安装失败按类型重试，报错带出 pnpm 真实输出 ([#317](https://github.com/karoc/dsh-desktop/issues/317)) ([4e8484a](https://github.com/karoc/dsh-desktop/commit/4e8484a0d1c02806d77cc8987f1eb28b9cc75910))
+
 ## [0.28.1](https://github.com/karoc/dsh-desktop/compare/v0.28.0...v0.28.1) (2026-11-28)
 
 
