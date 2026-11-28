@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.27.1](https://github.com/karoc/dsh-desktop/compare/v0.27.0...v0.27.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **ci:** Windows 构建解压 Node 改用 bsdtar（PS 7.5 的 Expand-Archive -Force 三参重载不存在） ([#310](https://github.com/karoc/dsh-desktop/issues/310)) ([c64d842](https://github.com/karoc/dsh-desktop/commit/c64d8429899dc4675b4e1f1935ac3e1ddf158559))
+
 ## [0.27.0](https://github.com/karoc/dsh-desktop/compare/v0.26.6...v0.27.0) (2026-11-28)
 
 
