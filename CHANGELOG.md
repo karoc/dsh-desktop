@@ -21,6 +21,20 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.27.0](https://github.com/karoc/dsh-desktop/compare/v0.26.6...v0.27.0) (2026-11-28)
+
+
+### Features
+
+* **release:** 安装包名与 Release 正文都标出「随包 dsh 地板 + 代际」 ([#304](https://github.com/karoc/dsh-desktop/issues/304)) ([c04869b](https://github.com/karoc/dsh-desktop/commit/c04869bfbc38f6aea9316690e0055a85475214e1))
+
+
+### Bug Fixes
+
+* **automation:** 「已发布」只认 Release 正文里的 npm latest（next 记录不算证据） ([#301](https://github.com/karoc/dsh-desktop/issues/301)) ([822f9ae](https://github.com/karoc/dsh-desktop/commit/822f9aec523a3f341d2b2e36019fcaa03b788d07))
+* **automation:** 目标逐级回退——不可适配的最高版本不再堵死整条链 ([#309](https://github.com/karoc/dsh-desktop/issues/309)) ([be10a6b](https://github.com/karoc/dsh-desktop/commit/be10a6b8a42df435890f38ee2efc10feb41e6921))
+* **dsh:** 适配上游 dsh 0.2.2-rc.5（地板 0.2.2-rc.1 → 0.2.2-rc.5） ([#308](https://github.com/karoc/dsh-desktop/issues/308)) ([be4f4a0](https://github.com/karoc/dsh-desktop/commit/be4f4a06c368bc98b94179d4bad92b9a33d06a86))
+
 ## [0.26.6](https://github.com/karoc/dsh-desktop/compare/v0.26.5...v0.26.6) (2026-11-17)
 
 
