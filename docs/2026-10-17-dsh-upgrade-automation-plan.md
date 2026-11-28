@@ -148,7 +148,8 @@ T0 = `time[该壳版本随包地板]`（可能是预发布），终点 = 首个�
 
 1. **patch-id 集合 diff** —— 对 `scripts/fixtures/dsh-web-app-patch-ids.json`：新增 id 只记 info；**我们依赖的 id 消失 ⇒ red**。
 2. **overlay 目标行** —— 复用 `test-patch-targets.mjs` 的判据（目标行存在 + `ui-sidebar-browser` 的 `disabled: false` 语义）对**新版本 tarball**跑一遍。
-3. **客户端 seam/槽位** —— 我们实际用到的那些（`settings.section` / `settings.general.item` / `configForms` / `settings.plugins.tab` / `conversation.chat.reasoning.body` / 预装插件用到的模块加载器契约）：存在性 + 形参个数（少一个 ⇒ red，多一个 ⇒ yellow）。
+3. **客户端 seam/槽位** —— 我们实际用到的那些（`settings.section` / `settings.general.item` / `configForms` / `plugins.bundle.config` / `conversation.chat.reasoning.body` / 预装插件用到的模块加载器契约）：存在性 + 形参个数（少一个 ⇒ red，多一个 ⇒ yellow）。
+   （2026-11-28 修正：旧列表里的 `settings.plugins.tab` 随上游 0.2.3-alpha.2 退役，预装 bundle 实际注册点是 `plugins.bundle.config`；判据跟着真实注册点走。）
 4. **peer 地板一致性** —— 用新版本的 `plugin allow-version` 语义校验四个预装插件声明的 peer 范围（复用 `plugin-floor.mjs` 的逻辑）。
 5. **CLI 面** —— `dsh web --port 0` / `--patch` / `--profile` / `--dump-config` / `--max-http-header-size` 这些我们 manager 依赖的开关仍在（读 `--help` 文本或解包 bin）。
 6. **存储代** —— 会话存储版本号（v4 事故类：换代是单向的 ⇒ **red + 强制人工**）。
