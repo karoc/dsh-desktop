@@ -342,7 +342,7 @@ process.exit(typeof r.status === 'number' ? r.status : 1)
 const GIT_FLOOR_ENV = { GIT_BIN: GIT_STUB, GIT_REAL }
 
 // ── 合成 runtime（探针/适配的夹具；只在临时目录里造）──────────────────────
-const SEAMS = ['settings.section', 'configForms', '__ModuleLoader__', 'settings.general.item', 'settings.plugins.tab', 'conversation.chat.reasoning.body']
+const SEAMS = ['settings.section', 'configForms', '__ModuleLoader__', 'settings.general.item', 'plugins.bundle.config', 'conversation.chat.reasoning.body']
 const CLI_FLAGS = ['--port', '--patch', '--profile', '--dump-config']
 const ALL_DEPS = { '@deepseek-ai/dsh-subprocess-local': '0.2.1', koffi: '2.9.0', 'node-pty': '1.0.0', '@google/genai': '0.1.0', protobufjs: '7.0.0' }
 /** 造一个最小假 runtime：版本号 / seam 清单 / CLI 开关 / 依赖清单都可注入。 */
@@ -359,7 +359,7 @@ function mkRuntime(dir, version, { seams = true, flags = true, deps = ALL_DEPS }
     + `process.stdout.write(ids.map((i) => '- id: ' + i + '\\n').join(''))\n`)
   writeFileSync(join(webApp, 'cordis.patch.yml'), '# fake upstream\n')
   const strings = [
-    ...(seams ? SEAMS : SEAMS.filter((s) => s !== 'settings.plugins.tab')),
+    ...(seams ? SEAMS : SEAMS.filter((s) => s !== 'plugins.bundle.config')),
     ...(flags ? CLI_FLAGS : []),
   ]
   writeFileSync(join(webApp, 'lib.js'), `export const seams = [\n${strings.map((s) => `  '${s}',`).join('\n')}\n]\n`)
@@ -410,8 +410,8 @@ function groupProbe() {
   check('probe', '  且红条目同时含 version-vs-floor 与 version-vs-fixture', 'version-vs-floor,version-vs-fixture', redIds(r).join(','))
 
   r = nodeAt(ROOT, 'scripts/dsh-compat-probe.mjs', ['--runtime', R.seam])
-  check('probe', 'seam `settings.plugins.tab` 消失 ⇒ exit 1', '1', String(r.status))
-  check('probe', '  且红条目 id = seam:settings.plugins.tab', 'seam:settings.plugins.tab', redIds(r).join(','))
+  check('probe', 'seam `plugins.bundle.config` 消失 ⇒ exit 1', '1', String(r.status))
+  check('probe', '  且红条目 id = seam:plugins.bundle.config', 'seam:plugins.bundle.config', redIds(r).join(','))
 
   r = nodeAt(ROOT, 'scripts/dsh-compat-probe.mjs', ['--runtime', R.peer])
   check('probe', 'dsh 版本低于预装 bundle 的 peer 下限 ⇒ exit 1', '1', String(r.status))
@@ -1281,7 +1281,7 @@ const MUTATIONS = [
     file: 'scripts/dsh-compat-probe.mjs',
     from: '} else if (seam.inBaseline) {',
     to: '} else if (false) {',
-    expect: 'seam `settings.plugins.tab` 消失 ⇒ exit 1',
+    expect: 'seam `plugins.bundle.config` 消失 ⇒ exit 1',
   },
   {
     group: 'adapt',
