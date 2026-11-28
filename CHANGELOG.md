@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.28.0](https://github.com/karoc/dsh-desktop/compare/v0.27.1...v0.28.0) (2026-11-28)
+
+
+### Features
+
+* **automation:** 自动适配的 AI 值班——脚本修不了时把现场交给 agent ([#312](https://github.com/karoc/dsh-desktop/issues/312)) ([5048d6e](https://github.com/karoc/dsh-desktop/commit/5048d6e8f98f28ec95a352e2aea105cf01e16a5b))
+
 ## [0.27.1](https://github.com/karoc/dsh-desktop/compare/v0.27.0...v0.27.1) (2026-11-28)
 
 
