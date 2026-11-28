@@ -193,6 +193,8 @@ import { checkTreeDrift, formatTreeDrift } from './lib/tree-guard.mjs'
 import { releaseShippedFloor } from './lib/release-floor.mjs'
 // 目标逐级回退（2026-11-28）：不可适配的最高版本（如 alpha 破坏性变更）不能把整条链堵死。
 import { chooseTarget } from './lib/target-fallback.mjs'
+// AI-in-the-loop 升级（2026-11-28）：脚本修不了时把现场落成请求，由值班 agent 会话诊断。
+import { buildEscalation, lastHandledAt, shouldEscalate, writeEscalation } from './lib/escalation.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
 const ROOT = join(dirname(SELF), '..')
@@ -227,6 +229,8 @@ const USAGE = `usage: node scripts/dsh-release-autopilot.mjs [--dry-run] [--stag
   --failure-threshold <n>  连续失败几次进入 broken（默认 3）
   --failover-after <n>     同一目标版本连续失败几次后跳过它、降到下一个可用版本（默认 3；
                            用于 alpha 等需要插件侧迁移的破坏性版本，避免整条链被堵死）
+  --escalate-after <n>     同一目标连续失败几次后写入 agent 诊断请求（默认 3；值班会话每 2h 扫一次）
+  --no-escalation          不写 agent 诊断请求（演练 / 人工接管时用）
   --reset-state      重置本地退避状态为 healthy（不写 GitHub）后退出
   --no-backoff       禁用退避/状态记录（只给演练与负向对照）
   --no-release-resume 关闭「无新版时仍合并停摆的 release-please 版本 PR」兜底（默认开）
@@ -240,7 +244,7 @@ function parseArgs(argv) {
   const o = {
     dryRun: false, stage1: false, requireCanary: false, issue: null,
     json: false, jsonFile: null, waitMinutes: 40, pollSeconds: 20,
-    runtime: null, repo: null, assignee: null, canaryTimeout: 180, failoverAfter: 3,
+    runtime: null, repo: null, assignee: null, canaryTimeout: 180, failoverAfter: 3, escalateAfter: 3, noEscalation: false,
     devLog: null, managerLog: null, help: false,
     stateDir: null, stateFile: null, failureThreshold: 3, resetState: false, noBackoff: false,
     releaseResume: true, strictTree: false,
@@ -290,6 +294,12 @@ function parseArgs(argv) {
     else if (a === '--no-backoff') o.noBackoff = true
     else if (a === '--no-release-resume') o.releaseResume = false
     else if (a === '--strict-tree') o.strictTree = true
+    else if (a === '--no-escalation') o.noEscalation = true
+    else if (a === '--escalate-after' || eq === '--escalate-after') {
+      const n = Number(take('--escalate-after'))
+      if (!Number.isInteger(n) || n < 1) throw new UsageError('--escalate-after 必须是正整数')
+      o.escalateAfter = n
+    }
     else if (a === '--failover-after' || eq === '--failover-after') {
       const n = Number(take('--failover-after'))
       if (!Number.isInteger(n) || n < 1) throw new UsageError('--failover-after 必须是正整数')
@@ -1828,6 +1838,28 @@ try {
     attempts[STATE.target] = (Number(attempts[STATE.target]) || 0) + 1
     saveAttempts(attempts)
     log(`[fallback] ${STATE.target} 连续失败 ${attempts[STATE.target]} 次（≥ ${opts.failoverAfter} 次后降级）`)
+    // AI-in-the-loop：达到阈值就落一条诊断请求。脚本只会退避重试，修不了「上游破坏性变更 /
+    // 门禁自身坏了 / runner 环境漂移」——这些正是这次 204 轮连败的三类根因。
+    if (!opts.dryRun && !opts.noEscalation && shouldEscalate({
+      attempts: attempts[STATE.target], threshold: opts.escalateAfter,
+      lastHandledAt: lastHandledAt(STATE_DIR, STATE.target),
+    })) {
+      try {
+        const { path } = writeEscalation(STATE_DIR, buildEscalation({
+          target: STATE.target,
+          channel: STATE.channel,
+          attempts: attempts[STATE.target],
+          floor: STATE.floor,
+          error: STATE.error?.message,
+          adaptDetailPath: join(STATE_DIR, 'dsh-adapt.detail.log'),
+          issue: STATE.issue?.number ?? null,
+          autopilotLogPath: join(STATE_DIR, 'logs', 'dsh-autopilot.log'),
+        }))
+        log(`[escalate] 已写入 agent 诊断请求：${path}（值班会话每 2h 扫一次；只开 PR、不合并）`)
+      } catch (escErr) {
+        log(`[warn] 写 agent 诊断请求失败：${short(escErr.message, 200)}`)
+      }
+    }
   }
   const stageName = STATE.currentStage ?? STATE.stage ?? 'unknown'
   step(`${stageName}（失败）`, 'fail', Date.now() - (STATE.currentStageStarted ?? T0), short(err.message, 800))

@@ -106,6 +106,21 @@ npm run dsh:doctor -- --dry-run
 （真实 run id + job 级结论）后做。`git push` 目标只能是短分支或 `auto/dsh-*`，**任何路径都不对 main
 做写或 force**（本仓 pre-commit 钩子在 main 上直接拒绝提交）。
 
+## 2.5 AI 值班：脚本修不了时
+
+同一目标连续失败 ≥3 次时，autopilot 会写一条诊断请求到
+`~/.dsh/state/autopilot-escalations/pending/`（日志行 `[escalate] …`），由「自动适配值班」定时会话
+（每 2 小时）读取。手工处理/查看：
+
+```sh
+node scripts/autopilot-escalation.mjs list
+node scripts/autopilot-escalation.mjs show 0.2.3-alpha.2
+node scripts/autopilot-escalation.mjs finish 0.2.3-alpha.2 --outcome pr-opened --pr 312 --note "…"
+```
+
+协议与边界（只开 PR 不合并、不动运行中的壳/服务）见 `docs/2026-11-28-autopilot-agent-escalation.md`。
+与目标回退的关系：回退（`--failover-after`）保证链不被堵死，值班保证被跳过的版本有人跟进。
+
 ## 3. 常用命令（逐条实跑过；标「未验证」的不要当结论）
 
 下列命令的实跑坐标见 §9（2026-10-23，`origin/main` = ef20752，地板/已装版本 = `0.2.1-rc.2`）。

@@ -53,6 +53,8 @@ import { GIT_TIMEOUT_MS } from './lib/floor-source.mjs'
 import { parseReleaseFloor, releaseShippedFloor } from './lib/release-floor.mjs'
 // 目标逐级回退（2026-11-28）：alpha 破坏性版本不能再把整条链堵死。
 import { chooseTarget } from './lib/target-fallback.mjs'
+// AI-in-the-loop 升级：诊断请求的阈值 / 冷却 / 合并语义。
+import { buildEscalation, mergeEscalation, shouldEscalate } from './lib/escalation.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SELF = fileURLToPath(import.meta.url)
@@ -155,6 +157,17 @@ function skip(group, name, why) {
       `${pick({ '0.2.3-alpha.2': 3, '0.2.2-rc.5': 3 }).reason}|${pick({ '0.2.3-alpha.2': 3, '0.2.2-rc.5': 3 }).target}`)
     check('sla', '目标回退：没有高于地板的候选 ⇒ none-above-floor', 'none-above-floor',
       chooseTarget({ target: '0.2.2-rc.5', channel: 'latest', floor: '0.2.2-rc.5', tags: { latest: '0.2.2-rc.5' } }).reason)
+    // AI-in-the-loop：脚本修不了的失败要落成 agent 诊断请求，且不能每小时重复派。
+    check('sla', '升级：未达阈值 ⇒ 不派', 'false', shouldEscalate({ attempts: 2, threshold: 3 }))
+    check('sla', '升级：达阈值 ⇒ 派', 'true', shouldEscalate({ attempts: 3, threshold: 3 }))
+    check('sla', '升级：24h 冷却期内不重复派', 'false',
+      shouldEscalate({ attempts: 9, threshold: 3, lastHandledAt: new Date().toISOString() }))
+    {
+      const first = buildEscalation({ target: '0.2.3-alpha.2', attempts: 3, now: '2026-11-28T00:00:00Z' })
+      const merged = mergeEscalation(first, buildEscalation({ target: '0.2.3-alpha.2', attempts: 5, now: '2026-11-28T01:00:00Z' }))
+      check('sla', '升级：合并保留 firstSeenAt、累计 seenCount、刷新 attempts', '2026-11-28T00:00:00Z|2|5',
+        `${merged.firstSeenAt}|${merged.seenCount}|${merged.attempts}`)
+    }
   }
 }
 
