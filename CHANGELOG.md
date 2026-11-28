@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.28.1](https://github.com/karoc/dsh-desktop/compare/v0.28.0...v0.28.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **automation:** 探针 seam 锚点改为插件页真实注册点（plugins.bundle.config） ([#314](https://github.com/karoc/dsh-desktop/issues/314)) ([20a6cac](https://github.com/karoc/dsh-desktop/commit/20a6cacb9b95077b514862429d0366441791b01a))
+
 ## [0.28.0](https://github.com/karoc/dsh-desktop/compare/v0.27.1...v0.28.0) (2026-11-28)
 
 
