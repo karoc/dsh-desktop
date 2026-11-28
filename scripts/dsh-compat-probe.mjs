@@ -74,7 +74,11 @@ const SEAMS = [
   { name: 'configForms', who: 'model-reasoning 配置表单', inBaseline: true },
   { name: '__ModuleLoader__', who: '全部客户端插件注册入口', inBaseline: true },
   { name: 'settings.general.item', who: 'turn-navigator General 开关', inBaseline: true },
-  { name: 'settings.plugins.tab', who: '官方插件页 tab（迁移锚点）', inBaseline: true },
+  // 2026-11-28：旧锚点 `settings.plugins.tab`（官方插件页 tab）已随上游 0.2.3-alpha.2 的旧设置页整体退役 ——
+  // 预装 bundle（model-reasoning 0.3.0 / turn-navigator 0.5.0）自迁移后实际注册的是**插件页配置段**
+  // `plugins.bundle.config`（0.2.2-rc.5 与 0.2.3-alpha.2 都在位）。继续盯旧 tab 会把上游的主动退役
+  // 误判成破坏性变更（2026-11-18→28 的 204 轮连败根因）；锚点必须跟着**真实注册点**走。
+  { name: 'plugins.bundle.config', who: 'model-reasoning / turn-navigator 插件页配置段', inBaseline: true },
   { name: 'conversation.chat.reasoning.body', who: 'model-reasoning 推理槽', inBaseline: true },
 ]
 // 注意：--max-http-header-size **不是** dsh 的 CLI 开关，而是 manager 注入给 dsh 子进程的 NODE_OPTIONS

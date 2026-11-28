@@ -8,7 +8,9 @@
 自动适配是**确定性脚本链**（`dsh-watch` → `dsh-rehearse` → `dsh-adapt` → autopilot → build）。
 它擅长执行既定八步，但三类失败它自己修不了：
 
-1. **上游破坏性变更**：如 `0.2.3-alpha.2` 删除 seam `settings.plugins.tab`，需要插件侧迁移；
+1. **上游破坏性变更**：如 `0.2.3-alpha.2` 退役旧官方插件页 seam `settings.plugins.tab`；
+   （2026-11-28 首轮值班复核：这次 RED 其实是探针锚点过期 —— 预装 bundle 早已注册
+   `plugins.bundle.config`，修法是更新探针而不是插件迁移。案例保留：它演示的正是"脚本判红 ≠ 真不可适配"）；
 2. **门禁自身坏了**：如 `test-autopilot-release-resume` 在 adapt 环境稳定 60/4，手工复现不出来；
 3. **runner/环境漂移**：如 windows runner 的 PowerShell 7.5 让 `Expand-Archive -Force` 失效。
 
