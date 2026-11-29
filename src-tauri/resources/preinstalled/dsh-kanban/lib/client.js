@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
 		let react = require("react");
 		let _deepseek_ai_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives");
 		let react_jsx_runtime = require("react/jsx-runtime");
-		//#region src/client/board-counts.ts
+		// src/client/board-counts.ts
 		/**
 		* Module-level open-item count for the sidebar badge, shared by the sidebar
 		* entry button. Polls the host `/kanban/counts` endpoint for one workspace and
@@ -86,8 +86,7 @@ window.__ModuleLoader__.load({
 			}
 			latestResolveCwd = void 0;
 		}
-		//#endregion
-		//#region src/client/board-view.ts
+		// src/client/board-view.ts
 		/** Column order, left to right. */
 		const STATUS_ORDER = [
 			"todo",
@@ -219,8 +218,7 @@ window.__ModuleLoader__.load({
 				narrowed: filters.query.trim() !== "" || filters.tag !== void 0
 			};
 		}
-		//#endregion
-		//#region src/client/BoardPage.tsx
+		// src/client/BoardPage.tsx
 		/**
 		* The kanban board page: the keyed occupant of the global "main" panel
 		* (sidebar.panellist entry + main slot) — not an overlay of its own.
@@ -1167,8 +1165,7 @@ window.__ModuleLoader__.load({
 				]
 			});
 		}
-		//#endregion
-		//#region src/client/workspace-pick.ts
+		// src/client/workspace-pick.ts
 		/**
 		* Resolve the Session currently on stage (the main view's occupant), or
 		* undefined when none is — a global panel is open, or the list is still empty.
@@ -1204,8 +1201,7 @@ window.__ModuleLoader__.load({
 			}
 			return selected;
 		}
-		//#endregion
-		//#region src/client/KanbanSurface.tsx
+		// src/client/KanbanSurface.tsx
 		/**
 		* Sidebar global-panel glyph and the panel wrapper for the board page.
 		*
@@ -1283,8 +1279,7 @@ window.__ModuleLoader__.load({
 				current: all.find((ws) => ws.workspaceId === recentId) ?? all[0]
 			};
 		}
-		//#endregion
-		//#region src/client/locales.ts
+		// src/client/locales.ts
 		/** Copy dictionaries for the dsh-kanban board page (Smoothly Kanban / 思磨力看板). */
 		/** English strings (the key-set source of truth for this pair). */
 		const en = {
@@ -1418,8 +1413,7 @@ window.__ModuleLoader__.load({
 			doneShowing: "显示 {shown} / {total}",
 			loadMore: "加载更多（还有 {n} 张）"
 		};
-		//#endregion
-		//#region src/client/styles.ts
+		// src/client/styles.ts
 		/**
 		* Design-token styles for the kanban board page (external plugin, no CSS
 		* modules available). Re-declared against the official `--dsw-alias-*`
@@ -1821,8 +1815,7 @@ body .kb-detail-modal { width: min(560px, 100%); }
 			document.head.appendChild(tag);
 		}
 		injectKanbanStyles("dsh-kanban");
-		//#endregion
-		//#region src/client/index.ts
+		// src/client/index.ts
 		/** Dictionary namespace owned by this plugin. */
 		const NS = "dsh-kanban";
 		/**
@@ -1976,7 +1969,6 @@ body .kb-detail-modal { width: min(560px, 100%); }
 				locale: NS
 			}, KanbanPanelIcon));
 		}
-		//#endregion
 		exports.apply = apply;
 		exports.inject = inject;
 		return module.exports;

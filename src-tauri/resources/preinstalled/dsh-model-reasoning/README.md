@@ -1,5 +1,7 @@
 # Smoothly Model Reasoning (Smoothly MR)
 
+English | [简体中文](README.zh.md)
+
 [![npm version](https://img.shields.io/npm/v/dsh-model-reasoning.svg)](https://www.npmjs.com/package/dsh-model-reasoning)
 [![npm downloads](https://img.shields.io/npm/dm/dsh-model-reasoning.svg)](https://www.npmjs.com/package/dsh-model-reasoning)
 [![license MIT](https://img.shields.io/npm/l/dsh-model-reasoning.svg)](LICENSE)
@@ -29,7 +31,11 @@ updates cannot clobber it.
 
 The configuration lives on the **Plugins page**, on this bundle's detail page
 (**Plugins → dsh-model-reasoning**, section **「思磨力提供方参数 / Smoothly
-MR」**). Pick any provider route — every entry in the `llm-pi-ai`
+MR」**). Since v0.3.1 the same page also registers a **settings section**
+(**Settings → 思磨力提供方参数**): when the shell ships this bundle as an
+installation-owned preinstall (not a profile dependency), the Plugins page does
+not list it and the settings section is the only entry point; npm/profile
+installs get both. Pick any provider route — every entry in the `llm-pi-ai`
 `providers` dict is editable here, catalog routes included — and manage it in
 five parameter groups:
 
@@ -104,7 +110,7 @@ hinted while the settings document loads.
 
 **Prerequisites:** a DeepSeek Harness install with the `dsh` CLI, plus [pnpm](https://pnpm.io) (the `dsh plugin` command runs pnpm under the hood). This is an installable **bundle** — it is loaded by `dsh`, not imported as a library.
 
-**Compatibility:** since v0.3.0 the configuration is registered on the Plugins page (`plugins.bundle.config`, keyed by the bundle name), so it needs a dsh build whose plugin manager declares that slot (dsh 0.2.x). Since v0.2.5 the page reads through the settings-forms service (`ctx.configForms`) and writes through the settings **Remote** namespace (`ctx.remote.settings`, the write path since v0.2.2); dsh builds older than 0.1.7 — which removed the predecessor `settingsScope` client seam — are not supported (v0.2.4 remains the release for dsh 0.1.2–0.1.6). The floor is also declared in `package.json` as an optional `@deepseek-ai/dsh-client-ui-settings` peer dependency (`>=0.1.7-rc.1`), making it machine-readable for the peer gate that ships from dsh 0.1.7-rc.1 on: an out-of-range bundle is refused with the exact `dsh plugin allow-version` remedy. Runtimes older than that gate evaluate no peers, so nothing refuses them: on 0.1.2–0.1.6 the page simply never loads, while the 0.1.7 alphas (seam present, gate absent) work as before.
+**Compatibility:** since v0.3.0 the configuration is registered on the Plugins page (`plugins.bundle.config`, keyed by the bundle name), so it needs a dsh build whose plugin manager declares that slot (dsh 0.2.x); since v0.3.1 the same component also registers a `settings.section` for deployments whose Plugins page does not list the bundle (the shell's installation-owned preinstall), and `package.json` declares `dsh.bundle.listedByDefault: true` for a plugin manager that honours the flag. Since v0.2.5 the page reads through the settings-forms service (`ctx.configForms`) and writes through the settings **Remote** namespace (`ctx.remote.settings`, the write path since v0.2.2); dsh builds older than 0.1.7 — which removed the predecessor `settingsScope` client seam — are not supported (v0.2.4 remains the release for dsh 0.1.2–0.1.6). The floor is also declared in `package.json` as an optional `@deepseek-ai/dsh-client-ui-settings` peer dependency (`>=0.1.7-rc.1`), making it machine-readable for the peer gate that ships from dsh 0.1.7-rc.1 on: an out-of-range bundle is refused with the exact `dsh plugin allow-version` remedy. Runtimes older than that gate evaluate no peers, so nothing refuses them: on 0.1.2–0.1.6 the page simply never loads, while the 0.1.7 alphas (seam present, gate absent) work as before.
 
 ### From npm (recommended)
 
@@ -114,7 +120,7 @@ The package is published to npm as `dsh-model-reasoning`:
 dsh plugin --profile web add dsh-model-reasoning
 ```
 
-This installs the prebuilt bundle and appends it to the `web` profile. Then **restart `dsh web`** and open **Plugins → dsh-model-reasoning** (the bundle's own configuration page).
+This installs the prebuilt bundle and appends it to the `web` profile. Then **restart `dsh web`** and open **Plugins → dsh-model-reasoning** (the bundle's own configuration page); on a shell that ships this bundle as a preinstall, open **Settings → 思磨力提供方参数** instead (it is the same page).
 
 ### From git
 

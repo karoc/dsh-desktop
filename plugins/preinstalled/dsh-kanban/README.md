@@ -1,5 +1,7 @@
 # Smoothly Kanban
 
+English | [简体中文](README.zh.md)
+
 [![license MIT](https://img.shields.io/npm/l/dsh-kanban.svg)](LICENSE)
 
 Smoothly Kanban（**思磨力看板**）is an **external** DeepSeek Harness plugin: a cross-session, cross-branch, persistent **plan / todo kanban board**.
@@ -227,7 +229,7 @@ shipped, not part of the user-facing `test` chain).
 }
 ```
 
-The file shape is validated: a missing file reads as an empty board; a structurally broken file fails loud instead of being silently repaired (so a hand edit gone wrong never loses data quietly).
+The file shape is validated: a missing file reads as an empty board; a structurally broken file fails loud instead of being silently repaired (so a hand edit gone wrong never loses data quietly). **Timestamps are tolerated as strings (since 0.2.15)**: `createdAt`/`updatedAt` written as ISO 8601 (or any `Date.parse`-able string) are normalized to epoch milliseconds before validation; writes are always numeric. Every other shape violation still fails closed.
 
 ## Install
 

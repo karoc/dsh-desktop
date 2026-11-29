@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { setTimeout as setTimeout$1 } from "node:timers/promises";
-//#region src/board-core.ts
+// src/board-core.ts
 /**
 * Core kanban domain: a workspace-scoped KANBAN.json file with card CRUD.
 *
@@ -105,6 +105,47 @@ function missingCardFields(card) {
 	return missing;
 }
 /**
+* Parse a timestamp field that may have been written as a string (ISO 8601 etc.)
+* into epoch milliseconds. Numbers pass through; unparseable values stay undefined
+* so {@link isBoardCard} still rejects them (fail-closed).
+* @param value - a card's `createdAt`/`updatedAt` candidate.
+* @returns epoch ms when the value is a finite number or a parseable date string, otherwise `undefined`.
+*/
+function epochOf(value) {
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value !== "string" || value.trim() === "") return void 0;
+	const parsed = Date.parse(value);
+	return Number.isFinite(parsed) ? parsed : void 0;
+}
+/**
+* Normalize timestamp fields a hand-edited or migrated KANBAN.json may carry as
+* strings. **Only** `createdAt`/`updatedAt` are touched: one such card used to reject
+* the whole board (2026-11-28, workspace "Structo"), because {@link isBoardData}
+* requires numbers for every card. Every other shape violation still fails loud.
+* Works for both `{ version, cards }` and `{ version, archived }` documents.
+* @param value - the parsed JSON value.
+* @returns the same document with parseable timestamp strings replaced by epoch ms.
+*/
+function normalizeBoardTimestamps(value) {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+	const doc = { ...value };
+	const normalizeCard = (card) => {
+		if (typeof card !== "object" || card === null || Array.isArray(card)) return card;
+		const record = card;
+		const createdAt = epochOf(record.createdAt);
+		const updatedAt = epochOf(record.updatedAt);
+		if (createdAt === void 0 && updatedAt === void 0) return card;
+		return {
+			...record,
+			...createdAt === void 0 ? {} : { createdAt },
+			...updatedAt === void 0 ? {} : { updatedAt }
+		};
+	};
+	if (Array.isArray(doc.cards)) doc.cards = doc.cards.map(normalizeCard);
+	if (Array.isArray(doc.archived)) doc.archived = doc.archived.map(normalizeCard);
+	return doc;
+}
+/**
 * Read the board document for one workspace. A missing file yields the empty
 * board; a structurally invalid document throws (never silently repaired, so a
 * hand-edited KANBAN.json that breaks shape fails loud instead of losing data).
@@ -122,7 +163,7 @@ async function readBoard(cwd) {
 	}
 	let parsed;
 	try {
-		parsed = JSON.parse(raw);
+		parsed = normalizeBoardTimestamps(JSON.parse(raw));
 	} catch (error) {
 		throw new Error(`kanban: ${path} is not valid JSON: ${error.message}`);
 	}
@@ -147,7 +188,7 @@ function readBoardSync(cwd) {
 	}
 	let parsed;
 	try {
-		parsed = JSON.parse(raw);
+		parsed = normalizeBoardTimestamps(JSON.parse(raw));
 	} catch (error) {
 		throw new Error(`kanban: ${path} is not valid JSON: ${error.message}`);
 	}
@@ -210,7 +251,7 @@ async function archiveExcessDone(cwd, board) {
 	if (raw !== void 0) {
 		let parsed;
 		try {
-			parsed = JSON.parse(raw);
+			parsed = normalizeBoardTimestamps(JSON.parse(raw));
 		} catch (error) {
 			throw new Error(`kanban: archive ${path} is not valid JSON (${error.message}); refusing to overwrite it`);
 		}
@@ -520,8 +561,7 @@ async function removeCard(cwd, id) {
 		};
 	});
 }
-//#endregion
-//#region src/skill-sync.ts
+// src/skill-sync.ts
 /**
 * kanban-use skill copy installer (host half) — the FALLBACK delivery path.
 *
@@ -606,8 +646,7 @@ async function ensureSkillInstalled(home = homedir()) {
 		console.warn(`[dsh-kanban] could not auto-install the kanban-use skill (${error.message}) — run install-skill.mjs manually`);
 	}
 }
-//#endregion
-//#region src/note-files.ts
+// src/note-files.ts
 /**
 * Agent Note file naming (dependency-free so the unit gates can run in CI).
 *
@@ -640,8 +679,7 @@ function noteFileName(topic, date = /* @__PURE__ */ new Date()) {
 	const hash = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
 	return `${localDate(date)}-${base}${asciiOnly ? "" : `-${hash}`}.md`;
 }
-//#endregion
-//#region src/skill-register.ts
+// src/skill-register.ts
 /**
 * kanban-use skill delivery through the shell's own skill registry (host half).
 *
@@ -845,8 +883,7 @@ async function effectiveNoteSpec(cwd) {
 		hasOverrides: overrides.noteClasses !== void 0 || overrides.noteFormat !== void 0 || overrides.nonTrivialDefinition !== void 0
 	};
 }
-//#endregion
-//#region src/index.ts
+// src/index.ts
 const name = "dsh-kanban";
 const inject = [
 	"tools",
@@ -1889,5 +1926,4 @@ function registerWebApi(ctx) {
 		});
 	}
 }
-//#endregion
 export { NOTE_CLASSES, apply, ensureSkillInstalled, inject, literalPromptText, name, parseSkillMarkdown, registerSkillRuntime, skillSourceFile, skillTargetFile };

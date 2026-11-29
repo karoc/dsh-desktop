@@ -2124,6 +2124,13 @@ window.__ModuleLoader__.load({
 				locale: NS,
 				inject: injected
 			}, ProviderParamsSection));
+			ctx.slots.inject("settings.section", () => ctx.slots.register({
+				name: "settings.section",
+				id: "dsh-model-reasoning",
+				order: 30,
+				label: () => t("nav"),
+				inject: injected
+			}, ProviderParamsSection));
 		}
 		//#endregion
 		exports.apply = apply;
