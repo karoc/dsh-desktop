@@ -1,6 +1,6 @@
 {
   "name": "dsh-kanban",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "description": "Smoothly Kanban (思磨力看板): external DeepSeek Harness plugin — a cross-session, workspace-scoped kanban board for plans and todos, persisted to a git-trackable KANBAN.json. Model-facing tools (board_list/board_add/board_update/board_remove) plus a sidebar '思磨力看板' entry with a global-panel three-column board page (sidebar glyph + the keyed main panel, no overlay).",
   "type": "module",
   "main": "lib/index.js",
