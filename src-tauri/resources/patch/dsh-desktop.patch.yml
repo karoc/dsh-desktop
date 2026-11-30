@@ -3,11 +3,14 @@
 # the official @deepseek-ai/dsh package is never modified, so updating dsh to
 # the latest npm release cannot wipe this plugin.
 #
-# 这里只剩通知插件：插件管理已交给 dsh 自带的 Web 侧边栏 Plugins 页
-# （0.1.6-alpha.2 起），壳内的 @dsh-desktop/plugin-console 面板已整体移除。
+# 这里注入壳自有的客户端插件：通知 + 预装插件卡片。插件管理已交给 dsh
+# 自带的 Web 侧边栏 Plugins 页（0.1.6-alpha.2 起），壳内的
+# @dsh-desktop/plugin-console 面板已整体移除。
 - insert:
     - id: desktop-notifications
       name: '@dsh-desktop/client-notifications'
+    - id: desktop-preinstalled
+      name: '@dsh-desktop/client-preinstalled'
 # 0.1.7-rc.2 起上游把侧栏浏览器页门控到 profileContext.name === 'desktop'
 # （packages/bundle/web-app/cordis.patch.yml），而外部壳只能用 profile 'web'
 # （CLI 硬拒 `--profile desktop`）→ 这里按官方 README 的写法显式覆盖回启用。

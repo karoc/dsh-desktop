@@ -111,8 +111,8 @@ check('用户自装插件（未随壳分发）不隔离', () => {
 // ── --patch overlay（注入插件的地板守卫输入） ───────────────────────────────
 check('真实 overlay：只有带 name 的 insert 项算"注入插件"，覆盖条目不算', () => {
   const { blocks, insertPlugins } = parsePatchOverlay(readFileSync(OVERLAY, 'utf8'))
-  assert.deepEqual(insertPlugins.map((p) => p.name), [PLUGIN_NAME])
-  assert.equal(insertPlugins[0].id, 'desktop-notifications')
+  assert.deepEqual(insertPlugins.map((p) => p.name), [PLUGIN_NAME, '@dsh-desktop/client-preinstalled'])
+  assert.deepEqual(insertPlugins.map((p) => p.id), ['desktop-notifications', 'desktop-preinstalled'])
   assert.deepEqual(blocks.map((b) => b.kind), ['insert', 'override'])
   assert.equal(blocks[1].id, 'ui-sidebar-browser')
 })
@@ -141,14 +141,16 @@ check('摘一个 insert 项：同块其它 insert 项、覆盖条目、注释都
   assert.match(out.text, /# 段尾注释/, '段尾注释必须保留')
 })
 
-check('摘掉唯一 insert 项：连空的 `- insert:` 一起删，覆盖条目与换行结尾仍在', () => {
+check('摘掉全部 insert 项：连空的 `- insert:` 一起删，覆盖条目与换行结尾仍在', () => {
   const text = readFileSync(OVERLAY, 'utf8')
-  const out = stripPatchPlugins(text, [PLUGIN_NAME])
-  assert.deepEqual(out.removed, [PLUGIN_NAME])
+  const out = stripPatchPlugins(text, [PLUGIN_NAME, '@dsh-desktop/client-preinstalled'])
+  assert.deepEqual(out.removed, [PLUGIN_NAME, '@dsh-desktop/client-preinstalled'])
   assert.deepEqual(out.residual, [])
   assert.ok(!/- insert:/.test(out.text), '空的 insert 块必须整块删除（YAML 里 null 与"没有这条"语义不同）')
   assert.ok(!out.text.includes(PLUGIN_NAME), '插件名不得残留')
+  assert.ok(!out.text.includes('@dsh-desktop/client-preinstalled'), '第二个插件名也不得残留')
   assert.ok(!out.text.includes('desktop-notifications'), '目标 id 行也不得残留')
+  assert.ok(!out.text.includes('desktop-preinstalled'), '第二个目标 id 行也不得残留')
   assert.match(out.text, /^- id: ui-sidebar-browser$/m)
   assert.match(out.text, /^ {2}disabled: false$/m)
   assert.ok(out.text.endsWith('\n'), '必须以换行结尾（否则后续追加会粘成一行，见 test-patch-targets）')

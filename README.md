@@ -73,6 +73,10 @@ plugins/dsh-client-notifications/
   client.js                浏览器半边：监听 pendingInteraction / running 沿，
                            经桥发通知、消费 /pending-open 打开会话
   index.js                 Node 半边：空实现（占位）
+plugins/dsh-client-preinstalled/
+  client.js                浏览器半边：在官方插件页注册「预装插件」卡片
+                           （plugins.item），列出 4 个预装插件的版本与入口
+  index.js                 Node 半边：空实现（占位）
 .dsh/skills/               排障技能（Windows 桌面壳安装/启动调试方法论）
 .github/workflows/build.yml  windows-latest 出 NSIS；门禁：7z 断言 + runtime smoke；v* tag 发 Release
 LICENSE                   MIT
@@ -133,7 +137,7 @@ node_modules 符号链接树、写迁移标记、绝不上移覆盖已有新数�
 ## 本地验证（Linux 可跑的部分）
 
 ```bash
-npm test                 # 全量 36 套（35 条 node 直接可跑 + 1 条条件式）：清单一致性 / overlay 目标行 / 升级标记 /
+npm test                 # 全量 37 套（36 条 node 直接可跑 + 1 条条件式）：清单一致性 / overlay 目标行 / 升级标记 /
                          #   通知插件 / 控制面 / 代理 / 代理e2e / 启动页设置 / 壳顶栏契约 / 壳不吞页面原生行为
                          #   （拖放与外链，见下）/ 壳引导桩（纯 Node，无浏览器）/ 启动器扫动 / 请求头预算 /
                          #   半截安装自愈 / 副本一致性 / 版本比较 parity /
@@ -424,8 +428,12 @@ Electron 壳一致。切换后**必须刷新页面**（注入前缀只在页面�
 
 ## 注入原理（为什么更新 dsh 不会冲掉通知）
 
-1. `dsh web --patch <file>` 把一行 loader 条目插入 web profile：
-   `{ id: desktop-notifications, name: '@dsh-desktop/client-notifications' }`。
+1. `dsh web --patch <file>` 把 loader 条目插入 web profile：
+   `{ id: desktop-notifications, name: '@dsh-desktop/client-notifications' }`，
+   以及 `{ id: desktop-preinstalled, name: '@dsh-desktop/client-preinstalled' }`
+   （后者在官方插件页注册「预装插件」卡片；dsh 0.2.x 的插件页只列 profile
+   `dependencies` / 官方 / 出错的 bundle，预装包不在 dependencies 里 → 靠这张卡
+   可见，且保持不可单独卸载的预装语义）。
 2. `dsh-client-modules` 节点半端扫描 loader 条目里声明了
    `dsh.client.platform: web` 的包，读取其 `exports["./client"]`，以
    `/plugins/<id>/client.js` 提供到浏览器（`window.__DSH_BOOT__` 名册）。
