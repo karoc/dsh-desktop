@@ -137,7 +137,7 @@ node_modules 符号链接树、写迁移标记、绝不上移覆盖已有新数�
 ## 本地验证（Linux 可跑的部分）
 
 ```bash
-npm test                 # 全量 38 套（37 条 node 直接可跑 + 1 条条件式）：清单一致性 / overlay 目标行 / 升级标记 /
+npm test                 # 全量 39 套（37 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / 升级标记 /
                          #   通知插件 / 控制面 / 代理 / 代理e2e / 启动页设置 / 壳顶栏契约 / 壳不吞页面原生行为
                          #   （拖放与外链，见下）/ 壳引导桩（纯 Node，无浏览器）/ 启动器扫动 / 请求头预算 /
                          #   半截安装自愈 / 副本一致性 / 版本比较 parity /
@@ -634,11 +634,15 @@ MIT
   （它是 `dsh-watch` 的**第二个写者**，与下方本机 timer 并行 —— 见「幂等 / 单写者 / 刹车 / 对账」），
   比地板新就开/更新 `dsh-upgrade` issue（含门槛倒计时与适配清单）——门槛文案按**实际门槛**打印
   `${threshold}h 截止`：**所有通道统一 6h**（2026-11-18 起取消预发布 24h best-effort），可用 `--sla-hours` 覆盖；
-  `tag-dispatch.yml` 每 10 分钟扫最近 20 个 Release，对「有 tag 但资产 <3 且尚无构建运行」的版本补派发
-  `workflow_dispatch`（release-please 用 API 打 tag ⇒ 不触发 push 事件，故必须补派发）。"尚无构建运行"的判据是
-  **服务端过滤**：`runs?branch=<tag>&per_page=1` 的 `total_count`（不是"拉最近 100 条运行再在客户端筛"——
-  本仓 build.yml 的运行数已达 800 次（审计当时 799），老 tag 的运行早落在 100 条之外：实测
-  `total_count(v0.11.0)=1`，而旧判据筛出 `0` ⇒ 资产长期 <3 时每 10 分钟重复派发）。
+  `tag-dispatch.yml` 扫最近 20 个 Release，对「有 tag 但资产 <3」的版本补派发 `workflow_dispatch`
+  （release-please 用 API 打 tag ⇒ 不触发 push 事件，故必须补派发）。**节奏**：真正的 10 分钟心跳是**本机**
+  `dsh-tagdispatch.timer`（`*:0/10` → `gh workflow run tag-dispatch.yml`）；GitHub `schedule` 实测被降到
+  2–6h 一次（2026-12-01 审计：min 3.16h / median 7.19h / max 11.71h），只是机器关机时的兜底。
+  **判定**（2026-12-01 起，`scripts/test-tag-dispatch-policy.mjs` 守）：`runs?branch=<tag>` 有
+  queued/in_progress ⇒ 跳过（避免与 build 的 cancel-in-progress 互相取消）；有 success ⇒ 跳过；
+  只有 failure/cancelled/timed_out ⇒ 冷却 30 分钟后重派、最多 3 条失败 run。单条派发失败不中断整轮
+  （跑完汇总，有失败才红）。`branch=<tag>` 的过滤依赖实测行为：tag 运行的 `head_branch` 就是 tag 名
+  （2026-12-01 复核 v0.29.0）。
 
 - **告警如何送达**（2026-10-20 起，`dsh-watch` / `dsh-sla-report` 共用）：这两个脚本的 issue 都是 bot
   （`GITHUB_TOKEN`）创建的，而 GitHub 的推送默认只覆盖「参与中 / 被 @ 提及 / 被赋值」的线程 ——

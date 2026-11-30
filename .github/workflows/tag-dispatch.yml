@@ -1,20 +1,27 @@
 # tag 构建补派发（自动化方案 P0，docs/2026-10-17-dsh-upgrade-automation-plan.md §3.3）
 #
+# 触发节奏（2026-12-01 审计修正）：真正的 10 分钟心跳是**本机**
+# dsh-tagdispatch.timer（OnCalendar=*:0/10）→ gh workflow run tag-dispatch.yml；
+# GitHub 的 schedule 被实测降频到 2–6h 一次（min 3.16h / median 7.19h / max 11.71h），
+# 只是机器关机时的兜底。不要把 GitHub schedule 当 10 分钟 SLA。
+#
 # 为什么需要它：release-please 用 **GitHub API** 打 tag，而 API 创建的 tag **不触发 push 事件** ⇒
-# `v*` 的 build 从不自动跑（历史证据：每个 v0.18.x 的构建运行 event 都是 workflow_dispatch，
-# 没有一个 push；v0.11.0 的 Release 最终 assets 为空）。
+# `v*` 的 build 从不自动跑；本工作流扫最近 20 个 Release：**Release 已存在但资产数 < 3** 时
+# 补发一次 `workflow_dispatch`。零 secret，只用 GITHUB_TOKEN（actions: write）。
 #
-# 本工作流每 10 分钟扫最近 20 个 Release：**Release 已存在但资产数 < 3、且该 tag 尚无构建运行**时，
-# 补发一次 `workflow_dispatch`。这是**零 secret** 方案（只用 GITHUB_TOKEN 的 actions: write），
-# 明确不引入 RELEASE_PLEASE_TOKEN —— 2026-09-22 的凭证面否决依然有效。
+# 幂等/重试语义（2026-12-01 审计修正）：旧判据只看 runs 的 total_count ——
+#   build 失败/被取消后 assets 仍 <3，但该 tag 已有一条 run ⇒ 永不重试（v0.16.0 曾靠人工重派）。
+# 现在按状态判断：
+#   - 有 queued/in_progress ⇒ 跳过（避免 build.yml 的 cancel-in-progress 互相取消）；
+#   - 有 success ⇒ 跳过（资产不全另有原因，不重复烧构建）；
+#   - 只有 failure/cancelled/timed_out ⇒ 冷却 30 分钟后允许重派，最多 3 条失败 run；
+#   - 单条派发失败不中断整轮：跑完所有 release，最后汇总，有失败才让 job 红。
 #
-# 幂等保证：① 资产够 3 个 ⇒ 跳过；② 已有该 tag 的构建运行（排队/进行中/完成）⇒ 跳过。
+# 判据依据：runs?branch=<tag> 的 head_branch 实测就是 tag 名（2026-12-01 复核 v0.29.0）。
 #
 # "已有构建运行"的判据（2026-10-19 审计修正）：旧写法拉最近的 100 条运行再在客户端 select head_branch，
 # 而本仓已有 799 条运行 ⇒ 老 tag（如 v0.11.0）的运行早已落在 100 条之外，被判成"没有构建"⇒
-# 资产长期 <3 时**每 10 分钟重复派发**。现在改成**服务端按 branch 过滤**并读 total_count：
-#   gh api "repos/$REPO/actions/workflows/build.yml/runs?branch=$tag&per_page=1" --jq '.total_count'
-# total_count 是该 branch 全部运行数（不分状态、不受默认分页影响），语料与旧判据一致。
+# 资产长期 <3 时**每 10 分钟重复派发**。现在改成**服务端按 branch 过滤**并读 total_count。
 name: tag-dispatch
 
 on:
@@ -45,24 +52,48 @@ jobs:
           echo "最近 Release（tag / 资产数）："; cat /tmp/releases.tsv
 
           dispatched=0
+          skipped=0
+          failed=0
           while IFS=$'\t' read -r tag assets; do
             case "$tag" in v*) ;; *) echo "跳过非版本 tag: $tag"; continue ;; esac
             if [ "${assets:-0}" -ge 3 ]; then continue; fi
-            # 服务端过滤 + total_count：与"最近 100 条运行"无关，老 tag 也能正确判
-            runs=$(gh api "repos/$REPO/actions/workflows/build.yml/runs?branch=$tag&per_page=1" --jq '.total_count')
-            if [ "${runs:-0}" -gt 0 ]; then
-              echo "$tag: 已有 $runs 次构建运行，跳过"
-              continue
+            runs_json=$(gh api "repos/$REPO/actions/workflows/build.yml/runs?branch=$tag&per_page=10")
+            decision=$(printf '%s' "$runs_json" | jq -r --argjson now "$(date +%s)" '
+              # POLICY_JQ_BEGIN
+              .workflow_runs as $runs
+              | if any($runs[]; .status == "queued" or .status == "in_progress") then "skip: in-flight"
+                elif any($runs[]; .conclusion == "success") then "skip: success"
+                else
+                  [$runs[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out"))] as $bad
+                  | if ($bad | length) >= 3 then "skip: attempt-cap"
+                    elif (($bad | length) > 0) and (($now - (($bad | map((.updated_at // .created_at)) | max) | fromdateiso8601)) < 1800) then "skip: cooldown"
+                    else "dispatch"
+                    end
+                end
+              # POLICY_JQ_END
+            ')
+            if [ "$decision" = "dispatch" ]; then
+              if gh workflow run build.yml --ref "$tag" --repo "$REPO"; then
+                echo "已补派发构建：$tag（当前资产数 $assets）"
+                dispatched=$((dispatched + 1))
+              else
+                echo "::warning::补派发失败：$tag"
+                failed=$((failed + 1))
+              fi
+            else
+              echo "$tag: 已有构建运行（$decision），跳过"
+              skipped=$((skipped + 1))
             fi
-            # --repo 必写：job 没有 checkout，cwd 不是 git 仓库；gh 不带 --repo 会先解析
-            # 当前目录的仓库，报 `failed to run git: fatal: not a git repository`（2026-11-30 日志实证）。
-            gh workflow run build.yml --ref "$tag" --repo "$REPO"
-            echo "已补派发构建：$tag（当前资产数 $assets）"
-            dispatched=$((dispatched + 1))
           done < /tmp/releases.tsv
 
           {
             echo "### tag-dispatch"
             echo ""
-            echo "本轮补派发次数：**$dispatched**"
+            echo "- 本轮补派发：**$dispatched**"
+            echo "- 跳过（已有运行）：**$skipped**"
+            echo "- 派发失败：**$failed**"
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$failed" -gt 0 ]; then
+            echo "::error::$failed 个 release 派发失败（其余 release 已处理，见上方日志）"
+            exit 1
+          fi
