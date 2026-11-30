@@ -54,7 +54,9 @@ jobs:
               echo "$tag: 已有 $runs 次构建运行，跳过"
               continue
             fi
-            gh workflow run build.yml --ref "$tag"
+            # --repo 必写：job 没有 checkout，cwd 不是 git 仓库；gh 不带 --repo 会先解析
+            # 当前目录的仓库，报 `failed to run git: fatal: not a git repository`（2026-11-30 日志实证）。
+            gh workflow run build.yml --ref "$tag" --repo "$REPO"
             echo "已补派发构建：$tag（当前资产数 $assets）"
             dispatched=$((dispatched + 1))
           done < /tmp/releases.tsv
