@@ -54,6 +54,9 @@ prewarm would be a cheap local workaround if it existed.
   cold/warm gap, at the cost of ~2–4s of extra startup I/O. Only worth it if we accept startup cost.
 - **Verdict could change** if a future dsh exposes an HTTP RPC for the list methods, or if upstream adds
   caching (then neither is needed).
+- **2026-12-02 口径修正**：热态 click→ready 实测已降到 0.36s（本机 harness，见下节），上文 cold/warm
+  差值里含整页重载，预暖收益上限应改由「冷态 click→ready − 0.36s」定义；该冷态差值目前无可信数据，
+  需 Windows 冷启动后跑同一 harness 才能定。
 
 ## Evidence
 
@@ -66,3 +69,24 @@ prewarm would be a cheap local workaround if it existed.
   `:237` (`open` frame); server frames in `stream-server.ts`.
 - Cold/warm measurement and the upstream profile: see
   `.agents/notes/upstream-issues/2026-11-17-plugin-page-first-open-blocks-event-loop.md`.
+
+## 2026-12-02 复测：统一口径 + 热态基线（harness）
+
+测量工具落地为 `scripts/measure-plugin-first-open.mjs`（口径与用法见
+[plugin-first-open-harness](../implemented/testing/2026-12-02-plugin-first-open-harness.md)）。口径从
+「整页重载 + 打开」收敛为 **click→ready**：点 Plugins → 三个插件管理 RPC 全部有响应 → 2×rAF →
+body 文本增长 ≥200 字符；同一窗口并行测服务端响应性（每 100ms `GET /` 的最大延迟）。
+
+本机实测（dsh 0.2.3-alpha.3-841f76d，Linux/WSL2，headless Chrome 158，5 次，**热态**——dsh web 进程未
+重启，OS page cache 已热）：
+
+- click→ready：p50 360.1ms / best 346.3ms / worst 390.7ms（扣掉 Playwright 点击派发后 p50Net 289.6ms）；
+- RPC 分项：`pluginInventory/list` 54–71ms，`listBundles` / `listPlugins` 191–225ms；
+- 服务端峰值 127–171ms（空闲样本 3–5ms）；页面最大帧间隔 34–46ms；
+- 5/5 run 成功；gate（热态 p50<1.5s 且 best<2s）通过。
+
+**对上文的修正**：旧数「热态 2110–3124ms」是**整页重载 + 打开**，把页面加载算进了热态一侧（本机
+nav→侧边栏另计 717–829ms）；只算点击这一下，热态是 0.36s。因此「冷态约为热态一半」只在「重载+打开」
+口径下成立，不能推出「插件 sweep 在热态还要 2s」。本机冷态无法复测（重启服务被禁止），所以 OS 缓存
+预暖的收益上限 = 冷态 click→ready 与 0.36s 之差，这个差值目前**没有**可信数据，需 Windows 冷启动后
+立刻跑同一 harness 才能定。
