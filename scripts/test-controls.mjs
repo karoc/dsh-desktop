@@ -134,6 +134,14 @@ const controls = [
     mutate: (s) => s.replace(' --repo "$REPO"', ''),
     suite: 'scripts/test-tag-dispatch-workflow.mjs',
   },
+  {
+    // 2026-12-02（PR3）：e2e-create-release 是常驻 main、带 contents: write 的**写入工具**。
+    // 把权限降成 read（或反向越权）都必须被契约门禁立刻抓住——它是这条门禁存在的理由。
+    name: 'e2e-create-release 的 contents 写权限被改掉 ⇒ e2e 契约门禁必须红',
+    target: '.github/workflows/e2e-create-release.yml',
+    mutate: (s) => s.replace('permissions:\n  contents: write', 'permissions:\n  contents: read'),
+    suite: 'scripts/test-e2e-tag-dispatch.mjs',
+  },
 ]
 
 let failures = 0
