@@ -134,6 +134,17 @@
 //   `--dry-run` 不落盘（"不写任何东西"是字面承诺）。`dsh-adapt` 的失败输出同样落盘，并把第 7 步
 //   每条 `FAIL <套件命令>` 原样转发（以前只剩 `N/N 套失败` 汇总，套件名丢失）。
 //
+// ── gh / GraphQL 传输重试（2026-12-02）────────────────────────────────────────
+//   01:48 的 ⑤ 合并实测 `proxyconnect tcp: dial tcp 127.0.0.1:44955: connect: connection refused`
+//   （run-with-proxy.sh 注入的代理端口已死，GitHub 直连可用）。gh 调用现在有界重试 3 次
+//   （2/5/10s、单次 120s）：前 2 次沿用当前代理，**最后一次尝试**（读=第 3 次；只有 2 次尝试的写=第 2 次）
+//   清空 `HTTPS_PROXY/HTTP_PROXY/https_proxy/http_proxy` 直连；日志逐次打印 `[retry] gh … 第 n/3 次失败`。
+//   写调用必须先证明「上一次没生效」才重试：
+//   pr merge 先 pr view（已 MERGED 即成功）、pr create 先按 head 查重（仅重试 1 次）、
+//   workflow run 先 buildRunCount（>0 视为已派发，0 才重试 1 次）、issue comment 先查同 digest 评论、
+//   label create 可重试；issue create 没有可靠幂等键 ⇒ 不重试。非传输错误（401/403/404/422）**从不**重试。
+//   重试耗尽的传输错误带 transport=true：不计目标失败计数，只走 A6 退避。
+//
 // ── systemd user timer 模板（本仓库**不**改你机器上的 systemd；只给模板）──────
 //   ~/.config/systemd/user/dsh-release-autopilot.service
 //     [Unit]
@@ -198,8 +209,11 @@ import {
   attemptCount, chooseTarget, clearAttempt, decayAttempts, DEFAULT_ATTEMPT_TTL_MS, DEFAULT_MIN_RETRY_MS,
   pipelineFingerprint, recordAttemptFailure,
 } from './lib/target-fallback.mjs'
-// 传输类失败（git fetch / 网络 / SSH）有界重试 + 不计数（2026-12-02）：网络抖动不能永久隔离版本。
-import { FETCH_RETRY, countsAsTargetFailure, isTransportFailure, retryTransport } from './lib/transport-retry.mjs'
+// 传输类失败（git fetch / gh HTTPS+代理 / 网络 / SSH）有界重试 + 不计数（2026-12-02）：
+// 网络抖动不能永久隔离版本；gh 写调用另有幂等守卫（scripts/lib/transport-retry.mjs 的 retryGh）。
+import {
+  FETCH_RETRY, GH_RETRY, countsAsTargetFailure, isTransportFailure, retryGh, retryTransport,
+} from './lib/transport-retry.mjs'
 // AI-in-the-loop 升级（2026-11-28）：脚本修不了时把现场落成请求，由值班 agent 会话诊断。
 import { buildEscalation, lastHandledAt, shouldEscalate, writeEscalation } from './lib/escalation.mjs'
 
@@ -586,10 +600,12 @@ function endStage(name, detail = '') {
   STATE.currentStage = null
 }
 class AutopilotError extends Error {
-  constructor(exitCode, message, { waiting = false } = {}) {
+  constructor(exitCode, message, { waiting = false, transport = false } = {}) {
     super(message)
     this.exitCode = exitCode
     this.waiting = waiting
+    // 传输/环境类失败（git fetch 或 gh 重试耗尽）：主 catch 据此**不计入**目标版本失败计数。
+    this.transport = transport
   }
 }
 const fail = (code, message, extra) => { throw new AutopilotError(code, message, extra) }
@@ -668,21 +684,59 @@ function persistDetail(tool, r) {
   }
 }
 /** 子进程失败的唯一出口：摘要（首行 + 末 3 行）+ 完整输出落盘路径。 */
-function failChild(code, label, r, tool) {
+function failChild(code, label, r, tool, extra = {}) {
   const why = r.error ? `spawn error: ${r.error}` : `exit=${r.status}${r.signal ? ` signal=${r.signal}` : ''}`
   const detail = persistDetail(tool, r)
-  fail(code, `${label} 失败（${why}）：${tail(r.stderr || r.stdout)}${detail ? `（完整输出：${detail}）` : ''}`)
+  throw new AutopilotError(code, `${label} 失败（${why}）：${tail(r.stderr || r.stdout)}${detail ? `（完整输出：${detail}）` : ''}`, extra)
 }
 function mustRun(cmd, args, label, { code = 1, ...runOpts } = {}) {
   const r = run(cmd, args, runOpts)
   if (r.status !== 0) failChild(code, label, r, detailToolName(cmd, args))
   return r
 }
-function gh(args, { allowFail = false, timeout = 120 * 1000 } = {}) {
-  const r = run(GH, args, { timeout })
-  if (!allowFail && r.status !== 0) {
-    failChild(1, `gh ${args[0]}${args[1] ? ' ' + args[1] : ''}`, r, detailToolName(GH, args))
+/**
+ * gh 调用出口（2026-12-02：带传输重试）。
+ *
+ * 读调用默认 3 次（2/5/10s、单次 120s）；前 2 次沿用当前代理，最后一次尝试清空四个 proxy 变量直连
+ * （本机代理 44955 偶发 refused，直连 GitHub 可用；只有 2 次尝试的写调用，第 2 次就是最后一次）。
+ * 写调用必须显式给 `attempts` + 幂等 `guard`，
+ * 或显式 `attempts: 1` 表示「没有可靠幂等键 ⇒ 不重试」。非传输错误（401/403/404/422）从不重试。
+ * 重试耗尽的传输错误抛 transport=true 的 AutopilotError；allowFail 时把 r.transport 交给调用方。
+ */
+function gh(args, {
+  allowFail = false,
+  timeout = GH_RETRY.timeoutMs,
+  attempts = GH_RETRY.attempts,
+  guard = null,
+  label = null,
+} = {}) {
+  const name = label ?? `gh ${args[0]}${args[1] ? ' ' + args[1] : ''}`
+  const why = (r) => (r.error ? `spawn error: ${r.error}` : `exit=${r.status}${r.signal ? ` signal=${r.signal}` : ''}`)
+  const outcome = retryGh((attempt, env) => run(GH, args, { timeout, env }), {
+    attempts,
+    backoffsMs: GH_RETRY.backoffsMs,
+    sleep: sleepSync,
+    guard,
+    onRetry: ({ attempt, attempts: total, delayMs, result: r, nextDirect }) => {
+      log(`[retry] ${name} 第 ${attempt}/${total} 次失败（${why(r)}：${tail(r.stderr || r.stdout, 160)}），`
+        + `${Math.round(delayMs / 1000)}s 后重试${nextDirect ? '（清空 HTTPS_PROXY/HTTP_PROXY/https_proxy/http_proxy 直连）' : ''}`)
+    },
+  })
+  const r = outcome.result
+  r.transport = outcome.ok ? false : outcome.transport === true
+  r.guarded = outcome.guarded === true
+  if (outcome.guarded) r.guardValue = outcome.guardValue
+  if (outcome.ok) {
+    if (outcome.guarded) log(`[retry] ${name} 传输失败但服务端副作用已生效 —— 视为成功，不重复执行`)
+    else if (outcome.attemptsUsed > 1) log(`[retry] ${name} 第 ${outcome.attemptsUsed} 次成功（传输抖动已恢复）`)
+    return r
   }
+  if (outcome.guardFailed) {
+    log(`[warn] ${name} 传输失败后无法确认副作用是否生效（${short(outcome.guardError?.message, 200)}）—— 保守放弃重试`)
+  } else if (!outcome.transport) {
+    log(`[info] ${name} 是非传输错误（${tail(r.stderr || r.stdout, 160)}）—— 不重试`)
+  }
+  if (!allowFail) failChild(1, name, r, detailToolName(GH, args), { transport: outcome.transport === true })
   return r
 }
 function ghJson(args, opts = {}) {
@@ -690,7 +744,7 @@ function ghJson(args, opts = {}) {
   try {
     return JSON.parse(r.stdout)
   } catch {
-    fail(1, `gh ${args[0]} 返回的不是 JSON：${short(r.stdout, 200)}`)
+    fail(1, `gh ${args[0]} 返回的不是 JSON：${short(r.stdout, 200)}`, { transport: r.transport === true })
   }
 }
 function git(args, { code = 3, allowFail = false, cwd = ROOT, timeout = 10 * 60 * 1000 } = {}) {
@@ -912,7 +966,9 @@ function resolveIssue(target, floor) {
     ['dsh-upgrade', '上游 dsh 新版本待适配', '1d76db'],
     ['priority:high', '高优先级：自动化告警（dsh 升级 / 版本流水线）', 'b60205'],
   ]) {
-    gh(withRepo(['label', 'create', name, '--description', desc, '--color', color]), { allowFail: true })
+    // label create 可重试：同名 label 已存在时 GitHub 返回 422（非传输、不重试），不会产生重复副作用。
+    gh(withRepo(['label', 'create', name, '--description', desc, '--color', color]),
+      { allowFail: true, label: `gh label create ${name}` })
   }
   const attempts = [
     withRepo(['issue', 'create', '--title', `[dsh-autopilot] 自动适配 dsh ${target}`, '--body-file', bodyFile,
@@ -923,7 +979,9 @@ function resolveIssue(target, floor) {
   ]
   let last = null
   for (const args of attempts) {
-    const r = gh(args, { allowFail: true })
+    // issue create 没有可靠的幂等键（标题/正文都可能变，重复开单无法自动对账）⇒ 不重试；
+    // 外层三种 label 组合已经是兜底。
+    const r = gh(args, { allowFail: true, attempts: 1, label: 'gh issue create' })
     if (r.status === 0) {
       const num = /\/issues\/(\d+)\s*$/.exec(r.stdout.trim())?.[1]
       if (num) {
@@ -932,7 +990,7 @@ function resolveIssue(target, floor) {
     }
     last = r
   }
-  fail(3, `找不到也建不了 issue：${tail(last?.stderr || last?.stdout)}`)
+  fail(3, `找不到也建不了 issue：${tail(last?.stderr || last?.stdout)}`, { transport: last?.transport === true })
 }
 
 // ══ 分支 / PR ═══════════════════════════════════════════════════════════════
@@ -1148,8 +1206,24 @@ function buildPrBody(target, adapt) {
 function createPr(branch, target, adapt) {
   const bodyFile = workFile(`pr-${target}.md`)
   writeFileSync(bodyFile, buildPrBody(target, adapt))
-  const r = run(GH, withRepo(['pr', 'create', '--base', 'main', '--head', branch,
-    '--title', `fix(dsh): 适配上游 dsh ${target}（autopilot）`, '--body-file', bodyFile]), { timeout: 3 * 60 * 1000 })
+  const title = `fix(dsh): 适配上游 dsh ${target}（autopilot）`
+  const r = gh(withRepo(['pr', 'create', '--base', 'main', '--head', branch,
+    '--title', title, '--body-file', bodyFile]), {
+    allowFail: true,
+    timeout: 3 * 60 * 1000,
+    attempts: 1 + GH_RETRY.retriesForWrite,
+    label: 'gh pr create',
+    // 写调用只重试一次，且先按 head 查重：请求可能已被受理、响应丢了 ⇒ 复用已有 PR，绝不重复开单。
+    guard: () => {
+      const raced = findExistingPr(branch)
+      return raced ? { done: true, value: raced } : { done: false }
+    },
+  })
+  if (r.guarded && r.guardValue) {
+    const raced = r.guardValue
+    log(`[retry] gh pr create 传输失败但 PR #${raced.number} 已存在（head ${branch}）—— 复用，不重复开单`)
+    return { number: raced.number, url: raced.url ?? '', state: String(raced.state ?? 'OPEN'), title: raced.title ?? title }
+  }
   if (r.status !== 0) {
     // 分支已推、PR 没开成 = 半截分支：只有本次新建的分支才删（既有孤儿分支不替人做主）。
     // 删之前再查一次 PR：并发跑时另一实例可能刚建好 PR，删分支会把它的 PR 弄断。
@@ -1163,12 +1237,12 @@ function createPr(branch, target, adapt) {
         log(`[warn] PR 创建失败，已尝试删除本次新建的分支 ${branch}（${del.status === 0 ? '成功' : '失败：' + tail(del.stderr)}）`)
       }
     }
-    fail(1, `gh pr create 失败（exit=${r.status}）：${tail(r.stderr || r.stdout)}`)
+    fail(1, `gh pr create 失败（exit=${r.status}）：${tail(r.stderr || r.stdout)}`, { transport: r.transport === true })
   }
   const url = /https?:\/\/\S+\/pull\/\d+/.exec(r.stdout)?.[0] ?? ''
   const number = /\/pull\/(\d+)/.exec(url)?.[1]
   if (!number) fail(1, `gh pr create 成功但没有解析出 PR 号：${short(r.stdout, 200)}`)
-  return { number: Number(number), url, state: 'OPEN', title: `fix(dsh): 适配上游 dsh ${target}（autopilot）` }
+  return { number: Number(number), url, state: 'OPEN', title }
 }
 
 // ══ CI / 合并 ═══════════════════════════════════════════════════════════════
@@ -1191,7 +1265,7 @@ function checkBuckets(rollup) {
 function fetchPr(number) {
   const r = gh(withRepo(['pr', 'view', String(number), '--json',
     'number,title,state,mergeable,mergeStateStatus,statusCheckRollup,url,headRefName,files,body']), { allowFail: true })
-  if (r.status !== 0) fail(1, `gh pr view #${number} 失败：${tail(r.stderr || r.stdout)}`)
+  if (r.status !== 0) fail(1, `gh pr view #${number} 失败：${tail(r.stderr || r.stdout)}`, { transport: r.transport === true })
   try { return JSON.parse(r.stdout) } catch { fail(1, `gh pr view #${number} 返回的不是 JSON`) }
 }
 
@@ -1249,8 +1323,35 @@ async function waitMergeable(pr, maxMs, label) {
 }
 
 async function mergePr(pr, label) {
-  const r = run(GH, withRepo(['pr', 'merge', String(pr.number), '--squash', '--admin']), { timeout: 3 * 60 * 1000 })
-  if (r.status !== 0) fail(1, `${label} #${pr.number} 合并失败（exit=${r.status}）：${tail(r.stderr || r.stdout)}`)
+  const r = gh(withRepo(['pr', 'merge', String(pr.number), '--squash', '--admin']), {
+    allowFail: true,
+    timeout: 3 * 60 * 1000,
+    label: `gh pr merge ${label} #${pr.number}`,
+    // 合并是收敛操作：传输失败后先 pr view —— 已 MERGED 就是成功（响应丢了但服务端已生效）；
+    // 没合成就重试（对已合并 PR 再 merge 只会报错，不会产生第二次合并）。
+    // 核对本身失败时保守选择「继续重试」：合并副作用幂等，而放弃会重演本轮事故（代理端口抖动）。
+    guard: () => {
+      try {
+        const info = fetchPr(pr.number)
+        if (String(info.state).toUpperCase() === 'MERGED') return { done: true, value: info }
+        return { done: false }
+      } catch (err) {
+        log(`[warn] 合并重试前核对 PR #${pr.number} 状态失败（${short(err.message, 160)}）—— 合并可重复执行，继续重试`)
+        return { done: false }
+      }
+    },
+  })
+  if (r.status !== 0) {
+    // 最后对一次账：重试期间服务端可能已经合并（对已合并 PR 再 merge 会返回 422 类错误）——
+    // 只读复核，已是 MERGED 就按成功收尾，而不是把一次已成功的合并报成失败。
+    let info = null
+    try { info = fetchPr(pr.number) } catch { /* 查不到就按原失败处理（transport 标记照旧透传） */ }
+    if (info && String(info.state).toUpperCase() === 'MERGED') {
+      log(`[retry] ${label} #${pr.number} merge 报错但 PR 已是 MERGED —— 视为合并成功`)
+      return info
+    }
+    fail(1, `${label} #${pr.number} 合并失败（exit=${r.status}）：${tail(r.stderr || r.stdout)}`, { transport: r.transport === true })
+  }
   // 合并成功也要复核状态：gh 退出 0 不等于服务端一定 MERGED（排队/权限边缘）。
   const deadline = Date.now() + 60 * 1000
   for (;;) {
@@ -1415,13 +1516,18 @@ async function waitForTag(version) {
   }
 }
 
+/**
+ * 该 tag 已有几次构建运行。count=null 表示**查不到**（调用方不能当成 0 —— 不盲派发）。
+ * transport 标记透传给 shipTag：连 gh api 都因代理/网络失败 ⇒ 不把整轮算成目标失败。
+ * @returns {{count:number|null, transport:boolean}}
+ */
 function buildRunCount(tag) {
   const r = gh(['api', `repos/${STATE.repo}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(tag)}&per_page=1`], { allowFail: true })
   if (r.status !== 0) {
-    log(`[warn] 查询 ${tag} 的构建运行失败（按 0 处理，可能重复派发）：${tail(r.stderr)}`)
-    return null
+    log(`[warn] 查询 ${tag} 的构建运行失败（无法确认是否已派发，不盲派发）：${tail(r.stderr)}`)
+    return { count: null, transport: r.transport === true }
   }
-  try { return Number(JSON.parse(r.stdout)?.total_count ?? 0) } catch { return null }
+  try { return { count: Number(JSON.parse(r.stdout)?.total_count ?? 0), transport: false } } catch { return { count: null, transport: false } }
 }
 
 async function releaseAssets(tag) {
@@ -1451,24 +1557,34 @@ async function releaseAssets(tag) {
 }
 
 // ══ issue 回帖 ═════════════════════════════════════════════════════════════
+/** 该 issue 是否已有同 digest 的 autopilot 评论。读失败就抛 —— 由调用方决定「照发」还是「保守不重试」。 */
+function issueHasDigest(digest) {
+  const view = gh(withRepo(['issue', 'view', String(STATE.issue.number), '--json', 'comments']),
+    { allowFail: true, label: `gh issue view #${STATE.issue.number} comments` })
+  if (view.status !== 0) throw new Error(`gh issue view #${STATE.issue.number} 失败：${tail(view.stderr || view.stdout, 200)}`)
+  const comments = JSON.parse(view.stdout)?.comments ?? []
+  return comments.some((c) => String(c?.body ?? '').includes(`dsh-autopilot-comment: ${digest}`))
+}
 function commentIssue(body) {
   if (!STATE.issue?.number) return false
   const digest = createHash('sha256').update(body).digest('hex').slice(0, 16)
   const marked = `${body.trimEnd()}\n\n<!-- dsh-autopilot-comment: ${digest} -->\n`
   // 同内容不重复刷屏（重跑/重复失败时）。读不到评论就照发，不因查询失败丢总结。
-  const view = gh(withRepo(['issue', 'view', String(STATE.issue.number), '--json', 'comments']), { allowFail: true })
-  if (view.status === 0) {
-    try {
-      const comments = JSON.parse(view.stdout)?.comments ?? []
-      if (comments.some((c) => String(c?.body ?? '').includes(`dsh-autopilot-comment: ${digest}`))) {
-        log(`[info] issue #${STATE.issue.number} 已有同内容评论，跳过`)
-        return true
-      }
-    } catch { /* ignore */ }
-  }
+  try {
+    if (issueHasDigest(digest)) {
+      log(`[info] issue #${STATE.issue.number} 已有同内容评论，跳过`)
+      return true
+    }
+  } catch { /* 读不到评论就照发 */ }
   const file = workFile(`comment-${digest}.md`)
   writeFileSync(file, marked)
-  const r = gh(withRepo(['issue', 'comment', String(STATE.issue.number), '--body-file', file]), { allowFail: true })
+  const r = gh(withRepo(['issue', 'comment', String(STATE.issue.number), '--body-file', file]), {
+    allowFail: true,
+    label: `gh issue comment #${STATE.issue.number}`,
+    // 回帖可重试（digest 去重就是幂等守卫）：传输失败后先查同 digest 评论，已有 ⇒ 视为成功；
+    // 查询本身失败 ⇒ guard 抛错 ⇒ 保守放弃重试（宁可这条回复失败，也不重复刷屏）。
+    guard: () => (issueHasDigest(digest) ? { done: true, value: true } : { done: false }),
+  })
   if (r.status !== 0) {
     log(`[warn] issue #${STATE.issue.number} 回帖失败：${tail(r.stderr || r.stdout)}`)
     return false
@@ -1529,14 +1645,33 @@ async function shipTag(version) {
   const tag = await waitForTag(version)
   STATE.tag = tag
   const runs = buildRunCount(tag)
-  if (runs === null) {
-    fail(1, `无法确认 ${tag} 是否已有构建运行（gh api 失败）—— 不派发，避免重复派发取消在跑的构建；修复权限/网络后重跑`)
+  if (runs.count === null) {
+    fail(1, `无法确认 ${tag} 是否已有构建运行（gh api 失败）—— 不派发，避免重复派发取消在跑的构建；修复权限/网络后重跑`,
+      { transport: runs.transport })
   }
-  if (runs === 0) {
-    mustRun(GH, withRepo(['workflow', 'run', 'build.yml', '--ref', tag]), `gh workflow run build.yml --ref ${tag}`, { code: 1 })
-    step('dispatch', 'ok', 0, `已派发 build.yml @ ${tag}`)
+  if (runs.count === 0) {
+    // 派发不盲重试：请求可能已被受理而响应丢了。传输失败后先数一次已有 run：
+    // >0 ⇒ 已派发（视为成功）；0 ⇒ 确认没派发才重试一次；查询失败 ⇒ guard 抛错、保守放弃。
+    const dispatch = gh(withRepo(['workflow', 'run', 'build.yml', '--ref', tag]), {
+      allowFail: true,
+      attempts: 1 + GH_RETRY.retriesForWrite,
+      label: `gh workflow run build.yml --ref ${tag}`,
+      guard: () => {
+        const again = buildRunCount(tag)
+        if (again.count === null) throw new Error(`gh api 无法确认 ${tag} 是否已派发`)
+        return again.count > 0 ? { done: true, value: again.count } : { done: false }
+      },
+    })
+    if (dispatch.status !== 0) {
+      // 走 failChild（而不是 fail）：保留「首行 + … + 末 3 行」摘要与 <state-dir>/gh.detail.log 完整现场。
+      failChild(1, `gh workflow run build.yml --ref ${tag}`, dispatch, detailToolName(GH, withRepo(['workflow', 'run'])),
+        { transport: dispatch.transport === true })
+    }
+    step('dispatch', 'ok', 0, dispatch.guarded
+      ? `已派发 build.yml @ ${tag}（传输失败但确认已有 ${dispatch.guardValue} 次运行，不重复派发）`
+      : `已派发 build.yml @ ${tag}`)
   } else {
-    step('dispatch', 'skip', 0, `${tag} 已有 ${runs ?? '?'} 次构建运行（不重复派发，避免 cancel-in-progress 取消在跑的构建）`)
+    step('dispatch', 'skip', 0, `${tag} 已有 ${runs.count} 次构建运行（不重复派发，避免 cancel-in-progress 取消在跑的构建）`)
   }
   const assets = await releaseAssets(tag)
   STATE.assets = assets
@@ -1900,8 +2035,8 @@ try {
   STATE.error = { message: short(err.stack ?? err.message, 1500), exitCode, transport: transportFailure }
   // 目标失败计数（回退用）：只统计「探测出目标之后」的失败，成功一次会在下面清零。
   // 条目形状 {count, fingerprint, lastFailureAt}：指纹=当前管线源码哈希，下次选目标前据此判断根因是否变化。
-  // 2026-12-02：传输/环境类失败（git fetch 抖动、SSH、网络）**不计入**目标失败计数，只让 A6 退避记录 ——
-  // 否则 3 次网络抖动就会把一个可适配的版本永久隔离（实测 11-26、12-02 各两次同形态）。
+  // 2026-12-02：传输/环境类失败（git fetch 抖动、SSH、网络、gh 代理拒绝）**不计入**目标失败计数，
+  // 只让 A6 退避记录 —— 否则 3 次网络抖动就会把一个可适配的版本永久隔离（实测 11-26、12-02 各两次同形态）。
   if (STATE.target && transportFailure) {
     log(`[fallback] ${STATE.target} 本轮失败是传输/环境类（${short(err.message, 200)}）—— 不计入目标失败计数，只走退避`)
   } else if (STATE.target) {

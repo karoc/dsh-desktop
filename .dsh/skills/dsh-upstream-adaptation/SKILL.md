@@ -136,6 +136,16 @@ node scripts/autopilot-escalation.mjs finish 0.2.3-alpha.2 --outcome pr-opened -
 `<state-dir>/git.detail.log`），只走 A6 退避。门禁红 / 探针 RED 等真正的适配失败照常计数。
 所以「网络抖动导致某版本被跳过」应查 `git.detail.log` 与 `[retry]` 行，而不是先去清计数。
 
+**gh 调用同样有传输重试（2026-12-02 起）**：`pr view` / `release list` / `api` 等读调用 3 次、2/5/10s 退避
+（单次 120s），**最后一次尝试**清空四个 proxy 变量直连（读=第 3 次；只有 2 次尝试的写=第 2 次；只尝试 1 次的
+调用不动代理）—— 本机 `run-with-proxy.sh` 的代理端口死掉（`proxyconnect tcp … connection refused`）不再让
+⑤ 合并/③ 开 PR 直接失败。写调用按幂等 guard 才重试：`pr merge` 先 `pr view`（已 MERGED 即成功）、
+`pr create` 先按 head 查重、`workflow run` 先 `buildRunCount`（>0 视为已派发、0 才重试 1 次）、
+`issue comment` 靠既有 digest 去重；`issue create` 无可靠幂等键 ⇒ 不重试。**401/403/404/422 永不重试**
+（服务端已答复，重试只会重复同一拒绝）。判据/参数在 `scripts/lib/transport-retry.mjs`（`GH_RETRY` /
+`isGhTransportFailure` / `proxyEnvForAttempt` / `retryGh`）；排障先看 `[retry] gh …` 行与
+`<state-dir>/gh.detail.log`。重试耗尽仍标 `transport=true`，不计目标失败计数。
+
 ## 3. 常用命令（逐条实跑过；标「未验证」的不要当结论）
 
 下列命令的实跑坐标见 §9（2026-10-23，`origin/main` = ef20752，地板/已装版本 = `0.2.1-rc.2`）。
@@ -424,10 +434,12 @@ GH_BIN=$PWD/scripts/gh node scripts/dsh-release-autopilot.mjs --dry-run
 `%h/dsh-automation/scripts/automation-runner.sh <node> %h/dsh-automation/scripts/<tool>.mjs`：
 
 - `~/dsh-automation` 是**常驻 `origin/main`** 的独立 checkout（不是开发工作树，也不是 git worktree）；
-- runner 每次先 `git fetch --no-tags origin main`（**节流 300s**，多个 10 分钟心跳共享一次）→
+- runner 每次先 `git fetch --no-tags origin main`（**节流 300s**，多个 10 分钟心跳共享一次；失败时有界重试
+  3 次、2/5/10s 退避、单次 120s 超时，**只有成功才推进** `.automation-fetch-at`）→
   `git reset --hard origin/main` → 再 `exec run-with-proxy.sh`；
-- fetch/reset 失败**不判失败**，只告警并沿用当前 checkout（自动化不能因为一次网络抖动停摆）；
-  沿用旧代码那条告警在日志里是 `[automation] …可能是旧代码`，同时脚本自身的 tree-guard 会独立告警；
+- fetch 最终失败 / reset 失败**不判失败**，只告警并沿用当前 checkout（自动化不能因为一次网络抖动停摆）；
+  沿用旧代码那条告警在日志里是 `[automation] …可能是旧代码`，fetch 重试期间每轮一行
+  `[automation] git fetch origin main 失败（第 n/3 次），Ns 后重试`，同时脚本自身的 tree-guard 会独立告警；
 - 一次失败即「线上跑旧代码」的问题从结构上消失：开发工作树切到任何分支都不再影响心跳。
 
 一次性准备 / 迁移见 `docs/2026-10-17-dsh-upgrade-automation-plan.md` 的 systemd 小节；
