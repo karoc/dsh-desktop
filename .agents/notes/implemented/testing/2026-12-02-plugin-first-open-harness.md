@@ -1,6 +1,6 @@
 # Agent Note: plugin-first-open-harness
 
-Status: implemented
+Status: implemented (tool retained; experiment closed 2026-12-02)
 
 ## Problem
 
@@ -52,9 +52,9 @@ manager.log 里的 URL 含当轮 launch token（等同 bearer 凭据）：**不�
 
 ## Consequences
 
-拿到的是**热态**数字，冷启动仍是覆盖缺口：本机无法在不重启服务的前提下制造冷 OS 缓存，所以 5-7s 的现场值只能由 Windows 用户在冷启动后跑同一脚本交回——这也是看板闸门（热态 p50<1.5s 且最佳<2s 才做 OS 缓存预暖）不能在本机闭环的原因。
+实验已于 2026-12-02 关闭：harness 是工具而不是门禁，**不再要求用户在 Windows 跑 Node/Playwright**。冷启动仍是覆盖缺口，但“不测”是决策而非待办——Windows 热态 2.1–3.1s 已证明 OS-cache 预暖的天花板就是热态，壳侧无法 <2s；唯一真正路线是上游缓存。若未来上游缓存落地或出现新的 Windows 回归，再重新启用本工具，并放到已有自动通道里，而不是人工卡。
 
 测量含 Playwright 派发点击的固定开销（约 70ms；`clickToReadyNetMs` 已扣，gate 用未扣的保守值）；headless Chromium 与 WebView2 的渲染差异未验证。ready 判据绑定具体 RPC 名：若新 dsh 改名或把这三个读挪到 WebSocket，脚本会超时并以 `ok:false` 报错（有意 fail-loud），需按版本更新 `RPC_SPECS`。
 
-与旧口径不可直接比较：旧 note 的 2110–3124ms 是「整页重载 + 打开」，本 harness 量的是 click→ready；本机实测 nav→侧边栏 717–829ms + click→ready 346–391ms（合计约 1.1–1.2s），明显低于旧热态数，可能来自 dsh 版本、有头/无头、或旧计时含人工操作开销——这一点只有 Windows 真机数据能定。
+与旧口径不可直接比较：旧 note 的 2110–3124ms 是「整页重载 + 打开」，本 harness 量的是 click→ready；本机实测 nav→侧边栏 717–829ms + click→ready 346–391ms（合计约 1.1–1.2s），明显低于旧热态数，可能来自 dsh 版本、有头/无头、或旧计时含人工操作开销。该差异保留为历史；预暖实验已关闭，不再以 Windows 冷态为待办。
 
