@@ -130,6 +130,12 @@ node scripts/autopilot-escalation.mjs finish 0.2.3-alpha.2 --outcome pr-opened -
 **所以「修好根因后某版本仍被永久跳过」不再是预期行为**——真遇到永久跳过，先看这个文件的形状/时间戳
 与 `--failover-after`，不要直接手工删（会掩盖计数器本身的缺陷）。
 
+**传输类失败不计入目标计数（2026-12-02 起）**：② 的 `git fetch autopilot main` 会重试 3 次
+（2/5/10s 退避、单次 120s），重试仍失败的 `Connection closed` / SSH / timeout / exit=128 **不再增加**
+目标版本失败计数（日志 `[fallback] … 本轮失败是传输/环境类…不计入目标失败计数`；完整 stderr 在
+`<state-dir>/git.detail.log`），只走 A6 退避。门禁红 / 探针 RED 等真正的适配失败照常计数。
+所以「网络抖动导致某版本被跳过」应查 `git.detail.log` 与 `[retry]` 行，而不是先去清计数。
+
 ## 3. 常用命令（逐条实跑过；标「未验证」的不要当结论）
 
 下列命令的实跑坐标见 §9（2026-10-23，`origin/main` = ef20752，地板/已装版本 = `0.2.1-rc.2`）。

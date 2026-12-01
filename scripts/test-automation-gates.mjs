@@ -32,7 +32,7 @@
 //      目录，通过 PATH / GH_BIN / FAKE_* 环境变量注入），被测脚本与仓库文件一概不改（只读）。
 //   ② **断言分级**：CORRECT（正确性判据，红即套件红）与 KNOWN_GAP（已知仍不完美，**只打印、不判红**，
 //      避免用"跳过"掩盖假绿；行为一旦变化会以 `GAP?` 提醒把它升级成 CORRECT）。
-//   ③ **变异自证**：10 条"在临时副本（拷工作树 + node_modules 软链）上把判据改坏 ⇒ 本套件必须
+//   ③ **变异自证**：12 条"在临时副本（拷工作树 + node_modules 软链）上把判据改坏 ⇒ 本套件必须
 //      变红"的对照。副本里跑本套件时用 `--only <组> --fast --no-mutation`（否则会递归），
 //      且**绝不触碰仓库文件**。其中 doctor 组（2026-10-24 起，采用清单 A11）把"凭据 canary 写失败
 //      必须让退出码非零"钉成可失败的判据 —— 它自己从不写真实仓库（`dsh-doctor --self-test` 用内置
@@ -63,6 +63,8 @@ import { parseReleaseFloor, releaseShippedFloor } from './lib/release-floor.mjs'
 import {
   chooseTarget, clearAttempt, decayAttempts, pipelineFingerprint, recordAttemptFailure,
 } from './lib/target-fallback.mjs'
+// 传输类失败（git fetch / 网络 / SSH）有界重试 + 不计入目标失败计数（2026-12-02）。
+import { FETCH_RETRY, countsAsTargetFailure, retryTransport } from './lib/transport-retry.mjs'
 // AI-in-the-loop 升级：诊断请求的阈值 / 冷却 / 合并语义。
 import { buildEscalation, mergeEscalation, shouldEscalate } from './lib/escalation.mjs'
 
@@ -276,6 +278,59 @@ function skip(group, name, why) {
     const emptyHash = pipelineFingerprint({ root: dir, files: ['empty.mjs'] })
     check('sla', '根因指纹：文件缺失也稳定（不会每次运行都产生假的新指纹），且区别于空文件', 'true|true',
       join1(missHash === pipelineFingerprint({ root: dir, files: ['missing.mjs'] }), missHash !== emptyHash))
+  }
+}
+
+// ── 单元：传输类失败（git fetch 抖动）⇒ 有界重试且不计入目标失败计数（2026-12-02）──
+// 实测：autopilot 00:33 / 00:43 两轮都停在 ② 的 `git fetch autopilot main`（exit=128、
+// Connection closed by UNKNOWN port 65535）。旧实现把它算成目标适配失败 —— 3 次网络抖动就永久隔离版本。
+{
+  const join1 = (...parts) => parts.map((p) => (p === undefined ? '-' : String(p))).join('|')
+  check('sla', '传输重试参数：3 次、2/5/10s 退避、单次 timeout 120s（Lead 2026-12-02 指定）',
+    '3|2000,5000,10000|120000',
+    join1(FETCH_RETRY.attempts, FETCH_RETRY.backoffsMs.join(','), FETCH_RETRY.timeoutMs))
+  // 两次传输失败后成功 ⇒ 3 次尝试、2s/5s 退避。
+  {
+    const sleeps = []
+    const flaky = retryTransport((n) => (n === 3
+      ? { ok: true, result: { status: 0 } }
+      : { ok: false, transport: true, result: { status: 128, stderr: 'Connection closed by UNKNOWN port 65535' } }),
+    { sleep: (ms) => sleeps.push(ms) })
+    check('sla', '传输重试：两次失败后成功 ⇒ 3 次尝试、2s/5s 退避（抖动恢复即继续）', 'true|3|2,5',
+      join1(flaky.ok, flaky.attemptsUsed, sleeps.map((ms) => ms / 1000).join(',')))
+  }
+  // 一直传输失败 ⇒ 3 次后放弃（有界，不是无限重试）。
+  {
+    const sleeps = []
+    const dead = retryTransport(() => ({ ok: false, transport: true, result: { status: 128 } }),
+      { sleep: (ms) => sleeps.push(ms) })
+    check('sla', '传输重试：一直失败 ⇒ 3 次后放弃（有界，不重试到天荒地老）', 'false|3|2,5',
+      join1(dead.ok, dead.attemptsUsed, sleeps.map((ms) => ms / 1000).join(',')))
+  }
+  // 非传输失败 ⇒ 不重试（门禁红不是网络抖动，重试只会浪费 2+5s）。
+  {
+    const sleeps = []
+    const hard = retryTransport(() => ({ ok: false, transport: false, result: { status: 1 } }),
+      { sleep: (ms) => sleeps.push(ms) })
+    check('sla', '传输重试：非传输失败（门禁红）⇒ 立即放弃、不浪费退避窗口', 'false|1|0',
+      join1(hard.ok, hard.attemptsUsed, sleeps.length))
+  }
+  // 分类矩阵：网络上/SSH/exit128 ⇒ 不计目标失败；门禁红/探针 RED ⇒ 照常计。
+  {
+    const cases = [
+      ['显式 transport 标记', { transport: true }, true],
+      ['git exit=128 + Connection closed', { message: 'git fetch autopilot main 重试 3 次仍失败（exit=128）：Connection closed by UNKNOWN port 65535' }, true],
+      ['SSH 连接超时', { message: 'git fetch 失败（exit=128）：ssh: connect to host github.com port 22: Connection timed out' }, true],
+      ['DNS 解析失败', { message: 'fatal: unable to access ...: Could not resolve host: github.com' }, true],
+      ['raw 子进程结果 status=128', { status: 128 }, true],
+      ['门禁红（真正的适配失败）', { message: 'dsh-adapt 失败（exit=1）：门禁 2/42 套失败' }, false],
+      ['探针 RED', { message: '探针 RED（缺 seam plugins.bundle.config）' }, false],
+    ]
+    check('sla', '传输分类矩阵：网络/SSH/exit128 不计目标失败；门禁红/探针 RED 照常计', 
+      cases.map(([, , transport]) => String(!transport)).join('|'),
+      cases.map(([, err]) => String(countsAsTargetFailure(err))).join('|'))
+    check('sla', '负向对照：非传输失败必须返回「计入」（否则判据退化成永不计数）', 'true',
+      String(countsAsTargetFailure(new Error('dsh-adapt 失败（exit=1）：门禁 2/42 套失败'))))
   }
 }
 
@@ -1719,6 +1774,24 @@ const MUTATIONS = [
     from: 'const aged = age > ttlMs',
     to: 'const aged = false',
     expect: '计数衰减：同根因但距上次失败超过 TTL',
+  },
+  {
+    group: 'sla',
+    // 2026-12-02（git fetch 抖动）：有界重试退化成"只试一次" ⇒ 网络抖动直接失败，退避判定必须红。
+    name: '传输类失败的重试退化成只尝试 1 次（网络抖动直接失败）',
+    file: 'scripts/lib/transport-retry.mjs',
+    from: 'const total = Math.max(1, Math.floor(Number(attempts) || 1))',
+    to: 'const total = 1',
+    expect: '传输重试：两次失败后成功',
+  },
+  {
+    group: 'sla',
+    // 传输失败被当成目标失败 ⇒ 3 次网络抖动就会永久隔离版本（本次 P0 的形态）。
+    name: '传输类失败被当成目标失败（网络抖动会永久隔离版本）',
+    file: 'scripts/lib/transport-retry.mjs',
+    from: 'if (err.transport === true) return true',
+    to: 'if (err.transport === true) return false',
+    expect: '传输分类矩阵',
   },
   {
     group: 'drift',

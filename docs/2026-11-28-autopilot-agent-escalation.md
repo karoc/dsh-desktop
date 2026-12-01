@@ -68,6 +68,21 @@ node scripts/autopilot-escalation.mjs finish <target> --outcome pr-opened|blocke
   算不出指纹时**不**做指纹重置（只留 TTL/legacy 兜底）；低于 `failover-after` 的计数不衰减；
   `--dry-run` 只打印不写盘。
 
+### 传输类失败不计入目标计数（2026-12-02 起）
+
+自动适配的 ② 会在克隆里 `git fetch autopilot main`；2026-11-26、12-02 共 4 次实测
+`exit=128 / Connection closed by UNKNOWN port 65535` 的网络/SSH 抖动（`~/.dsh/git.detail.log`）。
+旧实现把这种失败算成「目标适配失败」——3 次抖动就会把一个可适配的版本永久隔离。现在：
+
+- `git fetch`（② 的 main / canary 分支两处）**有界重试 3 次、2/5/10s 退避、单次 timeout 120s**
+  （`scripts/lib/transport-retry.mjs` 的 `FETCH_RETRY`），日志逐次打印 `[retry] git fetch … 第 n/3 次失败…`；
+- 重试仍失败时错误带 `transport=true`：autopilot **不增加**目标版本失败计数（只让 A6 退避状态机记录环境失败），
+  日志 `[fallback] <ver> 本轮失败是传输/环境类（…）—— 不计入目标失败计数，只走退避`；
+- 判据（`countsAsTargetFailure` / `isTransportFailure`）：显式标记、`Connection closed/reset/refused/timed out`、
+  `ssh: connect to host`、`Could not resolve host`、`unable to access`、`the remote end hung up unexpectedly`、
+  raw 子进程 `status=128` 等；门禁红、探针 RED 等真正的适配失败**照常计数**；
+- 完整 stderr 仍落 `<state-dir>/git.detail.log`（与 `dsh-watch` 同一约定）。
+
 效果：修好根因或时间流逝都会自动解除跳过；同一个根因 24h 内仍不会反复重试吃 SLA。
 
 ## 验证
@@ -76,6 +91,10 @@ node scripts/autopilot-escalation.mjs finish <target> --outcome pr-opened|blocke
 - 计数衰减（gates `sla` 组，2026-12-02）：legacy 迁移清零 / 同指纹未过 TTL 保留 / 指纹变化清零 / 超过 TTL 清零 /
   成功删除 / 对象格式计数同样驱动回退 / 指纹函数稳定且缺失文件稳定；负向对照 2 条
   （删掉指纹比较、删掉 TTL ⇒ 套件必须变红）；
+- 传输失败（gates `sla` 组 + `test-autopilot-release-resume`，2026-12-02）：重试参数 3 次/2-5-10s/120s、
+  两次失败后成功、一直失败 3 次后放弃、非传输立即放弃、分类矩阵；集成用例用 git 桩模拟
+  `Connection closed` ⇒ 3 次 fetch、`error.transport=true`、**计数文件不写**；负向对照（克隆失败非传输）⇒ count=1；
+  另有 2 条变异对照（重试退化成 1 次 / 传输失败当目标失败 ⇒ 套件必须变红）；
 - CLI 端到端：`write → list → show → finish`（`--state-dir` 指向临时目录），finish 后 `list` 为空；
 - 线上：下一次 autopilot 失败达到阈值时，`~/.dsh/state/autopilot-escalations/pending/` 出现文件，
   值班会话下一轮（≤2h）读取并处理。

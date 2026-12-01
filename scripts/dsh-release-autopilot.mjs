@@ -198,6 +198,8 @@ import {
   attemptCount, chooseTarget, clearAttempt, decayAttempts, DEFAULT_ATTEMPT_TTL_MS, DEFAULT_MIN_RETRY_MS,
   pipelineFingerprint, recordAttemptFailure,
 } from './lib/target-fallback.mjs'
+// 传输类失败（git fetch / 网络 / SSH）有界重试 + 不计数（2026-12-02）：网络抖动不能永久隔离版本。
+import { FETCH_RETRY, countsAsTargetFailure, isTransportFailure, retryTransport } from './lib/transport-retry.mjs'
 // AI-in-the-loop 升级（2026-11-28）：脚本修不了时把现场落成请求，由值班 agent 会话诊断。
 import { buildEscalation, lastHandledAt, shouldEscalate, writeEscalation } from './lib/escalation.mjs'
 
@@ -592,6 +594,8 @@ class AutopilotError extends Error {
 }
 const fail = (code, message, extra) => { throw new AutopilotError(code, message, extra) }
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)))
+// 同步等待：flow() 里 prepareClone 是同步路径，fetch 重试不能把整条流程改成 async。
+const sleepSync = (ms) => { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 
 // ══ 子进程 ═════════════════════════════════════════════════════════════════
 const redact = (text) => String(text ?? '')
@@ -693,6 +697,35 @@ function git(args, { code = 3, allowFail = false, cwd = ROOT, timeout = 10 * 60 
   const r = run(GIT, args, { cwd, timeout })
   if (!allowFail && r.status !== 0) failChild(code, `git ${args[0]}`, r, detailToolName(GIT, args))
   return r
+}
+/**
+ * git fetch 的有界重试（2026-12-02）：传输类失败（exit 128 / Connection closed / SSH / timeout）
+ * 重试 FETCH_RETRY.attempts 次（2/5/10s 退避、单次 timeout 120s）。重试仍失败时抛 transport=true
+ * 的错误：主 catch 据此**不把它计入目标版本失败计数**（只走 A6 退避）—— 网络抖动不能永久隔离版本。
+ */
+function fetchWithRetry(args, label, { cwd = ROOT } = {}) {
+  const why = (r) => (r.error ? `spawn error: ${r.error}` : `exit=${r.status}${r.signal ? ` signal=${r.signal}` : ''}`)
+  const outcome = retryTransport((n) => {
+    const r = run(GIT, args, { cwd, timeout: FETCH_RETRY.timeoutMs })
+    return { ok: r.status === 0, result: r, transport: true }
+  }, {
+    attempts: FETCH_RETRY.attempts,
+    backoffsMs: FETCH_RETRY.backoffsMs,
+    sleep: sleepSync,
+    onRetry: ({ attempt, attempts, delayMs, result: envelope }) => {
+      const r = envelope.result
+      log(`[retry] ${label} 第 ${attempt}/${attempts} 次失败（${why(r)}：${tail(r.stderr || r.stdout, 160)}），${Math.round(delayMs / 1000)}s 后重试`)
+    },
+  })
+  if (outcome.ok) {
+    if (outcome.attemptsUsed > 1) log(`[retry] ${label} 第 ${outcome.attemptsUsed} 次成功（传输抖动已恢复，不计目标失败）`)
+    return outcome.result.result
+  }
+  const r = outcome.result.result
+  const detail = persistDetail(detailToolName(GIT, args), r)
+  const err = new AutopilotError(3, `${label} 重试 ${FETCH_RETRY.attempts} 次仍失败（${why(r)}）：${tail(r.stderr || r.stdout)}${detail ? `（完整输出：${detail}）` : ''}`)
+  err.transport = true
+  throw err
 }
 const ghRepoArgs = () => (STATE.repo ? ['--repo', STATE.repo] : [])
 const withRepo = (args) => [...args, ...ghRepoArgs()]
@@ -934,7 +967,7 @@ function prepareClone() {
     const setUrl = run(GIT, ['-C', dir, 'remote', 'set-url', 'autopilot', STATE.remoteUrl], { timeout: 60 * 1000 })
     if (setUrl.status !== 0) fail(3, `git remote add/set-url autopilot 失败：${tail(remoteAdd.stderr || setUrl.stderr)}`)
   }
-  mustRun(GIT, ['-C', dir, 'fetch', '--no-tags', 'autopilot', 'main'], 'git fetch autopilot main', { code: 3, timeout: 10 * 60 * 1000 })
+  fetchWithRetry(['-C', dir, 'fetch', '--no-tags', 'autopilot', 'main'], 'git fetch autopilot main')
   mustRun(GIT, ['-C', dir, 'checkout', '-B', 'main', 'FETCH_HEAD'], 'git checkout -B main FETCH_HEAD', { code: 3 })
   const status = mustRun(GIT, ['-C', dir, 'status', '--porcelain'], 'git status（克隆）', { code: 3 })
   if (status.stdout.trim()) {
@@ -947,7 +980,7 @@ function prepareClone() {
 /** 在既有分支（重跑 canary 用）上检出。 */
 function checkoutExistingBranch(branch) {
   const dir = prepareClone()
-  mustRun(GIT, ['-C', dir, 'fetch', '--no-tags', 'autopilot', `refs/heads/${branch}`], `git fetch ${branch}`, { code: 3 })
+  fetchWithRetry(['-C', dir, 'fetch', '--no-tags', 'autopilot', `refs/heads/${branch}`], `git fetch ${branch}`)
   mustRun(GIT, ['-C', dir, 'checkout', '-B', 'autopilot-canary', 'FETCH_HEAD'], 'git checkout 分支', { code: 3 })
   return dir
 }
@@ -1860,10 +1893,16 @@ try {
   exitCode = await flow()
 } catch (err) {
   exitCode = err instanceof AutopilotError ? err.exitCode : 1
-  STATE.error = { message: short(err.stack ?? err.message, 1500), exitCode }
+  // countsAsTargetFailure 是 lib 里的可单测判据（= !isTransportFailure）：传输类不计入目标失败计数。
+  const transportFailure = !countsAsTargetFailure(err)
+  STATE.error = { message: short(err.stack ?? err.message, 1500), exitCode, transport: transportFailure }
   // 目标失败计数（回退用）：只统计「探测出目标之后」的失败，成功一次会在下面清零。
   // 条目形状 {count, fingerprint, lastFailureAt}：指纹=当前管线源码哈希，下次选目标前据此判断根因是否变化。
-  if (STATE.target) {
+  // 2026-12-02：传输/环境类失败（git fetch 抖动、SSH、网络）**不计入**目标失败计数，只让 A6 退避记录 ——
+  // 否则 3 次网络抖动就会把一个可适配的版本永久隔离（实测 11-26、12-02 各两次同形态）。
+  if (STATE.target && transportFailure) {
+    log(`[fallback] ${STATE.target} 本轮失败是传输/环境类（${short(err.message, 200)}）—— 不计入目标失败计数，只走退避`)
+  } else if (STATE.target) {
     const fingerprint = STATE.pipelineFingerprint ?? pipelineFingerprint({ root: ROOT })
     const recorded = recordAttemptFailure({
       attempts: readAttempts(), version: STATE.target, fingerprint, now: Date.now(),
