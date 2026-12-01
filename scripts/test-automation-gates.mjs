@@ -11,6 +11,8 @@
 //              另含目标回退/失败计数衰减的纯函数单测（2026-12-02：计数要按根因指纹 + TTL 复位）
 //              （旧实现在 perVersion 缺失/为空时 0/0 ⇒ exit 0，是假绿）。2026-11-16 起另含「当前状态」
 //              的地板真源：origin/main > 工作树回退（与 watch 组同一套 git 桩、同一份 lib/floor-source.mjs）。
+//              2026-12-02 追加 gh（HTTPS+代理）传输重试单测：分类矩阵、最后一次尝试直连、写调用幂等守卫、
+//              404 不重试（由 3 条变异钉住：去掉重试 / 把 404 当传输 / 禁止直连回退）。
 //   3. watch   `scripts/dsh-watch.mjs`：违约判定在门槛前后（5.998h/6.002h）、未来时间戳、坏输入、
 //              取不到 npm 发布时间戳时是否 fail-closed（旧实现三处静默判"未违约"）；
 //              **2026-10-24 事故 #201–#217 的回归面**：确定性去重（不依赖 label）的幂等性、
@@ -25,14 +27,16 @@
 //              有界扫描（per_page=100、不 paginate）、逐族资产、冷却/in-flight/success、only_tag 0 命中、
 //              only_tag 非 v tag 放行（PR3 E2E）/非法 only_tag 拒绝、tag ref 缺失、单条失败隔离、dry_run 不派发
 //              —— scan→policy→dispatch 全链必须按语义走；
-//              run 块的三种变异（去 --repo / 去 --ref / 让 dispatch 恒失败）必须让本组变红。
+//              run 块的三种变异（去 --repo / 去 --ref / 让 dispatch 恒失败）必须让本组变红；
+//              2026-12-02 追加 `scripts/automation-runner.sh` 的 fetch 重试（假 git 三次尝试 / 只有成功
+//              才写 .automation-fetch-at / 最终失败沿用旧 checkout 并照常执行目标命令）。
 //
 // 三条纪律：
 //   ① **纯 node、零外部依赖**：不依赖 jq、不依赖本机 npm CLI。npm / gh / curl 一律用**桩**（写在临时
 //      目录，通过 PATH / GH_BIN / FAKE_* 环境变量注入），被测脚本与仓库文件一概不改（只读）。
 //   ② **断言分级**：CORRECT（正确性判据，红即套件红）与 KNOWN_GAP（已知仍不完美，**只打印、不判红**，
 //      避免用"跳过"掩盖假绿；行为一旦变化会以 `GAP?` 提醒把它升级成 CORRECT）。
-//   ③ **变异自证**：12 条"在临时副本（拷工作树 + node_modules 软链）上把判据改坏 ⇒ 本套件必须
+//   ③ **变异自证**：15 条"在临时副本（拷工作树 + node_modules 软链）上把判据改坏 ⇒ 本套件必须
 //      变红"的对照。副本里跑本套件时用 `--only <组> --fast --no-mutation`（否则会递归），
 //      且**绝不触碰仓库文件**。其中 doctor 组（2026-10-24 起，采用清单 A11）把"凭据 canary 写失败
 //      必须让退出码非零"钉成可失败的判据 —— 它自己从不写真实仓库（`dsh-doctor --self-test` 用内置
@@ -63,8 +67,11 @@ import { parseReleaseFloor, releaseShippedFloor } from './lib/release-floor.mjs'
 import {
   chooseTarget, clearAttempt, decayAttempts, pipelineFingerprint, recordAttemptFailure,
 } from './lib/target-fallback.mjs'
-// 传输类失败（git fetch / 网络 / SSH）有界重试 + 不计入目标失败计数（2026-12-02）。
-import { FETCH_RETRY, countsAsTargetFailure, retryTransport } from './lib/transport-retry.mjs'
+// 传输类失败（git fetch / gh HTTPS+代理 / 网络 / SSH）有界重试 + 不计入目标失败计数（2026-12-02）。
+import {
+  FETCH_RETRY, GH_RETRY, PROXY_ENV_KEYS, countsAsTargetFailure, isGhTransportFailure,
+  proxyEnvForAttempt, retryGh, retryTransport,
+} from './lib/transport-retry.mjs'
 // AI-in-the-loop 升级：诊断请求的阈值 / 冷却 / 合并语义。
 import { buildEscalation, mergeEscalation, shouldEscalate } from './lib/escalation.mjs'
 
@@ -331,6 +338,107 @@ function skip(group, name, why) {
       cases.map(([, err]) => String(countsAsTargetFailure(err))).join('|'))
     check('sla', '负向对照：非传输失败必须返回「计入」（否则判据退化成永不计数）', 'true',
       String(countsAsTargetFailure(new Error('dsh-adapt 失败（exit=1）：门禁 2/42 套失败'))))
+  }
+}
+
+// ── 单元：gh（GitHub HTTPS/代理）传输失败 ⇒ 有界重试 + 最后一次直连 + 写调用幂等守卫（2026-12-02）──
+// 实录：autopilot 01:48 的 ⑤ 合并 `proxyconnect tcp: dial tcp 127.0.0.1:44955: connect: connection refused`
+// （run-with-proxy.sh 注入的代理端口已死，GitHub 直连可用）。gh 走 HTTPS+代理，错误形态与 git（SSH）
+// 不同；401/403/404/422 是服务端拒绝（请求已到达），永不重试。写调用只有幂等 guard 证明「上次没生效」才重试。
+{
+  const join1 = (...parts) => parts.map((p) => (p === undefined ? '-' : String(p))).join('|')
+  check('sla', 'gh 重试参数：读 3 次、写只重试 1 次、2/5/10s 退避、单次 120s', '3|1|2000,5000,10000|120000',
+    join1(GH_RETRY.attempts, GH_RETRY.retriesForWrite, GH_RETRY.backoffsMs.join(','), GH_RETRY.timeoutMs))
+  check('sla', '代理变量清单恒为四个（大小写两套，Go 的 ProxyFromEnvironment 都认）',
+    'HTTPS_PROXY,HTTP_PROXY,https_proxy,http_proxy', PROXY_ENV_KEYS.join(','))
+  // 分类矩阵（gh/Go net/http 的错误文本）。
+  {
+    const yes = [
+      ['proxyconnect', { stderr: 'proxyconnect tcp: dial tcp 127.0.0.1:44955: connect: connection refused' }],
+      ['connection reset', { stderr: 'read tcp 10.0.0.2:51514->140.82.112.3:443: read: connection reset by peer' }],
+      ['i/o timeout', { stderr: 'dial tcp 140.82.112.3:443: i/o timeout' }],
+      ['TLS handshake timeout', { stderr: 'net/http: TLS handshake timeout' }],
+      ['unexpected EOF', { stderr: 'unexpected EOF' }],
+      ['no such host', { stderr: 'dial tcp: lookup github.com: no such host' }],
+      ['显式 transport 标记', { transport: true }],
+    ]
+    check('sla', 'gh 传输分类：proxyconnect/refused/reset/i-o timeout/TLS handshake/EOF/no such host ⇒ 传输',
+      yes.map(() => 'true').join('|'), yes.map(([, err]) => String(isGhTransportFailure(err))).join('|'))
+    const no = [
+      ['401', { stderr: 'gh: Bad credentials (HTTP 401)' }],
+      ['403', { stderr: 'gh: Resource not accessible by integration (HTTP 403)' }],
+      ['404', { stderr: 'gh: Not Found (HTTP 404)' }],
+      ['422', { stderr: 'gh: Validation Failed (HTTP 422)' }],
+      ['HTTP/1.1 404', { stderr: 'HTTP/1.1 404 Not Found' }],
+      ['普通非网络失败', { stderr: 'assertion failed: expected 1, got 2' }],
+      ['spawn error（GH_BIN 不存在）', { error: 'spawn gh ENOENT' }],
+    ]
+    check('sla', 'gh 非传输分类：401/403/404/422 是服务端拒绝（请求已到达），绝不重试',
+      no.map(() => 'false').join('|'), no.map(([, err]) => String(isGhTransportFailure(err))).join('|'))
+    check('sla', '负向对照：显式 transport 标记也不能把 404 翻成传输（4xx 判定优先）', 'false',
+      String(isGhTransportFailure({ transport: true, stderr: 'gh: Not Found (HTTP 404)' })))
+  }
+  // 直连回退：读（3 次）第 3 次、写（2 次）第 2 次；只试 1 次的不动代理。
+  {
+    const ENV = {
+      HTTPS_PROXY: 'http://127.0.0.1:44955', HTTP_PROXY: 'http://127.0.0.1:44955',
+      https_proxy: 'http://127.0.0.1:44955', http_proxy: 'http://127.0.0.1:44955',
+      PATH: '/bin', GH_TOKEN: 'stub-token',
+    }
+    const proxied = (a, n) => PROXY_ENV_KEYS.some((k) => proxyEnvForAttempt(a, ENV, { attempts: n })[k] !== undefined)
+    check('sla', '代理回退：读调用前 2 次沿用当前代理、第 3 次直连（清空四个 proxy 变量）',
+      'true,true,false', [1, 2, 3].map((a) => proxied(a, 3)).join(','))
+    check('sla', '代理回退：写调用只有 2 次尝试时第 2 次（唯一重试）就直连 —— 代理真死时写也能恢复',
+      'true,false', [1, 2].map((a) => proxied(a, 2)).join(','))
+    check('sla', '代理回退：只尝试 1 次的调用不动代理（没有重试机会，不悄悄改网络策略）', 'true', String(proxied(1, 1)))
+    const kept = proxyEnvForAttempt(3, ENV, { attempts: 3 })
+    check('sla', '代理回退：其余环境变量原样保留（GH_TOKEN/PATH 不能丢）', '/bin|stub-token', `${kept.PATH}|${kept.GH_TOKEN}`)
+    const envs = []
+    retryGh((attempt, env) => { envs.push(env); return { status: 1, stderr: 'proxyconnect tcp: connect: connection refused' } }, {
+      attempts: 3, sleep: () => {}, env: ENV,
+    })
+    check('sla', '重试执行器真的把「最后一次直连」用在子进程环境上（不是只写在文档里）',
+      'true,true,false', envs.map((e) => Boolean(e.HTTPS_PROXY)).join(','))
+  }
+  // retryGh：抖动恢复 / 有界 / 404 不重试 / 写守卫三态 / 写重试上限。
+  {
+    const sleeps = []
+    const envs = []
+    const flaky = retryGh((attempt, env) => {
+      envs.push(env)
+      return attempt < 3
+        ? { status: 1, stderr: 'proxyconnect tcp: dial tcp 127.0.0.1:44955: connect: connection refused' }
+        : { status: 0, stdout: 'ok' }
+    }, { sleep: (ms) => sleeps.push(ms), env: { HTTPS_PROXY: 'p', HTTP_PROXY: 'p', https_proxy: 'p', http_proxy: 'p' } })
+    check('sla', 'gh 读重试：两次代理失败后第 3 次成功 ⇒ 3 次尝试、2s/5s 退避、第 3 次无代理',
+      'true|3|2,5|false',
+      join1(flaky.ok, flaky.attemptsUsed, sleeps.map((ms) => ms / 1000).join(','), Boolean(envs[2]?.HTTPS_PROXY)))
+    const dead = retryGh(() => ({ status: 1, stderr: 'proxyconnect tcp: connection refused' }), { sleep: () => {} })
+    check('sla', 'gh 读重试：一直传输失败 ⇒ 3 次后放弃并标记 transport', 'false|3|true',
+      join1(dead.ok, dead.attemptsUsed, dead.transport))
+    const sleeps404 = []
+    const notFound = retryGh(() => ({ status: 1, stderr: 'gh: Not Found (HTTP 404)' }), { sleep: (ms) => sleeps404.push(ms) })
+    check('sla', 'gh 非传输：404 立即放弃、零退避（绝不重试）', 'false|1|0|false',
+      join1(notFound.ok, notFound.attemptsUsed, sleeps404.length, notFound.transport))
+    const guarded = retryGh(() => ({ status: 1, stderr: 'proxyconnect tcp: connection refused' }), {
+      sleep: () => {}, guard: ({ attempt }) => (attempt === 1 ? { done: true, value: 'already-done' } : { done: false }),
+    })
+    check('sla', 'gh 写守卫：guard 说「已生效」⇒ 视为成功、不重试（请求已受理但响应丢了）', 'true|1|already-done',
+      join1(guarded.ok, guarded.attemptsUsed, guarded.guardValue))
+    const lateGuard = retryGh(() => ({ status: 1, stderr: 'proxyconnect tcp: connection refused' }), {
+      attempts: 2, sleep: () => {}, guard: ({ attempt }) => (attempt === 2 ? { done: true, value: 'late' } : { done: false }),
+    })
+    check('sla', 'gh 写守卫：最后一次尝试之后仍核对（响应丢了但副作用已生效）', 'true|2|late',
+      join1(lateGuard.ok, lateGuard.attemptsUsed, lateGuard.guardValue))
+    const blocked = retryGh(() => ({ status: 1, stderr: 'proxyconnect tcp: connection refused' }), {
+      sleep: () => {}, guard: () => { throw new Error('无法确认副作用') },
+    })
+    check('sla', 'gh 写守卫：guard 抛错（无法确认是否生效）⇒ 保守放弃、不重试', 'false|1|true',
+      join1(blocked.ok, blocked.attemptsUsed, Boolean(blocked.guardFailed)))
+    const onceOnly = retryGh(() => ({ status: 1, stderr: 'proxyconnect tcp: connection refused' }), {
+      attempts: 1 + GH_RETRY.retriesForWrite, sleep: () => {},
+    })
+    check('sla', 'gh 写重试上限：1 + retriesForWrite = 2 次尝试（写调用不无限重试）', '2', String(onceOnly.attemptsUsed))
   }
 }
 
@@ -1711,6 +1819,75 @@ function groupFlow() {
     }
     check('flow', `负向对照：${label} ⇒ 派发断言变红`, 'false', String(dispatchPass(negScenario(mutated))))
   }
+
+  // ── runner：fetch 传输失败的有界重试（2026-12-02 P1-B）────────────────────
+  // `scripts/automation-runner.sh` 是 timer 的实际入口：旧实现在 fetch 失败时只告警一次就放弃，
+  // 代理/SSH 抖动 = 这一轮及之后若干轮都跑旧代码。现在默认 3 次、2/5/10s（真实等待，本组只跑一次
+  // 默认退避以证明不是 0 延迟连刷；其余用例用 DSH_AUTOMATION_FETCH_BACKOFFS 加速）。
+  {
+    const RBIN = join(TMP, 'runner-bin')
+    mkdirSync(RBIN, { recursive: true })
+    const gitStub = join(RBIN, 'git')
+    writeFileSync(gitStub, [
+      '#!/bin/bash',
+      '# 只接管 fetch 的成败；reset/log 永远成功（模拟「沿用旧 checkout」）。',
+      'echo "$*" >> "$RUNNER_GIT_LOG"',
+      'if [[ "$*" == *" fetch "* ]]; then',
+      '  n=$(( $(cat "$RUNNER_GIT_STATE/fetch-count" 2>/dev/null || echo 0) + 1 ))',
+      '  echo "$n" > "$RUNNER_GIT_STATE/fetch-count"',
+      '  if [ "$n" -le "${RUNNER_FETCH_FAIL:-0}" ]; then',
+      '    echo "fatal: unable to access https://github.com/…: proxy connect failed" >&2',
+      '    exit 128',
+      '  fi',
+      'fi',
+      'exit 0',
+      '',
+    ].join('\n'), 'utf8')
+    chmodSync(gitStub, 0o755)
+    const runnerRun = (name, { failFetch = 0, env = {} } = {}) => {
+      const dir = join(TMP, 'runner', name)
+      rmSync(dir, { recursive: true, force: true })
+      mkdirSync(join(dir, 'automation', '.git'), { recursive: true })
+      const calls = join(dir, 'git.log')
+      writeFileSync(calls, '')
+      const r = cmd('bash', [join(ROOT, 'scripts', 'automation-runner.sh'), 'sh', '-c', 'echo inner-ok'], {
+        cwd: dir,
+        env: {
+          PATH: `${RBIN}:${process.env.PATH ?? ''}`,
+          DSH_AUTOMATION_DIR: join(dir, 'automation'),
+          DSH_RUN_WITH_PROXY: '/nonexistent-run-with-proxy',
+          DSH_AUTOMATION_FETCH_THROTTLE: '0',
+          DSH_AUTOMATION_FETCH_TIMEOUT: '120',
+          RUNNER_GIT_LOG: calls,
+          RUNNER_GIT_STATE: dir,
+          RUNNER_FETCH_FAIL: String(failFetch),
+          ...env,
+        },
+      })
+      const lines = readFileSync(calls, 'utf8').split('\n').filter(Boolean)
+      return {
+        ...r,
+        fetches: lines.filter((l) => l.includes(' fetch ')).length,
+        resets: lines.filter((l) => l.includes(' reset ')).length,
+        stamp: existsSync(join(dir, 'automation', '.automation-fetch-at')),
+        inner: r.stdout.includes('inner-ok'),
+      }
+    }
+    const startedAt = Date.now()
+    const dead = runnerRun('fetch-dead', { failFetch: 3 })
+    const elapsed = Date.now() - startedAt
+    check('flow', 'runner：fetch 连续失败 ⇒ 3 次尝试（默认 2/5s 退避，真实等待 ≥6.5s）', '3|true',
+      `${dead.fetches}|${elapsed >= 6500}`, { detail: `elapsed=${elapsed}ms` })
+    check('flow', 'runner：fetch 全败 ⇒ **不写** fetch stamp（没 fetch 到不能记成已 fetch 到）', 'false', String(dead.stamp))
+    check('flow', 'runner：fetch 全败 ⇒ 仍 reset 到已知 origin/main 并执行目标命令（沿用旧 checkout，不阻塞）', '1|true|true',
+      `${dead.resets}|${dead.inner}|${/连续 3 次失败/.test(dead.stderr)}`)
+    const retryOk = runnerRun('fetch-retry-ok', { failFetch: 1, env: { DSH_AUTOMATION_FETCH_BACKOFFS: '0 0 0' } })
+    check('flow', 'runner：第 2 次 fetch 成功 ⇒ 只尝试 2 次、推进 stamp、日志说明已恢复', '2|true|true',
+      `${retryOk.fetches}|${retryOk.stamp}|${/第 2\/3 次成功/.test(retryOk.stderr)}`)
+    const firstOk = runnerRun('fetch-first-ok', { failFetch: 0, env: { DSH_AUTOMATION_FETCH_BACKOFFS: '0 0 0' } })
+    check('flow', 'runner：一次成功 ⇒ 只 fetch 1 次、无重试日志、stamp 推进', '1|true|false',
+      `${firstOk.fetches}|${firstOk.stamp}|${/后重试/.test(firstOk.stderr)}`)
+  }
 }
 
 // ══ 7. mutation：本套件自己也要被证明会红 ═════════════════════════════════
@@ -1792,6 +1969,33 @@ const MUTATIONS = [
     from: 'if (err.transport === true) return true',
     to: 'if (err.transport === true) return false',
     expect: '传输分类矩阵',
+  },
+  {
+    group: 'sla',
+    // 2026-12-02（gh 代理抖动）：gh 有界重试退化成只尝试 1 次 ⇒ 一次 proxyconnect 就整轮失败。
+    name: 'gh 传输重试退化成只尝试 1 次（一次代理抖动就整轮失败）',
+    file: 'scripts/lib/transport-retry.mjs',
+    from: 'for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {',
+    to: 'for (let attempt = 1; attempt <= 1; attempt += 1) {',
+    expect: 'gh 读重试：两次代理失败后第 3 次成功',
+  },
+  {
+    group: 'sla',
+    // 4xx 是服务端明确拒绝；把它当传输会让 404/403 白白重试，并掩盖真实的权限/存在性错误。
+    name: '把 404 当传输失败（服务端拒绝也重试）',
+    file: 'scripts/lib/transport-retry.mjs',
+    from: 'if (GH_NON_TRANSPORT_HTTP.test(text) || GH_NON_TRANSPORT_HTTP_11.test(text)) return false',
+    to: 'if (GH_NON_TRANSPORT_HTTP.test(text) || GH_NON_TRANSPORT_HTTP_11.test(text)) return true',
+    expect: 'gh 非传输分类',
+  },
+  {
+    group: 'sla',
+    // 「最后一次尝试直连」是代理端口死掉时唯一的恢复路径；去掉它 = 代理一死读/写全废。
+    name: '禁止最后一次尝试直连（代理死掉就永远恢复不了）',
+    file: 'scripts/lib/transport-retry.mjs',
+    from: 'if (total < 2 || n < total) return env',
+    to: 'if (true) return env',
+    expect: '代理回退：读调用前 2 次沿用当前代理',
   },
   {
     group: 'drift',

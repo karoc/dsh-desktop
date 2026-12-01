@@ -85,6 +85,40 @@ node scripts/autopilot-escalation.mjs finish <target> --outcome pr-opened|blocke
 
 效果：修好根因或时间流逝都会自动解除跳过；同一个根因 24h 内仍不会反复重试吃 SLA。
 
+### gh / GraphQL 的传输重试（2026-12-02 起）
+
+2026-12-02 01:48 的 ⑤ 合并实测 `proxyconnect tcp: dial tcp 127.0.0.1:44955: connect: connection refused`：
+`run-with-proxy.sh` 注入的代理端口已死，而 GitHub 直连可用；旧实现一次抖动就让整轮失败（还会计入目标失败计数）。
+现在 `scripts/lib/transport-retry.mjs` 的 `GH_RETRY` / `isGhTransportFailure` / `retryGh` 收口 autopilot 的
+全部 gh 调用（`gh()` / `ghJson()`）：
+
+- **读调用**（`pr view` / `release list` / `api` …）最多 3 次、2/5/10s 退避、单次 120s；
+- **最后一次尝试清空** `HTTPS_PROXY/HTTP_PROXY/https_proxy/http_proxy` 直连：读=第 3 次；只有 2 次尝试的写=第 2 次；
+  只尝试 1 次的调用不动代理（没有重试机会，不悄悄改网络策略）；其余环境变量（`GH_TOKEN`/`PATH`）原样保留；
+- 每次失败打 `[retry] gh … 第 n/3 次失败（…），Ns 后重试`，恢复打 `第 n 次成功`；
+- **401/403/404/422 永不重试**（请求已到服务端，重试只会重复同一拒绝）；重试耗尽的错误带 `transport=true`，
+  与 git fetch 一样**不计入**目标失败计数（日志 `[fallback] … 本轮失败是传输/环境类…`）。
+
+写调用必须先证明「上一次没生效」才允许重试（`retryGh` 的幂等 guard）：
+
+| 调用 | 规则 |
+|---|---|
+| `pr merge` | 传输失败后先 `pr view`，已 `MERGED` ⇒ 视为成功、不重复合并；合并报错后也会再对账一次（对已合并 PR 再 merge 会返回 422 类错误） |
+| `pr create` | 先按 head 查重，已存在 ⇒ 复用、不重复开单；最多只重试 1 次 |
+| `workflow run` | 先 `buildRunCount`：>0 ⇒ 视为已派发；=0 才重试 1 次；查询失败 ⇒ guard 抛错、保守放弃（不盲派发） |
+| `issue comment` | 既有 digest 去重就是幂等键；查询失败 ⇒ 保守不重试（宁可这条回复失败也不刷屏） |
+| `label create` | 可重试（同名 label 已存在返回 422，非传输、不重试，不会重复副作用） |
+| `issue create` | 没有可靠幂等键 ⇒ **不重试**（外层三种 label 组合仍是兜底） |
+
+### runner 的 fetch 重试（2026-12-02 起）
+
+`scripts/automation-runner.sh` 的 `git fetch` 改为 **3 次、2/5/10s 退避、单次 120s 超时**，
+并且**只有 fetch 真正成功才写** `.automation-fetch-at`；最终失败明确告警（`连续 3 次失败 —— 沿用旧 checkout`）
+并照常 `reset --hard` 到已知 `origin/main`、执行目标命令（下一个节流窗口会再试）。旧实现一次失败就放弃，
+代理/SSH 抖动会让后续若干轮心跳继续跑旧代码、日志里也没有「正在重试」的痕迹。
+测试可用 `DSH_AUTOMATION_FETCH_ATTEMPTS` / `DSH_AUTOMATION_FETCH_BACKOFFS`（秒，空格分隔）/
+`DSH_AUTOMATION_FETCH_TIMEOUT`（秒）覆盖，正常环境不要设。
+
 ## 验证
 
 - 单测（gates `sla` 组）：未达阈值不派 / 达阈值派 / 冷却期不重复派 / 合并保留 `firstSeenAt` 并累计 `seenCount`；
@@ -94,7 +128,15 @@ node scripts/autopilot-escalation.mjs finish <target> --outcome pr-opened|blocke
 - 传输失败（gates `sla` 组 + `test-autopilot-release-resume`，2026-12-02）：重试参数 3 次/2-5-10s/120s、
   两次失败后成功、一直失败 3 次后放弃、非传输立即放弃、分类矩阵；集成用例用 git 桩模拟
   `Connection closed` ⇒ 3 次 fetch、`error.transport=true`、**计数文件不写**；负向对照（克隆失败非传输）⇒ count=1；
-  另有 2 条变异对照（重试退化成 1 次 / 传输失败当目标失败 ⇒ 套件必须变红）；
+- gh 传输重试（gates `sla` 组 + `test-autopilot-release-resume` case15-18，2026-12-02）：分类矩阵
+  （proxyconnect/refused/reset/i-o timeout/TLS handshake/EOF/no such host ⇒ 传输；401/403/404/422 ⇒ 非传输）、
+  **最后一次尝试直连**（读 3 次第 3 次 / 写 2 次第 2 次 / 单次尝试不动代理）、写守卫三态（已生效 / 未生效 /
+  无法确认 ⇒ 保守放弃）、404 零退避；集成用例：读代理失败 ×2 → 第 3 次清空代理恢复、merge 已 MERGED 不重复合并、
+  dispatch 已有 run 不重复派发、404 不重试（merge 仅 1 次、零「后重试」行）；
+- runner fetch 重试（gates `flow` 组，2026-12-02）：假 git 让 fetch 连续失败 ⇒ 3 次尝试、默认 2/5s 真实退避、
+  **不写** fetch stamp、仍 reset 并执行目标命令；第 2 次成功 ⇒ 只尝试 2 次且推进 stamp；
+- 变异对照：git 2 条（重试退化成 1 次 / 传输失败当目标失败）+ gh 3 条（gh 重试退化成 1 次 / 把 404 当传输 /
+  禁止最后一次直连）⇒ 套件必须变红；
 - CLI 端到端：`write → list → show → finish`（`--state-dir` 指向临时目录），finish 后 `list` 为空；
 - 线上：下一次 autopilot 失败达到阈值时，`~/.dsh/state/autopilot-escalations/pending/` 出现文件，
   值班会话下一轮（≤2h）读取并处理。
