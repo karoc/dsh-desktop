@@ -192,7 +192,14 @@ import {
 import { checkTreeDrift, formatTreeDrift } from './lib/tree-guard.mjs'
 import { releaseShippedFloor } from './lib/release-floor.mjs'
 // 目标逐级回退（2026-11-28）：不可适配的最高版本（如 alpha 破坏性变更）不能把整条链堵死。
-import { chooseTarget } from './lib/target-fallback.mjs'
+// 失败计数衰减（2026-12-02）：计数带「根因指纹 + 上次失败时间」，修了根因或过了 TTL 就自动清零重试
+// ——只在根因没变时跳过，而不是永久隔离（alpha.3 曾因此被 {alpha.3:3} 卡 70+ 小时）。
+import {
+  attemptCount, chooseTarget, clearAttempt, decayAttempts, DEFAULT_ATTEMPT_TTL_MS, DEFAULT_MIN_RETRY_MS,
+  pipelineFingerprint, recordAttemptFailure,
+} from './lib/target-fallback.mjs'
+// 传输类失败（git fetch / 网络 / SSH）有界重试 + 不计数（2026-12-02）：网络抖动不能永久隔离版本。
+import { FETCH_RETRY, countsAsTargetFailure, isTransportFailure, retryTransport } from './lib/transport-retry.mjs'
 // AI-in-the-loop 升级（2026-11-28）：脚本修不了时把现场落成请求，由值班 agent 会话诊断。
 import { buildEscalation, lastHandledAt, shouldEscalate, writeEscalation } from './lib/escalation.mjs'
 
@@ -394,10 +401,15 @@ const HEARTBEAT_FILE = heartbeatFileFor(STATE_FILE)
 // 不搬锁 —— 锁永远跟着 `--state-dir`，手工轮次与 timer 轮次才共享同一把。
 const LOCK_FILE = join(STATE_DIR, 'locks', `${TOOL}.lock`)
 // 每个目标版本的连续失败次数（目标回退用）。与退避状态分开存：退避是「本轮要不要干活」，
-// 这里是「这个版本还值不值得再试」。成功一次即清零。
+// 这里是「这个版本还值不值得再试」。2026-12-02 起条目形状是
+// {count, fingerprint, lastFailureAt}（旧纯数字仍可读，选目标前由 decayAttempts 迁移成全零）；
+// 「同根因 24h 内才跳过、修了根因/过了 TTL 立即重试、成功一次即删除」的语义见 lib/target-fallback.mjs。
 const ATTEMPTS_FILE = join(STATE_DIR, 'state', `${TOOL}-attempts.json`)
 function readAttempts() {
-  try { return JSON.parse(readFileSync(ATTEMPTS_FILE, 'utf8')) ?? {} } catch { return {} }
+  try {
+    const parsed = JSON.parse(readFileSync(ATTEMPTS_FILE, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch { return {} }
 }
 function saveAttempts(attempts) {
   if (opts.dryRun) return
@@ -582,6 +594,8 @@ class AutopilotError extends Error {
 }
 const fail = (code, message, extra) => { throw new AutopilotError(code, message, extra) }
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)))
+// 同步等待：flow() 里 prepareClone 是同步路径，fetch 重试不能把整条流程改成 async。
+const sleepSync = (ms) => { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 
 // ══ 子进程 ═════════════════════════════════════════════════════════════════
 const redact = (text) => String(text ?? '')
@@ -683,6 +697,35 @@ function git(args, { code = 3, allowFail = false, cwd = ROOT, timeout = 10 * 60 
   const r = run(GIT, args, { cwd, timeout })
   if (!allowFail && r.status !== 0) failChild(code, `git ${args[0]}`, r, detailToolName(GIT, args))
   return r
+}
+/**
+ * git fetch 的有界重试（2026-12-02）：传输类失败（exit 128 / Connection closed / SSH / timeout）
+ * 重试 FETCH_RETRY.attempts 次（2/5/10s 退避、单次 timeout 120s）。重试仍失败时抛 transport=true
+ * 的错误：主 catch 据此**不把它计入目标版本失败计数**（只走 A6 退避）—— 网络抖动不能永久隔离版本。
+ */
+function fetchWithRetry(args, label, { cwd = ROOT } = {}) {
+  const why = (r) => (r.error ? `spawn error: ${r.error}` : `exit=${r.status}${r.signal ? ` signal=${r.signal}` : ''}`)
+  const outcome = retryTransport((n) => {
+    const r = run(GIT, args, { cwd, timeout: FETCH_RETRY.timeoutMs })
+    return { ok: r.status === 0, result: r, transport: true }
+  }, {
+    attempts: FETCH_RETRY.attempts,
+    backoffsMs: FETCH_RETRY.backoffsMs,
+    sleep: sleepSync,
+    onRetry: ({ attempt, attempts, delayMs, result: envelope }) => {
+      const r = envelope.result
+      log(`[retry] ${label} 第 ${attempt}/${attempts} 次失败（${why(r)}：${tail(r.stderr || r.stdout, 160)}），${Math.round(delayMs / 1000)}s 后重试`)
+    },
+  })
+  if (outcome.ok) {
+    if (outcome.attemptsUsed > 1) log(`[retry] ${label} 第 ${outcome.attemptsUsed} 次成功（传输抖动已恢复，不计目标失败）`)
+    return outcome.result.result
+  }
+  const r = outcome.result.result
+  const detail = persistDetail(detailToolName(GIT, args), r)
+  const err = new AutopilotError(3, `${label} 重试 ${FETCH_RETRY.attempts} 次仍失败（${why(r)}）：${tail(r.stderr || r.stdout)}${detail ? `（完整输出：${detail}）` : ''}`)
+  err.transport = true
+  throw err
 }
 const ghRepoArgs = () => (STATE.repo ? ['--repo', STATE.repo] : [])
 const withRepo = (args) => [...args, ...ghRepoArgs()]
@@ -924,7 +967,7 @@ function prepareClone() {
     const setUrl = run(GIT, ['-C', dir, 'remote', 'set-url', 'autopilot', STATE.remoteUrl], { timeout: 60 * 1000 })
     if (setUrl.status !== 0) fail(3, `git remote add/set-url autopilot 失败：${tail(remoteAdd.stderr || setUrl.stderr)}`)
   }
-  mustRun(GIT, ['-C', dir, 'fetch', '--no-tags', 'autopilot', 'main'], 'git fetch autopilot main', { code: 3, timeout: 10 * 60 * 1000 })
+  fetchWithRetry(['-C', dir, 'fetch', '--no-tags', 'autopilot', 'main'], 'git fetch autopilot main')
   mustRun(GIT, ['-C', dir, 'checkout', '-B', 'main', 'FETCH_HEAD'], 'git checkout -B main FETCH_HEAD', { code: 3 })
   const status = mustRun(GIT, ['-C', dir, 'status', '--porcelain'], 'git status（克隆）', { code: 3 })
   if (status.stdout.trim()) {
@@ -937,7 +980,7 @@ function prepareClone() {
 /** 在既有分支（重跑 canary 用）上检出。 */
 function checkoutExistingBranch(branch) {
   const dir = prepareClone()
-  mustRun(GIT, ['-C', dir, 'fetch', '--no-tags', 'autopilot', `refs/heads/${branch}`], `git fetch ${branch}`, { code: 3 })
+  fetchWithRetry(['-C', dir, 'fetch', '--no-tags', 'autopilot', `refs/heads/${branch}`], `git fetch ${branch}`)
   mustRun(GIT, ['-C', dir, 'checkout', '-B', 'autopilot-canary', 'FETCH_HEAD'], 'git checkout 分支', { code: 3 })
   return dir
 }
@@ -998,7 +1041,9 @@ function runAdapt(cloneDir, runtimeDir, target, { canary = false } = {}) {
     if (opts.devLog) args.push('--dev-log', opts.devLog)
     if (opts.managerLog) args.push('--manager-log', opts.managerLog)
   }
-  const r = run(NODE, args, { cwd: cloneDir, timeout: 60 * 60 * 1000 })
+  // 锁标记只属于 autopilot 自己：dsh-adapt 的第 7 步会跑全量门禁，子进程若继承
+  // DSH_AUTOPILOT_LOCK_HELD=1 会误以为已在锁内（test-autopilot-release-resume case11 实测 60/4）。
+  const r = run(NODE, args, { cwd: cloneDir, timeout: 60 * 60 * 1000, env: { ...process.env, DSH_AUTOPILOT_LOCK_HELD: '' } })
   const text = `${r.stdout}\n${r.stderr}`
   // 转发哪些行：① 每步汇总 `[ ok ]/[skip]/[FAIL]`；② **第 7 步失败的套件名**（`      FAIL node scripts/x.mjs`）
   // 与汇总段的 `  ✗ …`；③ 汇总标题。旧实现只有 ①③ ⇒ autopilot 日志里只剩"N/N 套失败"，看不到是哪套
@@ -1566,13 +1611,32 @@ async function flow() {
   // 为什么需要：alpha 通道可能有需要插件侧迁移的破坏性改动（实测 0.2.3-alpha.2 删 seam
   // settings.plugins.tab ⇒ 探针 RED），旧实现每轮都重试它，把可适配的次高版本挡了 10 天。
   {
-    const attempts = readAttempts()
+    // 先衰减：旧纯数字迁移清零；修了根因（管线源码指纹变化）或同根因已过 TTL ⇒ 清零重试；
+    // 同根因且 TTL 内 ⇒ 保留跳过。只在选目标前做一次，结果立即落盘（dry-run 由 saveAttempts 拦住）。
+    const fingerprint = pipelineFingerprint({ root: ROOT })
+    STATE.pipelineFingerprint = fingerprint
+    const decayed = decayAttempts({
+      attempts: readAttempts(), fingerprint, now: Date.now(),
+      ttlMs: DEFAULT_ATTEMPT_TTL_MS, minRetryMs: DEFAULT_MIN_RETRY_MS, failoverAfter: opts.failoverAfter,
+    })
+    const fp8 = (v) => (v ? String(v).slice(0, 8) : '未知')
+    for (const r of decayed.reset) {
+      if (r.reason === 'legacy') {
+        log(`[fallback] ${r.version} 旧格式失败计数（${r.previousCount} 次、无根因指纹），迁移并重置失败计数`)
+      } else if (r.reason === 'fingerprint') {
+        log(`[fallback] ${r.version} 根因指纹变化（${fp8(r.fingerprint)} → ${fp8(r.currentFingerprint)}），重置失败计数`)
+      } else {
+        log(`[fallback] ${r.version} 距上次失败超过 TTL（${Math.round(DEFAULT_ATTEMPT_TTL_MS / 3600000)}h），重置失败计数`)
+      }
+    }
+    if (decayed.changed) saveAttempts(decayed.attempts)
+    const attempts = decayed.attempts
     const pick = chooseTarget({
       target: probe.target, channel: probe.channel, floor: probe.floor, tags: probe.tags,
       attempts, failoverAfter: opts.failoverAfter,
     })
     if (pick.reason === 'fallback') {
-      log(`[fallback] ${pick.from.target}（${pick.from.channel}）已连续失败 ${attempts[pick.from.target] ?? 0} 次 ≥ ${opts.failoverAfter} ⇒ 降到 ${pick.target}（${pick.channel} 通道）`)
+      log(`[fallback] ${pick.from.target}（${pick.from.channel}）已连续失败 ${attemptCount(attempts, pick.from.target)} 次 ≥ ${opts.failoverAfter} ⇒ 降到 ${pick.target}（${pick.channel} 通道）`)
       probe.target = pick.target
       probe.channel = pick.channel
     } else if (pick.reason === 'all-exhausted') {
@@ -1831,24 +1895,34 @@ try {
   exitCode = await flow()
 } catch (err) {
   exitCode = err instanceof AutopilotError ? err.exitCode : 1
-  STATE.error = { message: short(err.stack ?? err.message, 1500), exitCode }
+  // countsAsTargetFailure 是 lib 里的可单测判据（= !isTransportFailure）：传输类不计入目标失败计数。
+  const transportFailure = !countsAsTargetFailure(err)
+  STATE.error = { message: short(err.stack ?? err.message, 1500), exitCode, transport: transportFailure }
   // 目标失败计数（回退用）：只统计「探测出目标之后」的失败，成功一次会在下面清零。
-  if (STATE.target) {
-    const attempts = readAttempts()
-    attempts[STATE.target] = (Number(attempts[STATE.target]) || 0) + 1
+  // 条目形状 {count, fingerprint, lastFailureAt}：指纹=当前管线源码哈希，下次选目标前据此判断根因是否变化。
+  // 2026-12-02：传输/环境类失败（git fetch 抖动、SSH、网络）**不计入**目标失败计数，只让 A6 退避记录 ——
+  // 否则 3 次网络抖动就会把一个可适配的版本永久隔离（实测 11-26、12-02 各两次同形态）。
+  if (STATE.target && transportFailure) {
+    log(`[fallback] ${STATE.target} 本轮失败是传输/环境类（${short(err.message, 200)}）—— 不计入目标失败计数，只走退避`)
+  } else if (STATE.target) {
+    const fingerprint = STATE.pipelineFingerprint ?? pipelineFingerprint({ root: ROOT })
+    const recorded = recordAttemptFailure({
+      attempts: readAttempts(), version: STATE.target, fingerprint, now: Date.now(),
+    })
+    const attempts = recorded.attempts
     saveAttempts(attempts)
-    log(`[fallback] ${STATE.target} 连续失败 ${attempts[STATE.target]} 次（≥ ${opts.failoverAfter} 次后降级）`)
+    log(`[fallback] ${STATE.target} 连续失败 ${recorded.count} 次（≥ ${opts.failoverAfter} 次后降级；根因指纹 ${String(fingerprint).slice(0, 8)}）`)
     // AI-in-the-loop：达到阈值就落一条诊断请求。脚本只会退避重试，修不了「上游破坏性变更 /
     // 门禁自身坏了 / runner 环境漂移」——这些正是这次 204 轮连败的三类根因。
     if (!opts.dryRun && !opts.noEscalation && shouldEscalate({
-      attempts: attempts[STATE.target], threshold: opts.escalateAfter,
+      attempts: recorded.count, threshold: opts.escalateAfter,
       lastHandledAt: lastHandledAt(STATE_DIR, STATE.target),
     })) {
       try {
         const { path } = writeEscalation(STATE_DIR, buildEscalation({
           target: STATE.target,
           channel: STATE.channel,
-          attempts: attempts[STATE.target],
+          attempts: recorded.count,
           floor: STATE.floor,
           error: STATE.error?.message,
           adaptDetailPath: join(STATE_DIR, 'dsh-adapt.detail.log'),
@@ -1872,10 +1946,13 @@ try {
   }
   STATE.stage = 'failed'
 } finally {
-  // 成功（或目标已由别人发布）⇒ 清零该目标的失败计数，下次同样的目标重新获得完整重试窗口。
+  // 成功（或目标已由别人发布）⇒ 删除该目标的失败计数，下次同样的目标重新获得完整重试窗口。
   if (exitCode === 0 && STATE.target && (STATE.stage === 'done' || STATE.stage === 'already-published')) {
-    const attempts = readAttempts()
-    if ((Number(attempts[STATE.target]) || 0) !== 0) { attempts[STATE.target] = 0; saveAttempts(attempts) }
+    const { attempts, cleared } = clearAttempt({ attempts: readAttempts(), version: STATE.target })
+    if (cleared) {
+      saveAttempts(attempts)
+      log(`[fallback] ${STATE.target} 适配成功 ⇒ 清零失败计数`)
+    }
   }
   printSummary(exitCode)
   emitJson(exitCode)

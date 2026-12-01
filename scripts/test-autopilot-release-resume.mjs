@@ -132,7 +132,7 @@ const releasePr = (over = {}) => ({
   ...over,
 })
 
-function runCase(name, { watch, scenario, extraArgs = [], stateDir = null }) {
+function runCase(name, { watch, scenario, extraArgs = [], stateDir = null, env = {} }) {
   const dir = join(TMP, name)
   mkdirSync(dir, { recursive: true })
   // 状态 / 锁 / 失败明细一律收进临时目录：测试不碰 ~/.dsh，也不与真实 timer 抢真实锁。
@@ -151,7 +151,11 @@ function runCase(name, { watch, scenario, extraArgs = [], stateDir = null }) {
       GIT_BIN: '/bin/false',
       DSH_AUTOPILOT_WATCH_JSON: join(dir, 'watch.json'),
       AUTOPILOT_STUB_DIR: dir,
+      // 父进程可能是 autopilot（dsh-adapt 由它拉起），它用 DSH_AUTOPILOT_LOCK_HELD=1 表示
+      // “本进程已在锁内”。子进程若继承该值，会跳过 flock，case11 的锁断言必红（实测 60/4）。
+      DSH_AUTOPILOT_LOCK_HELD: '',
       NO_COLOR: '1',
+      ...env,
     },
   })
   let result = null
@@ -315,6 +319,7 @@ console.log(`test-autopilot-release-resume：仓库 ${ROOT}\n临时目录 ${TMP}
       GIT_BIN: '/bin/false',
       DSH_AUTOPILOT_WATCH_JSON: join(aDir, 'watch.json'),
       AUTOPILOT_STUB_DIR: aDir,
+      DSH_AUTOPILOT_LOCK_HELD: '',
       NO_COLOR: '1',
     },
   })
@@ -364,6 +369,92 @@ console.log(`test-autopilot-release-resume：仓库 ${ROOT}\n临时目录 ${TMP}
     text.includes('debug1: connect to address 140.82.112.3 port 22')
       && text.includes('ssh: connect to host github.com port 22')
       && text.includes('and the repository exists'), text.slice(0, 300))
+}
+
+// 13. 传输类失败（git fetch 抖动）⇒ 有界重试 3 次 + 不计入目标失败计数（2026-12-02 P0 证据）
+// 实测形态：00:33 / 00:43 两轮都停在 ② 的 `git fetch autopilot main`，exit=128、
+// "Connection closed by UNKNOWN port 65535"；旧实现把它算成目标适配失败，3 次抖动就永久隔离版本。
+{
+  console.log('\n[13] git fetch 抖动 ⇒ 3 次重试后放弃，且不把版本计入失败计数')
+  const dir = join(TMP, 'case13')
+  mkdirSync(dir, { recursive: true })
+  const gitStub = join(dir, 'git')
+  writeFileSync(gitStub, [
+    '#!/bin/bash',
+    '# 只把 fetch 打断；其余 git 命令委托给真 git（clone 是 --local，不走网络）。',
+    'if [[ "$*" == *" fetch "* ]]; then',
+    '  echo "$*" >> "$GIT_STUB_LOG"',
+    '  echo "Connection closed by UNKNOWN port 65535" >&2',
+    '  exit 128',
+    'fi',
+    'exec git "$@"',
+    '',
+  ].join('\n'), 'utf8')
+  chmodSync(gitStub, 0o755)
+  const runtime = join(dir, 'runtime', 'node_modules', '@deepseek-ai', 'dsh')
+  mkdirSync(runtime, { recursive: true })
+  writeFileSync(join(runtime, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: ALPHA.target }))
+  const started = Date.now()
+  const c = runCase('case13', {
+    watch: ALPHA,
+    scenario: releasePr({ pr: null }),
+    extraArgs: ['--issue', '123', '--runtime', join(dir, 'runtime')],
+    env: { GIT_BIN: gitStub, GIT_STUB_LOG: join(dir, 'fetch.log') },
+  })
+  const elapsed = Date.now() - started
+  const fetchLog = existsSync(join(dir, 'fetch.log'))
+    ? readFileSync(join(dir, 'fetch.log'), 'utf8').trim().split('\n').filter(Boolean)
+    : []
+  eq('fetch 一共尝试 3 次（有界重试，不是无限重试）', 3, fetchLog.length)
+  eq('exit 3（适配前的环境失败）', 3, c.status)
+  eq('stage = failed', 'failed', c.result?.stage)
+  check('重试日志逐次打印（1/3、2/3）', c.output.includes('第 1/3 次失败') && c.output.includes('第 2/3 次失败'), c.output.slice(-800))
+  check('日志明确「不计入目标失败计数」', c.output.includes('不计入目标失败计数'), c.output.slice(-800))
+  eq('JSON error.transport = true', true, c.result?.error?.transport)
+  check('目标失败计数文件没有被写（传输失败不计数）',
+    !existsSync(join(dir, 'state', 'state', 'dsh-release-autopilot-attempts.json')))
+  check('真实退避发生了（2s+5s，不是 0 延迟连刷 3 次）', elapsed >= 6500, 'elapsed=' + elapsed + 'ms')
+  const detail = join(dir, 'state', 'git.detail.log')
+  check('git fetch 完整输出落 <state-dir>/git.detail.log',
+    existsSync(detail) && /Connection closed by UNKNOWN port 65535/.test(readFileSync(detail, 'utf8')), detail)
+}
+
+// 14. 负向对照：非传输类 git 失败仍然计入目标失败计数
+// 没有这条，「传输类不计数」可能退化成「什么都不计数」而测试照样全绿（恒真判据）。
+{
+  console.log('\n[14] 非传输类 git 失败 ⇒ 仍然计入目标失败计数（负向对照）')
+  const dir = join(TMP, 'case14')
+  mkdirSync(dir, { recursive: true })
+  const gitStub = join(dir, 'git')
+  writeFileSync(gitStub, [
+    '#!/bin/bash',
+    '# 克隆失败（非网络、非 SSH）——证明计数判据没有退化成「全部不计数」。',
+    '# 注意：clone 是第一个参数（fetch 前面有 -C <dir>，两种形态要分别匹配）。',
+    'if [[ "$1" == "clone" ]]; then',
+    '  echo "fatal: destination path already exists and is not an empty directory." >&2',
+    '  exit 1',
+    'fi',
+    'exec git "$@"',
+    '',
+  ].join('\n'), 'utf8')
+  chmodSync(gitStub, 0o755)
+  const runtime = join(dir, 'runtime', 'node_modules', '@deepseek-ai', 'dsh')
+  mkdirSync(runtime, { recursive: true })
+  writeFileSync(join(runtime, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: ALPHA.target }))
+  const c = runCase('case14', {
+    watch: ALPHA,
+    scenario: releasePr({ pr: null }),
+    extraArgs: ['--issue', '123', '--runtime', join(dir, 'runtime')],
+    env: { GIT_BIN: gitStub },
+  })
+  const file = join(dir, 'state', 'state', 'dsh-release-autopilot-attempts.json')
+  const attempts = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null
+  const entry = attempts?.[ALPHA.target]
+  eq('exit 3', 3, c.status)
+  check('非传输失败写入了目标失败计数（count=1）', entry?.count === 1, JSON.stringify(attempts))
+  check('条目带当前根因指纹（64 位 hex）与失败时间',
+    /^[0-9a-f]{64}$/.test(String(entry?.fingerprint)) && !Number.isNaN(Date.parse(String(entry?.lastFailureAt))), JSON.stringify(entry))
+  check('日志打印连续失败 1 次', c.output.includes('连续失败 1 次'), c.output.slice(-600))
 }
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`)
