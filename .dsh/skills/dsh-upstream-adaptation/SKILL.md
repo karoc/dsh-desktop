@@ -17,6 +17,8 @@ autopilot、双心跳、CI 假绿三批交付。**决策与其理由不在这里
   ├─[心跳①本机] systemd --user timer：dsh-watch.timer(*:0/10) → dsh-watch.mjs
   │              dsh-tagdispatch.timer(*:0/10) → gh workflow run tag-dispatch.yml
   │              dsh-autopilot.timer(*:3/10) → dsh-release-autopilot.mjs（整条链）
+  │              dsh-automation-health.timer(*:0/5) → dsh-automation-health.mjs（本机停摆 watchdog）
+  │              dsh-doctor.timer(每日 06:23) → dsh-doctor.mjs（canary 能力探测 + 心跳生产）
   ├─[心跳②云端兜底] GitHub Actions schedule：dsh-watch.yml(*/15)
   │                  tag-dispatch.yml(*/10)   实测抖动 2–5h，只在机器关机时顶班
   │
@@ -390,8 +392,8 @@ main 的 push run 39677256299 job 级 = check/test/rust-coverage/linux/windows/l
 无人值守就靠 timer，人只需要看 issue 与日志。
 
 ```sh
-# 1) 确认心跳在跑（三条 timer 都应有 NEXT 时间）
-systemctl --user list-timers | grep dsh
+# 1) 确认心跳在跑（dsh-* timer 都应有 NEXT 时间：watch / tagdispatch / autopilot / doctor / automation-health）
+systemctl --user list-timers --all | grep dsh
 
 # 2) 看它最近干了什么
 tail -30 ~/.dsh/logs/dsh-autopilot.log
@@ -492,10 +494,14 @@ git push -u origin <branch>
   `systemctl --user enable --now dsh-watch.timer`。③ `loginctl enable-linger karoc`（无登录会话也要跑）。
 - **盲区如实保留**：Windows 关机/睡眠期间两边都不跑。这段延迟必须由 SLA 的「检测段」量出来，
   不是假装没有 —— 也正因如此检测段常是 unknown（§3.7）。
-- **云端那一层（反向心跳 / A5）**：`dsh-heartbeat-check.yml` 每日 03:00 UTC 读 canary 正文的
-  `last-ok`：>26h ⇒ 评论 `@owner` + `priority:high`、**exit 3**。`3` = **已报警**（设计内的失败），
+- **云端那一层（反向心跳 / A5 + PR2 的 AND）**：`dsh-heartbeat-check.yml` 每日 03:00 UTC 读 canary 正文：
+  `last-ok` >26h **或** `timers-bad` 非空 **或** `timers-at` 本身 >30h ⇒ 评论 `@owner` + `priority:high`、
+  **exit 3**。`timers=<unit>:<ISO>` 只相对 `timers-at` 判新鲜（不相对云端 now，避开 schedule 抖动）；
+  `timers-*` 字段缺失 ⇒ 2027-01-31T00:00:00Z 前按旧逻辑 + 警告，之后 fail-loud。`3` = **已报警**（设计内的失败），
   `1` 才是检查器自己坏了 —— 别用 `continue-on-error` 把 3 吞成绿。本机心跳与 canary `last-ok`
-  同时陈旧 ⇒ 先按上面①–③修本机 timer，再跑一次 `npm run dsh:doctor` 把 `last-ok` 推新。
+  同时陈旧 ⇒ 先按上面①–③修本机 timer，再跑一次 `npm run dsh:doctor` 把 `last-ok` 推新；
+  若 `timers-bad` 点名 `dsh-watch.timer` 等 ⇒ `systemctl --user status <unit>`，若点名 `automation-health`
+  ⇒ 看 `~/.dsh/state/automation-health.json` 的 `lastSuccessAt` 与定时器是否在跑（watchdog 自己也可能死）。
 
 ### 6.3 issue 开了但没人知道（推送没生效）
 
@@ -793,6 +799,7 @@ git push -u origin <branch>
 | **进度看板/归档文件的边界** | `KANBAN.json`、`.agents/notes/archive.json` 被 git 跟踪 ⇒ autopilot 提交时跳过、rebase 时 autostash；改动它们不算适配写域 |
 | **心跳 timer 执行工作树脚本** | 见 §6.14：工作树漂移 ⇒ 线上跑旧代码（2026-10-24→30 实际发生 5 天）。2026-10-31 起有运行时守卫（默认告警、`--strict-tree` 停跑；判据是路径差异，不是 HEAD==main）。**剩余边界**：① `dsh-tagdispatch` 在仓库侧没有脚本，不受守卫覆盖；② 用户 unit 若不加 `--strict-tree`，守卫只告警不停跑（日志在，但不会自动止血）；③ `unknown`（非 git / 无 origin/main）按"无法判断"处理而非失败 |
 | **`dsh-doctor` 的每日轮次依赖工作树正确** | timer 已装（每日 06:23），执行的是工作树脚本（§6.14）。2026-10-31 06:23 CST（22:23Z）**系统轮次 PASS 7/7**、`last-ok=2026-10-30T22:23:23.255Z` ⇒ §6.14 的修复在真实 timer 上已生效；工作树若再漂移会退回「每天 FAIL」 |
+| **本机 watchdog 的安装与自身死亡** | `dsh-automation-health.timer` 是**用户动作**（模板在脚本头注释，`--print-unit` 打印、`--install-unit` 只写文件）；未安装时 doctor 只标 `not-installed`、不报警（`expected-units.json` 可显式声明必须已装）。watchdog 自己死亡最坏 **~1–2 天**才被云端 AND 发现（doctor 日频 26h + schedule 6.9–10.4h 抖动）；`timers-*` 字段 2027-01-31 前缺失只警告。PR2 新增套件 `scripts/test-dsh-automation-health.mjs` 尚未接入 `npm test`（Lead 统一接线） |
 
 ## 9. 本技能实测坐标（2026-11-16 09:30 CST 更新）
 

@@ -91,7 +91,7 @@ GraphQL: Resource not accessible by personal access token (addLabelsToLabelable)
 
 - issue 创建会触发通知（官方原文：`This endpoint triggers notifications.`）[已验证: <https://docs.github.com/en/rest/issues/issues>，“Create an issue”段]。
 - 但 bot 建的 issue 默认只通知**参与者 / 被 @ / 被 assign**。本仓已经加了 assignee + 正文 @ 提及 [已验证: `scripts/dsh-watch.mjs:266-269`；#217 的 assignee=karoc]。
-- 仍然没有“**任务根本没跑 / 跑了但没发出来**”这一层的检测：`dsh-watch.service` 只有 `Restart=on-failure`，失败就 60 秒后重跑；`dsh-watch.timer` 只有 `OnCalendar=*:0/10` [已验证: `~/.config/systemd/user/dsh-watch.service:8-9`、`dsh-watch.timer:5-8`]。如果整台机器关机、timer 被 disable、或脚本每次都失败但 systemd 只负责重启，**没有人会收到“没有告警”的告警**。
+- **已补（2026-12-01，PR2）**：这一层现在有两条腿 —— ① 本机 `scripts/dsh-automation-health.mjs`（每 5 分钟只读探测 timer / 最近一次 tag-dispatch run，异常时维护一条 `[automation-health]` issue）；② 云端 `dsh-doctor --heartbeat-check` 的 **AND** 判据（`last-ok` 陈旧 **或** canary 正文的 `timers-bad` 非空 **或** `timers-at` 本身 >30h）。**剩余边界**：本机检测上界约 26–30 分钟；watchdog 自己死亡最坏 **~1–2 天**才被云端发现（doctor 日频 26h + `schedule` 实测 6.9–10.4h 抖动）；`timers-*` 字段在 2027-01-31T00:00:00Z 前缺失只警告。历史事实保留：`dsh-watch.service` 仍只有 systemd 的失败重启，没有 `OnFailure=` [已验证: `~/.config/systemd/user/dsh-watch.service:8-9`、`dsh-watch.timer:5-8`]。
 
 ### 0.5 本地链路（现状）
 
@@ -307,10 +307,11 @@ Healthchecks.io 把模式说得很清楚：
 | Alertmanager inhibition | 已知根因时压掉派生告警 | 根因告警本身没发出来 |
 | heartbeat / dead man's switch | 任务没跑、机器挂、跑太久 | 任务跑了但业务结果错（要靠任务内断言） |
 
-本仓缺口：
-- 只有“脚本失败 → systemd 重启”，没有“**脚本没跑** → 告警”。`dsh-watch.service` 没有 `OnFailure=`，timer 也没有独立的 watchdog [已验证: `~/.config/systemd/user/dsh-watch.service:1-18`、`dsh-watch.timer:1-12`]。
-- 只有“issue”一个通道；issue 创建成功不等于人看到（通知设置、折叠、bot 过滤都可能）。healthchecks 文档明确建议多通道冗余。
-- 没有“同一 target 一个 issue”的 dedup，导致 17 条重复（见 §0）。
+本仓现状（2026-12-01 起）：
+- **“脚本没跑” → 告警：已实现**（PR2）。本机 `scripts/dsh-automation-health.mjs` 每 5 分钟探测 timer（realtime `LastTriggerUSec` + `LoadState`/`ActiveState`/`Result` + service `Result`），异常时开/更新 issue；云端 `dsh-doctor --heartbeat-check` 用 **AND** 兜底本机 watchdog 自己死亡（`last-ok` 陈旧 **或** `timers-bad` 非空 **或** `timers-at` >30h）。**剩余边界**：最坏 ~1–2 天才发现“watchdog 自己死了”；本层只看退出码/最近 run 新鲜度，"跑了但业务结果错"仍要靠任务内断言。
+- **只有“issue”一个通道**：仍然如此 —— issue 创建成功不等于人看到（通知设置、折叠、bot 过滤都可能；healthchecks 文档明确建议多通道冗余）。多通道冗余**未做**。
+- **“同一 target 一个 issue”的 dedup：已实现** —— `dsh-watch` 用标题词边界、`dsh-automation-health` 用标题前缀 + 正文 marker；17 条重复的历史见 §0。
+- **watchdog 自己也可能是单点**：它由本机 systemd timer 驱动，未安装时 `doctor` 只标 `not-installed`、不报警（安装是用户动作）；`expected-units.json` 可显式声明“必须已安装”。
 
 ---
 
