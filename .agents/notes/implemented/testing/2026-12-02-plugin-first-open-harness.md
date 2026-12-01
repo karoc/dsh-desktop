@@ -24,9 +24,9 @@ Status: implemented
 
 **自检（负向对照，证明不是恒真）**：`--inject-delay-ms 3000` 把插件管理 RPC 各延迟 3s，实测报出 `clickToReadyMs=3358.3`（RPC 3322.1ms，2026-12-02）——harness 会如实报慢。401 负向对照：传不带 token 的 URL，脚本以 exit 1 退出并给出「URL 里没有可用 token」的明确文案，而不是把超时伪装成慢。
 
-**WSL 热态基线**（2026-12-02，dsh 0.2.3-alpha.3-841f76d，Linux/WSL2，headless Chrome 158，5 次）：`p50=360.1ms / best=346.3ms / worst=390.7ms`（click→ready），扣掉 Playwright 点击派发后 `p50Net=289.6ms`；RPC 分项 `pluginInventory≈54–78ms`、`listBundles/listPlugins≈198–231ms`；服务端峰值 127–171ms（出现在 RPC 窗口内；空闲样本 3–5ms）；页面最大帧间隔 37–46ms；5 次 run 全 ok，5 个 session create 被拦。**这是热态**：本机 dsh web 进程没有重启（纪律禁止），OS page cache 已热，不能当冷启动真值。
+**WSL 热态基线**（2026-12-02，dsh 0.2.3-alpha.3-841f76d，Linux/WSL2，headless Chrome 158，5 次）：`p50=360.1ms / best=346.3ms / worst=390.7ms`（click→ready），扣掉 Playwright 点击派发后 `p50Net=289.6ms`；RPC 分项 `pluginInventory≈54–71ms`、`listBundles/listPlugins≈191–225ms`；服务端峰值 127–171ms（出现在 RPC 窗口内；空闲样本 3–5ms）；页面最大帧间隔 34–46ms；5 次 run 全 ok，5 个 session create 被拦。**这是热态**：本机 dsh web 进程没有重启（纪律禁止），OS page cache 已热，不能当冷启动真值。
 
-**Windows 怎么跑（用户动作）**：Windows 上没有 `~/.local/bin/dsh-web-url`，用壳的 `runtime\manager.log`（壳把 `dsh web` 的启动行原样落盘，含当轮 URL）喂 `--url-file`；require Node 18+ 与 playwright（`npm i -g playwright`，或设 `PLAYWRIGHT_MODULE` 指向已有模块），浏览器缺失时脚本自动回退系统 Chrome/Edge。冷启动真值只有在**壳刚冷启动、第一次点 Plugins 之前**跑才有意义：先重启壳（用户动作），等界面出来立刻执行，第 1 次 run 即冷态。
+**Windows 怎么跑（用户动作）**：Windows 上没有 `~/.local/bin/dsh-web-url`，用壳的 `runtime\manager.log`（壳把 `dsh web` 的启动行原样落盘，含当轮 URL）喂 `--url-file`；需要 Node 18+ 与 playwright（`npm i -g playwright`，或设 `PLAYWRIGHT_MODULE` 指向已有模块），浏览器缺失时脚本自动回退系统 Chrome/Edge。冷启动真值只有在**壳刚冷启动、第一次点 Plugins 之前**跑才有意义：先重启壳（用户动作），等界面出来立刻执行，第 1 次 run 即冷态。
 
 ```sh
 # Linux/WSL（token 自动取；报告不含 token）
@@ -56,5 +56,5 @@ manager.log 里的 URL 含当轮 launch token（等同 bearer 凭据）：**不�
 
 测量含 Playwright 派发点击的固定开销（约 70ms；`clickToReadyNetMs` 已扣，gate 用未扣的保守值）；headless Chromium 与 WebView2 的渲染差异未验证。ready 判据绑定具体 RPC 名：若新 dsh 改名或把这三个读挪到 WebSocket，脚本会超时并以 `ok:false` 报错（有意 fail-loud），需按版本更新 `RPC_SPECS`。
 
-与旧口径不可直接比较：旧 note 的 2110–3124ms 是「整页重载 + 打开」，本 harness 量的是 click→ready；本机实测 nav→侧边栏约 0.83s + click→ready 约 0.36s，明显低于旧热态数，可能来自 dsh 版本、有头/无头、或旧计时含人工操作开销——这一点只有 Windows 真机数据能定。
+与旧口径不可直接比较：旧 note 的 2110–3124ms 是「整页重载 + 打开」，本 harness 量的是 click→ready；本机实测 nav→侧边栏 717–829ms + click→ready 346–391ms（合计约 1.1–1.2s），明显低于旧热态数，可能来自 dsh 版本、有头/无头、或旧计时含人工操作开销——这一点只有 Windows 真机数据能定。
 

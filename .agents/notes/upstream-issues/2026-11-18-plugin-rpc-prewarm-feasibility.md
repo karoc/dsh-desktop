@@ -81,12 +81,12 @@ body 文本增长 ≥200 字符；同一窗口并行测服务端响应性（每 
 重启，OS page cache 已热）：
 
 - click→ready：p50 360.1ms / best 346.3ms / worst 390.7ms（扣掉 Playwright 点击派发后 p50Net 289.6ms）；
-- RPC 分项：`pluginInventory/list` 54–78ms，`listBundles` / `listPlugins` 198–231ms；
-- 服务端峰值 127–171ms（空闲样本 3–5ms）；页面最大帧间隔 37–46ms；
+- RPC 分项：`pluginInventory/list` 54–71ms，`listBundles` / `listPlugins` 191–225ms；
+- 服务端峰值 127–171ms（空闲样本 3–5ms）；页面最大帧间隔 34–46ms；
 - 5/5 run 成功；gate（热态 p50<1.5s 且 best<2s）通过。
 
 **对上文的修正**：旧数「热态 2110–3124ms」是**整页重载 + 打开**，把页面加载算进了热态一侧（本机
-nav→侧边栏另计约 0.83s）；只算点击这一下，热态是 0.36s。因此「冷态约为热态一半」只在「重载+打开」
+nav→侧边栏另计 717–829ms）；只算点击这一下，热态是 0.36s。因此「冷态约为热态一半」只在「重载+打开」
 口径下成立，不能推出「插件 sweep 在热态还要 2s」。本机冷态无法复测（重启服务被禁止），所以 OS 缓存
 预暖的收益上限 = 冷态 click→ready 与 0.36s 之差，这个差值目前**没有**可信数据，需 Windows 冷启动后
 立刻跑同一 harness 才能定。
