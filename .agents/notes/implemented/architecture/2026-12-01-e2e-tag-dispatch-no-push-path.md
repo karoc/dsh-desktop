@@ -26,3 +26,6 @@ release-please 用 GITHUB_TOKEN 的 Releases API 打 tag，递归保护让 v* ta
 
 代价：每次真跑会留下 2–3 个已完成 workflow run 与至少 1 个 cancelled build run（GitHub API 403 不可删除），作为不可清理残留登记进证据；E2E 有 ~2–5 分钟窗口会有一个 `--prerelease` 的非 v release（不会成为 Latest）。收益：release-please 无 push 路径第一次有真实仓库的结果态证据（Lead 在 workflow 合入 main 后执行）；契约门禁把「常驻 main + contents: write」这个权限面的回归变成可失败断言。未覆盖：`v*` push 路径本身、tag-dispatch 的冷却/触顶分支（由 flow/policy 测试覆盖）、细粒度 PAT 写权限的事前验证（只能失败后暴露）。
 
+## Acceptance (2026-12-01)
+
+真实执行通过：e2e-create-release run 46647872543（success，GITHUB_TOKEN 建 release）、tag-dispatch run 46648085609（success，only_tag 命中并派发）、build run 46648107817（event=workflow_dispatch、actor/triggering_actor=github-actions[bot]、head_branch=e2e-20261201T123643Z）；随后 cancel，release/tag 均 404。不可清理残留：该 cancelled run（API 403）。
