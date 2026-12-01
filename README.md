@@ -625,8 +625,8 @@ MIT
   断言上探针 / `--check` / `dsh-watch` / `dsh:adapt` / preinstalled-sync 漂移检测这些判据**该失败时会失败**
   （该 RED 就 RED + exit 1、该 FATAL 就 exit 2、该停在第 N 步就停在第 N 步、"没有数据"就判红）。
   **为什么存在**：恒真的门禁比没有门禁更糟 —— 那份 harness 原本只在 `/tmp`，CI 从不跑它，判据回归没人拦。
-  单跑：`node scripts/test-automation-gates.mjs`（`--only probe|sla|watch|doctor|adapt|drift|mutation` 只跑一组、
-  `--fast` 跳过等待型用例、`--keep` 保留临时目录排障）。它自带 **7 条变异自证**（其中 doctor 组两条：①「凭据 canary 写失败 ⇒ 退出码非零」真的在阻断；②「把 `last-ok` 挪回"改正文"处 ⇒ 失败运行伪造心跳新鲜」必须被抓；
+  单跑：`node scripts/test-automation-gates.mjs`（`--only probe|sla|watch|doctor|adapt|drift|flow|mutation` 只跑一组、
+  `--fast` 跳过等待型用例、`--keep` 保留临时目录排障；`flow` 组把 tag-dispatch 的 `run: |` 逐字抽出来跑全链）。它自带 **7 条变异自证**（其中 doctor 组两条：①「凭据 canary 写失败 ⇒ 退出码非零」真的在阻断；②「把 `last-ok` 挪回"改正文"处 ⇒ 失败运行伪造心跳新鲜」必须被抓；
   在**工作树临时副本**上把判据改坏 ⇒ 本套件必须变红；绝不改仓库文件），已知仍不完美的判据标 `KNOWN_GAP`
   —— 只逐条打印、**不判红**（既不用"跳过"掩盖假绿，也不会因为别的 agent 正在修它而把链判红；
   行为一旦变化会打 `GAP?` 提醒把它升级成正确性断言）。
@@ -634,15 +634,27 @@ MIT
   （它是 `dsh-watch` 的**第二个写者**，与下方本机 timer 并行 —— 见「幂等 / 单写者 / 刹车 / 对账」），
   比地板新就开/更新 `dsh-upgrade` issue（含门槛倒计时与适配清单）——门槛文案按**实际门槛**打印
   `${threshold}h 截止`：**所有通道统一 6h**（2026-11-18 起取消预发布 24h best-effort），可用 `--sla-hours` 覆盖；
-  `tag-dispatch.yml` 扫最近 20 个 Release，对「有 tag 但资产 <3」的版本补派发 `workflow_dispatch`
+  `tag-dispatch.yml` 对「有 tag 但 Release 资产不全」的版本补派发 `workflow_dispatch`
   （release-please 用 API 打 tag ⇒ 不触发 push 事件，故必须补派发）。**节奏**：真正的 10 分钟心跳是**本机**
-  `dsh-tagdispatch.timer`（`*:0/10` → `gh workflow run tag-dispatch.yml`）；GitHub `schedule` 实测被降到
-  2–6h 一次（2026-12-01 审计：min 3.16h / median 7.19h / max 11.71h），只是机器关机时的兜底。
-  **判定**（2026-12-01 起，`scripts/test-tag-dispatch-policy.mjs` 守）：`runs?branch=<tag>` 有
-  queued/in_progress ⇒ 跳过（避免与 build 的 cancel-in-progress 互相取消）；有 success ⇒ 跳过；
-  只有 failure/cancelled/timed_out ⇒ 冷却 30 分钟后重派、最多 3 条失败 run。单条派发失败不中断整轮
-  （跑完汇总，有失败才红）。`branch=<tag>` 的过滤依赖实测行为：tag 运行的 `head_branch` 就是 tag 名
-  （2026-12-01 复核 v0.29.0）。
+  `dsh-tagdispatch.timer`（`*:0/10` → `gh workflow run tag-dispatch.yml`）；GitHub `schedule` 实测延迟
+  **6.9–10.4h**（不是 2–6h），只是机器关机时的兜底。
+  **扫描**（2026-12-02 起，`scripts/test-tag-dispatch-scan.mjs` 守）：`gh api releases?per_page=100` **单页、
+  不分页**（不 `--paginate`，否则会扫到 v0.1.0/v0.2.0 并让 build 重建历史 Release）；过滤 draft / `untagged-*`
+  / 非 `v*`，默认 `MIN_TAG=v0.9.0`（版本比较 ⇒ 旧 release 跳过并计数）。资产判据**逐族**：
+  `*_x64-setup.exe` + `*_amd64.AppImage` + `*_amd64.deb` 各至少 1 个、`size>0`、API 给了 `digest` 时非空
+  —— 不是「数 3 个文件」，`.deb.sig` / `.AppImage.zsync` / `.exe.sha256` 这类近名不算。
+  **人工入口**：`workflow_dispatch` 的三个输入只经 `env:` 传给脚本（run 块内没有任何插值）：
+  `retry_cooldown_seconds`（默认 1800，0..86400，0=不冷却）、`only_tag`（默认空；只处理该 tag 并绕过
+  `v*`/`MIN_TAG`，用于 E2E/人工恢复；**允许非 v tag**（`e2e-<UTC>` 这类默认心跳看不见），0 命中直接
+  `::error::` + exit 1）、`dry_run`（默认 false；只打印
+  `would dispatch build.yml for <tag>`，不派发）。schedule 触发时三者为空 ⇒ bash 用默认值。
+  **判定**（`scripts/test-tag-dispatch-policy.mjs` 守）：`runs?branch=<tag>` 有 queued/in_progress ⇒ 跳过
+  （避免与 build 的 cancel-in-progress 互相取消）；有 success ⇒ 跳过；只有 failure/cancelled/timed_out ⇒
+  冷却后重派、最多 3 条失败 run。派发前先查 `git/ref/tags/<tag>`（缺失 ⇒ warning + skip，不算失败）；读 runs
+  或 dispatch 单条失败都只 `failed++` 并继续，最后汇总、有失败才 exit 1。策略在服务端 `branch=<tag>` 之外
+  再按 `head_branch == <tag>` 过滤（纵深防御；实测 tag 运行的 head_branch 就是 tag 名，2026-12-01 复核
+  v0.29.0）；`head_branch` 为 null/缺失 ⇒ fail-closed 跳过（不盲派）。全链由 `test-automation-gates.mjs` 的
+  `flow` 组用 gh 桩从 JSONL 跑到 dispatch 验证（`node scripts/test-automation-gates.mjs --only flow`）。
 
 - **告警如何送达**（2026-10-20 起，`dsh-watch` / `dsh-sla-report` 共用）：这两个脚本的 issue 都是 bot
   （`GITHUB_TOKEN`）创建的，而 GitHub 的推送默认只覆盖「参与中 / 被 @ 提及 / 被赋值」的线程 ——
