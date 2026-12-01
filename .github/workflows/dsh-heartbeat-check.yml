@@ -18,15 +18,27 @@
 #   0 = 静默（新鲜 / 刚创建）；3 = **已报警**（陈旧，这是设计内的失败）；1 = 检查器自己坏了（读不到 issue 等）。
 #   Actions 里 0 和 3 都显示为 failure 的只有 1 和 3 —— 3 是"报警送达"的信号，别用 continue-on-error 吞掉。
 #
-# 阈值为什么是 26h：cron 每日一次（Actions 的 schedule 本身可能延迟数小时，见方案 §3），
-# 24h 周期 + 2h 宽限 = 26h。要改周期就同时改这里的 `--grace-hours`，不要只改 cron。
+# 触发为什么有两个 cron（03:00Z + 15:00Z）：GitHub 的 schedule 官方明确"可能延迟、高负载时丢弃"
+# （见方案 §3）。单条日频 cron 的实测（2026-11-25 → 2026-12-01，`gh run list --workflow=dsh-heartbeat-check.yml`）：
+# **6/7 天有 run、延迟 8.4–10.1h，2026-12-01 的 03:00Z 运行整日缺失**（当天 17:43Z 用 workflow_dispatch 补了一次）。
+# 第二条 12h 后的 cron 只是**降低**"整天没有云端检查"的概率，**不是保证** —— 两条各自都可能被跳过/延迟
+# （延迟 9h 时 15:00Z 会滑到次日 00:00Z 前后）。强保证只能来自 GitHub 之外的调度（外部 cron 到点调
+# `workflow_dispatch`，绕开 schedule 队列）；这一步**未落地**（需要一台常开的外部主机 + 调度凭据，属用户动作）。
+# 因此：**本机 watchdog（dsh-automation-health.timer + dsh-doctor 每日写心跳）仍是主判据，云端只做兜底**。
+# 两条 cron 不会放大评论：`--repeat-hours 168` 的去重语义被显式钉住（停更期每天最多 2 次红 run / exit 3，
+# 但评论最多 1 条/168h，label 每次确保）。
+#
+# 阈值为什么是 26h：它对应**本机 doctor 的 24h 心跳周期** + 2h 宽限，与云端一天检查几次无关
+# （Actions 的 schedule 本身可能延迟数小时，见方案 §3.5）。要改本机心跳周期就同时改 `--grace-hours`；
+# 只加/删云端 cron 不需要动它。
 #
 # 零 secret（只用 GITHUB_TOKEN 的 issues: write）；不改地板、不建 PR、不碰本机状态。
 name: dsh-heartbeat-check
 
 on:
   schedule:
-    - cron: '0 3 * * *'
+    - cron: '0 3 * * *'      # 主检查（03:00Z = 11:00 CST）
+    - cron: '0 15 * * *'     # 备份检查（23:00 CST）；与主检查相隔 12h，仍可能被 GitHub 跳过/延迟
   workflow_dispatch:
 
 permissions:
@@ -47,7 +59,8 @@ jobs:
       - name: 读 canary 的 last-ok（陈旧 ⇒ 评论 + priority:high，exit 3）
         # 逻辑全在脚本里（本文件是薄壳），这样"该报警/该静默"两条判据可以在本地用桩复跑：
         #   node scripts/dsh-doctor.mjs --self-test
+        # `--repeat-hours 168` 显式钉住评论去重：两条 cron 下停更期仍只发 1 条评论/168h（等于原有默认值）。
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_BIN: gh
-        run: node scripts/dsh-doctor.mjs --heartbeat-check --grace-hours 26
+        run: node scripts/dsh-doctor.mjs --heartbeat-check --grace-hours 26 --repeat-hours 168
