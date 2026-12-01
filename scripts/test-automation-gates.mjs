@@ -7,7 +7,8 @@
 // 覆盖六个判据 + 一条元判据（全部在临时目录里跑，仓库文件只读）：
 //   1. probe   `scripts/dsh-compat-probe.mjs`：版本三方一致 / seam / peer / overlay 目标行 —— 该红时红，
 //              该 FATAL（exit 2）时 FATAL；native 白名单与 CLI 开关**只算 YELLOW**（已知缺口，见下）。
-//   2. sla     `scripts/dsh-sla-report.mjs --check`：最近 N 个超 6h 判红、窗口外不判红、**没有数据判红**
+//   2. sla     `scripts/dsh-sla-report.mjs --check`：最近 N 个超 6h 判红、窗口外不判红、**没有数据判红**；
+//              另含目标回退/失败计数衰减的纯函数单测（2026-12-02：计数要按根因指纹 + TTL 复位）
 //              （旧实现在 perVersion 缺失/为空时 0/0 ⇒ exit 0，是假绿）。2026-11-16 起另含「当前状态」
 //              的地板真源：origin/main > 工作树回退（与 watch 组同一套 git 桩、同一份 lib/floor-source.mjs）。
 //   3. watch   `scripts/dsh-watch.mjs`：违约判定在门槛前后（5.998h/6.002h）、未来时间戳、坏输入、
@@ -31,7 +32,7 @@
 //      目录，通过 PATH / GH_BIN / FAKE_* 环境变量注入），被测脚本与仓库文件一概不改（只读）。
 //   ② **断言分级**：CORRECT（正确性判据，红即套件红）与 KNOWN_GAP（已知仍不完美，**只打印、不判红**，
 //      避免用"跳过"掩盖假绿；行为一旦变化会以 `GAP?` 提醒把它升级成 CORRECT）。
-//   ③ **变异自证**：6 条"在临时副本（拷工作树 + node_modules 软链）上把判据改坏 ⇒ 本套件必须
+//   ③ **变异自证**：12 条"在临时副本（拷工作树 + node_modules 软链）上把判据改坏 ⇒ 本套件必须
 //      变红"的对照。副本里跑本套件时用 `--only <组> --fast --no-mutation`（否则会递归），
 //      且**绝不触碰仓库文件**。其中 doctor 组（2026-10-24 起，采用清单 A11）把"凭据 canary 写失败
 //      必须让退出码非零"钉成可失败的判据 —— 它自己从不写真实仓库（`dsh-doctor --self-test` 用内置
@@ -58,7 +59,12 @@ import { GIT_TIMEOUT_MS } from './lib/floor-source.mjs'
 // Release 正文 → 「已发布地板」判定（2026-11-18 事故：next 预发布被误当成已发布）。
 import { parseReleaseFloor, releaseShippedFloor } from './lib/release-floor.mjs'
 // 目标逐级回退（2026-11-28）：alpha 破坏性版本不能再把整条链堵死。
-import { chooseTarget } from './lib/target-fallback.mjs'
+// 失败计数衰减（2026-12-02）：计数要按「根因指纹 + TTL」复位，不能永久隔离。
+import {
+  chooseTarget, clearAttempt, decayAttempts, pipelineFingerprint, recordAttemptFailure,
+} from './lib/target-fallback.mjs'
+// 传输类失败（git fetch / 网络 / SSH）有界重试 + 不计入目标失败计数（2026-12-02）。
+import { FETCH_RETRY, countsAsTargetFailure, retryTransport } from './lib/transport-retry.mjs'
 // AI-in-the-loop 升级：诊断请求的阈值 / 冷却 / 合并语义。
 import { buildEscalation, mergeEscalation, shouldEscalate } from './lib/escalation.mjs'
 
@@ -175,6 +181,156 @@ function skip(group, name, why) {
       check('sla', '升级：合并保留 firstSeenAt、累计 seenCount、刷新 attempts', '2026-11-28T00:00:00Z|2|5',
         `${merged.firstSeenAt}|${merged.seenCount}|${merged.attempts}`)
     }
+  }
+}
+
+// ── 单元：失败计数衰减（2026-12-02 P0：alpha.3 被旧计数永久跳过）────────────────
+// 旧实现是纯数字且只增不减 ⇒ 达到 failoverAfter 后**永久**跳过，修好根因也不重试
+// （实测 0.2.3-alpha.3 被 {alpha.3:3} 卡 70+ 小时）。现在计数带「根因指纹 + 上次失败时间」，
+// 选目标前先衰减：legacy 迁移清零、指纹变化/超过 TTL 清零、同根因保留、成功删除。
+{
+  const NOW = Date.parse('2026-12-02T00:00:00Z')
+  const HOUR = 60 * 60 * 1000
+  const FP_A = 'a'.repeat(64)
+  const FP_B = 'b'.repeat(64)
+  const iso = (msAgo) => new Date(NOW - msAgo).toISOString()
+  const decay = (extra = {}) => decayAttempts({ fingerprint: FP_A, now: NOW, ...extra })
+  const join1 = (...parts) => parts.map((p) => (p === undefined ? '-' : String(p))).join('|')
+
+  // ① 旧格式迁移：纯数字无法证明与当前根因相同 ⇒ 视为可重置并迁移为对象。
+  {
+    const r = decay({ attempts: { '0.2.3-alpha.3': 3 } })
+    const e = r.attempts['0.2.3-alpha.3']
+    check('sla', '计数衰减：旧纯数字计数迁移为对象并清零（被永久跳过的版本重新拿到重试窗口）', '0|legacy|3|true|true',
+      join1(e.count, r.reset[0]?.reason, r.reset[0]?.previousCount, e.fingerprint === FP_A, e.lastFailureAt === null))
+    check('sla', '  ⇒ 低于阈值的旧数字也迁移清零（不把来历不明的计数带进新格式）', '0|true',
+      (() => { const x = decay({ attempts: { v: 2 } }); return join1(x.attempts.v.count, x.attempts.v.fingerprint === FP_A) })())
+  }
+  // ② 同根因且未过 TTL ⇒ 保留（不可适配的版本不会每 10 分钟重试吃 SLA）。
+  {
+    const r = decay({ attempts: { v: { count: 3, fingerprint: FP_A, lastFailureAt: iso(2 * HOUR) } } })
+    check('sla', '计数衰减：同根因且未过 TTL ⇒ 保留跳过（不反复重试）', '3|0',
+      join1(r.attempts.v.count, r.reset.length))
+  }
+  // ③ 根因指纹变化（管线代码/夹具被改）⇒ 清零重试。
+  {
+    const r = decay({ attempts: { v: { count: 3, fingerprint: FP_B, lastFailureAt: iso(1 * HOUR) } } })
+    check('sla', '计数衰减：根因指纹变化（修了管线代码/夹具）⇒ 清零重试', '0|fingerprint',
+      join1(r.attempts.v.count, r.reset[0]?.reason))
+  }
+  // ④ 同根因但超过 TTL ⇒ 清零重试（兜底：即使没人改代码，也不能永久堵链）。
+  {
+    const r = decay({ attempts: { v: { count: 3, fingerprint: FP_A, lastFailureAt: iso(25 * HOUR) } } })
+    check('sla', '计数衰减：同根因但距上次失败超过 TTL（24h）⇒ 清零重试', '0|ttl',
+      join1(r.attempts.v.count, r.reset[0]?.reason))
+  }
+  // ⑤ 成功清零：适配成功 ⇒ 删除条目，下次同一目标获得完整重试窗口（其它版本不动）。
+  {
+    const r = clearAttempt({ attempts: { v: { count: 3, fingerprint: FP_A, lastFailureAt: iso(HOUR) }, other: 1 }, version: 'v' })
+    check('sla', '计数清零：适配成功 ⇒ 删除该版本条目（其它版本不动）', 'false|true|1',
+      join1(Object.prototype.hasOwnProperty.call(r.attempts, 'v'), r.cleared, r.attempts.other))
+  }
+  // ⑥ 边界：算不出指纹时不得把「未知」当「根因变了」（否则永远不跳过任何版本）。
+  {
+    const r = decay({ fingerprint: null, attempts: { v: { count: 3, fingerprint: FP_A, lastFailureAt: iso(HOUR) } } })
+    check('sla', '计数衰减：调用方没给根因指纹 ⇒ 不用指纹重置（只留 TTL/legacy 兜底）', '3|0',
+      join1(r.attempts.v.count, r.reset.length))
+  }
+  // ⑦ 边界：指纹变化但刚失败（< minRetryMs）⇒ 本轮保留，避免相邻运行把同一波失败反复清零。
+  {
+    const r = decay({ attempts: { v: { count: 3, fingerprint: FP_B, lastFailureAt: iso(60 * 1000) } } })
+    check('sla', '计数衰减：指纹变化但距上次失败 < 5min ⇒ 本轮保留（最短重试间隔）', '3|0',
+      join1(r.attempts.v.count, r.reset.length))
+  }
+  // ⑧ 失败写入：count+1、写当前指纹、写 ISO 时间；选目标必须读得懂对象格式的 count。
+  {
+    const r = recordAttemptFailure({
+      attempts: { v: { count: 2, fingerprint: FP_A, lastFailureAt: iso(10 * HOUR) } },
+      version: 'v', fingerprint: FP_B, now: NOW,
+    })
+    check('sla', '失败计数写入：count+1、带当前根因指纹与 ISO 失败时间', '3|true|' + new Date(NOW).toISOString(),
+      join1(r.attempts.v.count, r.attempts.v.fingerprint === FP_B, r.attempts.v.lastFailureAt))
+    const tags = { alpha: '0.2.3-alpha.3', latest: '0.2.2-rc.5' }
+    const pick = chooseTarget({
+      target: '0.2.3-alpha.3', channel: 'alpha', floor: '0.2.2-rc.1', tags,
+      attempts: { '0.2.3-alpha.3': { count: 3, fingerprint: FP_A, lastFailureAt: iso(HOUR) } },
+      failoverAfter: 3,
+    })
+    check('sla', '目标回退：对象格式计数（{count:3}）同样触发降级（旧实现读数字会恒判 0）', 'fallback|0.2.2-rc.5',
+      join1(pick.reason, pick.target))
+  }
+  // ⑨ 根因指纹函数：同内容稳定、与遍历顺序无关、文件缺失也稳定（否则每次运行都是"新根因"）。
+  {
+    const dir = join(TMP, 'fingerprint-fixture')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'a.mjs'), 'const a = 1\n')
+    writeFileSync(join(dir, 'b.json'), '{}\n')
+    writeFileSync(join(dir, 'empty.mjs'), '')
+    const files = ['a.mjs', 'b.json']
+    const fp1 = pipelineFingerprint({ root: dir, files })
+    const fp2 = pipelineFingerprint({ root: dir, files: ['b.json', 'a.mjs'] })
+    check('sla', '根因指纹：同一内容稳定、与遍历顺序无关、64 位十六进制', 'true|true',
+      join1(fp1 === fp2, /^[0-9a-f]{64}$/.test(fp1)))
+    writeFileSync(join(dir, 'a.mjs'), 'const a = 2\n')
+    const fp3 = pipelineFingerprint({ root: dir, files })
+    check('sla', '根因指纹：管线文件内容变化 ⇒ 指纹变化（"修了根因"可被识别）', 'true', String(fp3 !== fp1))
+    const missHash = pipelineFingerprint({ root: dir, files: ['missing.mjs'] })
+    const emptyHash = pipelineFingerprint({ root: dir, files: ['empty.mjs'] })
+    check('sla', '根因指纹：文件缺失也稳定（不会每次运行都产生假的新指纹），且区别于空文件', 'true|true',
+      join1(missHash === pipelineFingerprint({ root: dir, files: ['missing.mjs'] }), missHash !== emptyHash))
+  }
+}
+
+// ── 单元：传输类失败（git fetch 抖动）⇒ 有界重试且不计入目标失败计数（2026-12-02）──
+// 实测：autopilot 00:33 / 00:43 两轮都停在 ② 的 `git fetch autopilot main`（exit=128、
+// Connection closed by UNKNOWN port 65535）。旧实现把它算成目标适配失败 —— 3 次网络抖动就永久隔离版本。
+{
+  const join1 = (...parts) => parts.map((p) => (p === undefined ? '-' : String(p))).join('|')
+  check('sla', '传输重试参数：3 次、2/5/10s 退避、单次 timeout 120s（Lead 2026-12-02 指定）',
+    '3|2000,5000,10000|120000',
+    join1(FETCH_RETRY.attempts, FETCH_RETRY.backoffsMs.join(','), FETCH_RETRY.timeoutMs))
+  // 两次传输失败后成功 ⇒ 3 次尝试、2s/5s 退避。
+  {
+    const sleeps = []
+    const flaky = retryTransport((n) => (n === 3
+      ? { ok: true, result: { status: 0 } }
+      : { ok: false, transport: true, result: { status: 128, stderr: 'Connection closed by UNKNOWN port 65535' } }),
+    { sleep: (ms) => sleeps.push(ms) })
+    check('sla', '传输重试：两次失败后成功 ⇒ 3 次尝试、2s/5s 退避（抖动恢复即继续）', 'true|3|2,5',
+      join1(flaky.ok, flaky.attemptsUsed, sleeps.map((ms) => ms / 1000).join(',')))
+  }
+  // 一直传输失败 ⇒ 3 次后放弃（有界，不是无限重试）。
+  {
+    const sleeps = []
+    const dead = retryTransport(() => ({ ok: false, transport: true, result: { status: 128 } }),
+      { sleep: (ms) => sleeps.push(ms) })
+    check('sla', '传输重试：一直失败 ⇒ 3 次后放弃（有界，不重试到天荒地老）', 'false|3|2,5',
+      join1(dead.ok, dead.attemptsUsed, sleeps.map((ms) => ms / 1000).join(',')))
+  }
+  // 非传输失败 ⇒ 不重试（门禁红不是网络抖动，重试只会浪费 2+5s）。
+  {
+    const sleeps = []
+    const hard = retryTransport(() => ({ ok: false, transport: false, result: { status: 1 } }),
+      { sleep: (ms) => sleeps.push(ms) })
+    check('sla', '传输重试：非传输失败（门禁红）⇒ 立即放弃、不浪费退避窗口', 'false|1|0',
+      join1(hard.ok, hard.attemptsUsed, sleeps.length))
+  }
+  // 分类矩阵：网络上/SSH/exit128 ⇒ 不计目标失败；门禁红/探针 RED ⇒ 照常计。
+  {
+    const cases = [
+      ['显式 transport 标记', { transport: true }, true],
+      ['git exit=128 + Connection closed', { message: 'git fetch autopilot main 重试 3 次仍失败（exit=128）：Connection closed by UNKNOWN port 65535' }, true],
+      ['SSH 连接超时', { message: 'git fetch 失败（exit=128）：ssh: connect to host github.com port 22: Connection timed out' }, true],
+      ['DNS 解析失败', { message: 'fatal: unable to access ...: Could not resolve host: github.com' }, true],
+      ['raw 子进程结果 status=128', { status: 128 }, true],
+      ['门禁红（真正的适配失败）', { message: 'dsh-adapt 失败（exit=1）：门禁 2/42 套失败' }, false],
+      ['探针 RED', { message: '探针 RED（缺 seam plugins.bundle.config）' }, false],
+    ]
+    check('sla', '传输分类矩阵：网络/SSH/exit128 不计目标失败；门禁红/探针 RED 照常计', 
+      cases.map(([, , transport]) => String(!transport)).join('|'),
+      cases.map(([, err]) => String(countsAsTargetFailure(err))).join('|'))
+    check('sla', '负向对照：非传输失败必须返回「计入」（否则判据退化成永不计数）', 'true',
+      String(countsAsTargetFailure(new Error('dsh-adapt 失败（exit=1）：门禁 2/42 套失败'))))
   }
 }
 
@@ -1600,6 +1756,42 @@ const MUTATIONS = [
     from: 'if (fromMain.ok) {',
     to: 'if (false) {',
     expect: '地板 (a) 工作树与 origin/main 不同 ⇒ 报表取 origin/main',
+  },
+  {
+    group: 'sla',
+    // 2026-12-02（P0 alpha.3 永久跳过）：计数衰减的两条出口各配一条负向对照。
+    // 删掉指纹比较 ⇒ 修好根因也永久跳过；删掉 TTL ⇒ 没人改代码时永久堵链。
+    name: '失败计数衰减不再比较根因指纹（修了根因也永久跳过该版本）',
+    file: 'scripts/lib/target-fallback.mjs',
+    from: 'const fingerprintChanged = Boolean(currentFingerprint) && entry.fingerprint !== currentFingerprint',
+    to: 'const fingerprintChanged = false',
+    expect: '计数衰减：根因指纹变化',
+  },
+  {
+    group: 'sla',
+    name: '失败计数衰减不再看 TTL（同一根因永久跳过该版本）',
+    file: 'scripts/lib/target-fallback.mjs',
+    from: 'const aged = age > ttlMs',
+    to: 'const aged = false',
+    expect: '计数衰减：同根因但距上次失败超过 TTL',
+  },
+  {
+    group: 'sla',
+    // 2026-12-02（git fetch 抖动）：有界重试退化成"只试一次" ⇒ 网络抖动直接失败，退避判定必须红。
+    name: '传输类失败的重试退化成只尝试 1 次（网络抖动直接失败）',
+    file: 'scripts/lib/transport-retry.mjs',
+    from: 'const total = Math.max(1, Math.floor(Number(attempts) || 1))',
+    to: 'const total = 1',
+    expect: '传输重试：两次失败后成功',
+  },
+  {
+    group: 'sla',
+    // 传输失败被当成目标失败 ⇒ 3 次网络抖动就会永久隔离版本（本次 P0 的形态）。
+    name: '传输类失败被当成目标失败（网络抖动会永久隔离版本）',
+    file: 'scripts/lib/transport-retry.mjs',
+    from: 'if (err.transport === true) return true',
+    to: 'if (err.transport === true) return false',
+    expect: '传输分类矩阵',
   },
   {
     group: 'drift',
