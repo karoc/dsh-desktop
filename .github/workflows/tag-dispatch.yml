@@ -2,32 +2,52 @@
 #
 # 触发节奏（2026-12-01 审计修正）：真正的 10 分钟心跳是**本机**
 # dsh-tagdispatch.timer（OnCalendar=*:0/10）→ gh workflow run tag-dispatch.yml；
-# GitHub 的 schedule 被实测降频到 2–6h 一次（min 3.16h / median 7.19h / max 11.71h），
-# 只是机器关机时的兜底。不要把 GitHub schedule 当 10 分钟 SLA。
+# GitHub 的 schedule 实测延迟 6.9–10.4h（不是 2–6h），只是机器关机时的兜底。
+# 不要把 GitHub schedule 当 10 分钟 SLA。
 #
 # 为什么需要它：release-please 用 **GitHub API** 打 tag，而 API 创建的 tag **不触发 push 事件** ⇒
-# `v*` 的 build 从不自动跑；本工作流扫最近 20 个 Release：**Release 已存在但资产数 < 3** 时
-# 补发一次 `workflow_dispatch`。零 secret，只用 GITHUB_TOKEN（actions: write）。
+# `v*` 的 build 从不自动跑；本工作流对「Release 已存在但资产不全」的 tag 补发一次 `workflow_dispatch`。
+# 零 secret，只用 GITHUB_TOKEN（actions: write）。
 #
-# 幂等/重试语义（2026-12-01 审计修正）：旧判据只看 runs 的 total_count ——
-#   build 失败/被取消后 assets 仍 <3，但该 tag 已有一条 run ⇒ 永不重试（v0.16.0 曾靠人工重派）。
-# 现在按状态判断：
-#   - 有 queued/in_progress ⇒ 跳过（避免 build.yml 的 cancel-in-progress 互相取消）；
-#   - 有 success ⇒ 跳过（资产不全另有原因，不重复烧构建）；
-#   - 只有 failure/cancelled/timed_out ⇒ 冷却 30 分钟后允许重派，最多 3 条失败 run；
-#   - 单条派发失败不中断整轮：跑完所有 release，最后汇总，有失败才让 job 红。
+# 2026-12-02（PR1）语义：
+#   · 输入只有三个，且**只经 env 传入**（run 块内禁止任何 inputs 插值）：
+#       retry_cooldown_seconds（默认 1800，0..86400 合法）、only_tag（默认空）、dry_run（默认 false）。
+#     schedule 触发时 inputs 全为空 ⇒ bash 用 `: "${VAR:=默认}"` 兜底；非法值 `::error::` + exit 1。
+#   · 扫描**有界**：`gh api releases?per_page=100` 单页（**不 --paginate**），过滤 draft / untagged / 非 v*，
+#     默认 MIN_TAG=v0.9.0（版本比较；v0.1.0/v0.2.0 这类单资产历史 release 跳过并计数）。
+#     only_tag 非空时只处理该 tag 并绕过 v*/MIN_TAG（E2E / 人工恢复用）；only_tag 0 命中 ⇒ `::error::` + exit 1。
+#   · 资产判据**逐族**：`*_x64-setup.exe`、`*_amd64.AppImage`、`*_amd64.deb` 各 ≥1，size>0，
+#     digest（若字段存在）非空；**不是**"任意 3 个文件"。近名（.deb.sig / .AppImage.zsync / .exe.sha256）不算。
+#   · 派发前先 `git/ref/tags/<tag>` 确认 tag 存在；缺失 ⇒ warning + skip（不进 failed）。
+#   · 幂等/重试（PR0 起）：runs 里 queued/in_progress ⇒ skip；success ⇒ skip；只有 failure/cancelled/timed_out
+#     ⇒ 冷却（默认 1800s）后重派，最多 3 条失败 run。policy 先按 `head_branch === <当前 tag>` 客户端过滤
+#     （服务端 `runs?branch=<tag>` 是主判据，这是纵深防御）；head_branch 为 null/缺失 ⇒ fail-closed 跳过并计数。
+#   · 失败隔离：读 runs 失败、dispatch 失败（含 404）都只 failed++ 并 continue；最后汇总，有 failed 才 exit 1。
+#   · dry_run=true 只打印计划（would dispatch build.yml for <tag>），不调用 dispatch。
 #
 # 判据依据：runs?branch=<tag> 的 head_branch 实测就是 tag 名（2026-12-01 复核 v0.29.0）。
-#
-# "已有构建运行"的判据（2026-10-19 审计修正）：旧写法拉最近的 100 条运行再在客户端 select head_branch，
-# 而本仓已有 799 条运行 ⇒ 老 tag（如 v0.11.0）的运行早已落在 100 条之外，被判成"没有构建"⇒
-# 资产长期 <3 时**每 10 分钟重复派发**。现在改成**服务端按 branch 过滤**并读 total_count。
 name: tag-dispatch
 
 on:
   schedule:
     - cron: '*/10 * * * *'
   workflow_dispatch:
+    inputs:
+      retry_cooldown_seconds:
+        description: '失败重试冷却秒数（整数 0..86400；0 = 不冷却）'
+        required: false
+        default: '1800'
+        type: string
+      only_tag:
+        description: '只处理指定 tag（人工恢复/E2E 用；绕过 v* 与 MIN_TAG；留空 = 正常心跳）'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: '只打印将派发的计划，不实际派发'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -42,63 +62,240 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: 找出「有 tag 但 Release 资产不全」的版本并补派发构建
+      - name: 有界扫描「有 tag 但 Release 资产不全」的版本并按状态补派发构建
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          RETRY_COOLDOWN_SECONDS: ${{ inputs.retry_cooldown_seconds }}
+          ONLY_TAG: ${{ inputs.only_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          gh api "repos/$REPO/releases?per_page=20" --jq '.[] | [.tag_name, (.assets | length)] | @tsv' > /tmp/releases.tsv
-          echo "最近 Release（tag / 资产数）："; cat /tmp/releases.tsv
+
+          # ── 输入默认值与校验（三个 input 只经 env 传入；schedule 触发时它们为空）──────────
+          : "${RETRY_COOLDOWN_SECONDS:=1800}"
+          : "${ONLY_TAG:=}"
+          : "${DRY_RUN:=false}"
+          MIN_TAG="${MIN_TAG:-v0.9.0}"
+
+          case "$RETRY_COOLDOWN_SECONDS" in
+            ''|*[!0-9]*)
+              echo "::error::retry_cooldown_seconds 必须是 0..86400 的整数（收到 '$RETRY_COOLDOWN_SECONDS'）"
+              exit 1
+              ;;
+          esac
+          # 0 是合法值（= 不冷却），所以不能用 `||` 兜底（0 是 falsy）；先限位数再按十进制比较，
+          # 避免前导零被 bash 当成八进制（08 会报 value too great for base）。
+          if [ "${#RETRY_COOLDOWN_SECONDS}" -gt 5 ] || [ "$((10#$RETRY_COOLDOWN_SECONDS))" -gt 86400 ]; then
+            echo "::error::retry_cooldown_seconds 超出 0..86400（收到 '$RETRY_COOLDOWN_SECONDS'）"
+            exit 1
+          fi
+          if [ -n "$ONLY_TAG" ]; then
+            case "$ONLY_TAG" in
+              v*) ;;
+              *)
+                echo "::error::only_tag 必须为空或以 v 开头（收到 '$ONLY_TAG'）"
+                exit 1
+                ;;
+            esac
+            case "$ONLY_TAG" in
+              *[!0-9A-Za-z.+-]*)
+                echo "::error::only_tag 含非法字符（只允许 [0-9A-Za-z.+-]，收到 '$ONLY_TAG'）"
+                exit 1
+                ;;
+            esac
+          fi
+          case "$DRY_RUN" in
+            true|false) ;;
+            *)
+              echo "::error::dry_run 只接受 true/false（收到 '$DRY_RUN'）"
+              exit 1
+              ;;
+          esac
+
+          if [ -n "$ONLY_TAG" ]; then
+            echo "only_tag=$ONLY_TAG：只处理该 tag（绕过 v*/MIN_TAG 过滤，人工恢复/E2E 用）"
+          else
+            echo "正常心跳：MIN_TAG=$MIN_TAG，单页最多扫描 per_page=100 个 Release（不 paginate）"
+          fi
+
+          # ── 有界扫描：单页 per_page=100（不 --paginate）；内联 Node 解析（runner 无 checkout，不能 import）──
+          scan_file="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/tag-dispatch-scan.tsv"
+          if ! gh api "repos/$REPO/releases?per_page=100" --jq '.[]' | MIN_TAG="$MIN_TAG" ONLY_TAG="$ONLY_TAG" node -e '
+            // SCAN_NODE_BEGIN
+            const fs = require("node:fs")
+            const raw = fs.readFileSync(0, "utf8")
+            const lines = raw.split("\n")
+            const families = [
+              { kind: "exe", re: /_x64-setup\.exe$/ },
+              { kind: "appimage", re: /_amd64\.AppImage$/ },
+              { kind: "deb", re: /_amd64\.deb$/ },
+            ]
+            const onlyTag = (process.env.ONLY_TAG || "").trim()
+            const minTag = process.env.MIN_TAG || "v0.9.0"
+            const parse = (tag) => {
+              const m = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(tag)
+              return m ? { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] || "" } : null
+            }
+            const cmp = (a, b) => {
+              for (let i = 0; i < 3; i += 1) if (a.core[i] !== b.core[i]) return a.core[i] < b.core[i] ? -1 : 1
+              if (a.pre === b.pre) return 0
+              if (a.pre === "") return 1
+              if (b.pre === "") return -1
+              return a.pre < b.pre ? -1 : 1
+            }
+            const usable = (asset, family) => {
+              if (!asset || typeof asset.name !== "string" || !family.re.test(asset.name)) return false
+              if (!(Number(asset.size) > 0)) return false
+              if (Object.prototype.hasOwnProperty.call(asset, "digest") && asset.digest !== undefined) {
+                if (typeof asset.digest !== "string" || asset.digest === "") return false
+              }
+              return true
+            }
+            const stats = { total: 0, draft: 0, untagged: 0, nonVersion: 0, belowMin: 0, duplicates: 0, complete: 0, pending: 0 }
+            const seen = new Set()
+            const out = []
+            const floor = parse(minTag)
+            for (const line of lines) {
+              if (line.trim() === "") continue
+              let rel
+              try {
+                rel = JSON.parse(line)
+              } catch {
+                process.stderr.write("[scan] 无法解析 releases JSONL 行（gh api --jq '.[]' 的输出形状变了？）：" + line.slice(0, 200) + "\n")
+                process.exit(2)
+              }
+              stats.total += 1
+              const tag = typeof rel.tag_name === "string" ? rel.tag_name : ""
+              if (rel.draft === true) { stats.draft += 1; continue }
+              if (tag === "" || tag.startsWith("untagged-")) { stats.untagged += 1; continue }
+              if (onlyTag !== "") {
+                if (tag !== onlyTag) continue
+              } else {
+                if (parse(tag) === null) { stats.nonVersion += 1; continue }
+                if (floor !== null && cmp(parse(tag), floor) < 0) { stats.belowMin += 1; continue }
+              }
+              if (seen.has(tag)) {
+                stats.duplicates += 1
+                process.stderr.write("[scan] 同一 tag 出现多次（取第一条）：" + tag + "\n")
+                continue
+              }
+              seen.add(tag)
+              const assets = Array.isArray(rel.assets) ? rel.assets : []
+              const missing = families.filter((f) => !assets.some((a) => usable(a, f))).map((f) => f.kind)
+              if (missing.length === 0) { stats.complete += 1; continue }
+              out.push(tag + "\t" + missing.join(","))
+              stats.pending += 1
+            }
+            process.stderr.write("[scan] releases=" + stats.total + " draft=" + stats.draft + " untagged=" + stats.untagged + " non-v=" + stats.nonVersion + " below-min=" + stats.belowMin + " duplicates=" + stats.duplicates + " complete=" + stats.complete + " pending=" + stats.pending + "\n")
+            process.stdout.write(out.join("\n") + (out.length ? "\n" : ""))
+            // SCAN_NODE_END
+          ' > "$scan_file"; then
+            echo "::error::扫描 Release 列表失败（gh api 或 scan 解析出错），本轮不派发任何构建"
+            exit 1
+          fi
+          pending=$(grep -c . "$scan_file" 2>/dev/null || true)
+          pending="${pending:-0}"
+          echo "本轮待处理 release：$pending 个（扫描上限 per_page=100；详细计数见上方 [scan] 行）"
 
           dispatched=0
+          planned=0
           skipped=0
           failed=0
-          while IFS=$'\t' read -r tag assets; do
-            case "$tag" in v*) ;; *) echo "跳过非版本 tag: $tag"; continue ;; esac
-            if [ "${assets:-0}" -ge 3 ]; then continue; fi
-            runs_json=$(gh api "repos/$REPO/actions/workflows/build.yml/runs?branch=$tag&per_page=10")
+          matched_only=0
+
+          while IFS=$'\t' read -r tag missing; do
+            [ -n "$tag" ] || continue
+            # only_tag 的二次过滤（scan 已过滤；这里再挡一遍，避免上游变化把它当普通 tag 处理）。
+            if [ -n "$ONLY_TAG" ] && [ "$tag" != "$ONLY_TAG" ]; then
+              continue
+            fi
+            [ -z "$ONLY_TAG" ] || matched_only=$((matched_only + 1))
+
+            # 派发前确认 tag ref 真的存在；缺失只 warning + skip（不进 failed）。
+            if ! gh api "repos/$REPO/git/ref/tags/$tag" > /dev/null 2>&1; then
+              echo "::warning::tag ref 不存在，跳过：$tag（Release 列表与 git ref 不一致，需人工核对）"
+              skipped=$((skipped + 1))
+              continue
+            fi
+
+            # 单条读取失败只 failed++ 并继续，绝不让 set -e 把整轮打死。
+            if ! runs_json=$(gh api "repos/$REPO/actions/workflows/build.yml/runs?branch=$tag&per_page=10" 2>/dev/null); then
+              echo "::warning::读取 $tag 的构建运行失败（单条隔离，继续其余 release）"
+              failed=$((failed + 1))
+              continue
+            fi
+
             # 2026-12-01：外部 jq 依赖会让本机/adapt 环境的 npm test 直接 ENOENT（#325 引入），
             # 故 policy 改为内联 Node（GitHub runner 自带 node；本地测试也只依赖 node）。
-            decision=$(printf '%s' "$runs_json" | TAG="$tag" NOW_SECONDS="${NOW_SECONDS:-$(date +%s)}" RETRY_COOLDOWN_SECONDS="${RETRY_COOLDOWN_SECONDS:-1800}" node -e '
+            decision=$(printf '%s' "$runs_json" | TAG="$tag" NOW_SECONDS="${NOW_SECONDS:-$(date +%s)}" RETRY_COOLDOWN_SECONDS="$RETRY_COOLDOWN_SECONDS" node -e '
               // POLICY_NODE_BEGIN
               const fs = require("node:fs")
               const payload = JSON.parse(fs.readFileSync(0, "utf8"))
-              const runs = Array.isArray(payload.workflow_runs) ? payload.workflow_runs : []
+              const tag = process.env.TAG
+              const all = Array.isArray(payload.workflow_runs) ? payload.workflow_runs : []
+              // 纵深防御：服务端 branch=<tag> 已过滤，这里再按 head_branch 精确匹配；
+              // head_branch 为 null/缺失的 run 无法归属 ⇒ 不参与判定并 fail-closed（跳过本轮）。
+              const known = all.filter((r) => r && r.head_branch !== null && r.head_branch !== undefined)
+              const unknownHead = all.length - known.length
+              const runs = known.filter((r) => r.head_branch === tag)
+              process.stderr.write("[policy] " + tag + ": matched=" + runs.length + " foreign=" + (known.length - runs.length) + " unknown-head=" + unknownHead + "\n")
               const now = Number(process.env.NOW_SECONDS)
               const cooldown = Number(process.env.RETRY_COOLDOWN_SECONDS)
               const bad = runs.filter((r) => r.status === "completed" && ["failure", "cancelled", "timed_out"].includes(r.conclusion))
               const lastBadAt = Math.max(0, ...bad.map((r) => Date.parse(r.updated_at || r.created_at || 0)))
               let decision = "dispatch"
-              if (runs.some((r) => r.status === "queued" || r.status === "in_progress")) decision = "skip: in-flight"
+              if (unknownHead > 0) decision = "skip: unknown-head-branch"
+              else if (runs.some((r) => r.status === "queued" || r.status === "in_progress")) decision = "skip: in-flight"
               else if (runs.some((r) => r.conclusion === "success")) decision = "skip: success"
               else if (bad.length >= 3) decision = "skip: attempt-cap"
               else if (bad.length > 0 && now * 1000 - lastBadAt < cooldown * 1000) decision = "skip: cooldown"
               process.stdout.write(decision + "\n")
               // POLICY_NODE_END
             ')
+
             if [ "$decision" = "dispatch" ]; then
-              if gh workflow run build.yml --ref "$tag" --repo "$REPO"; then
-                echo "已补派发构建：$tag（当前资产数 $assets）"
-                dispatched=$((dispatched + 1))
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "would dispatch build.yml for $tag（缺失资产：$missing；dry_run=true，未实际派发）"
+                planned=$((planned + 1))
               else
-                echo "::warning::补派发失败：$tag"
-                failed=$((failed + 1))
+                if gh workflow run build.yml --ref "$tag" --repo "$REPO"; then
+                  echo "已补派发构建：$tag（缺失资产：$missing）"
+                  dispatched=$((dispatched + 1))
+                else
+                  echo "::warning::补派发失败：$tag（若为 404，说明该 tag 的 build.yml 不支持 workflow_dispatch）"
+                  failed=$((failed + 1))
+                fi
               fi
             else
-              echo "$tag: 已有构建运行（$decision），跳过"
+              echo "$tag: 跳过（$decision；缺失资产：$missing）"
               skipped=$((skipped + 1))
             fi
-          done < /tmp/releases.tsv
+          done < "$scan_file"
 
+          summary_file="${GITHUB_STEP_SUMMARY:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/tag-dispatch-summary.md}"
           {
             echo "### tag-dispatch"
             echo ""
-            echo "- 本轮补派发：**$dispatched**"
-            echo "- 跳过（已有运行）：**$skipped**"
-            echo "- 派发失败：**$failed**"
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$failed" -gt 0 ]; then
-            echo "::error::$failed 个 release 派发失败（其余 release 已处理，见上方日志）"
+            if [ -n "$ONLY_TAG" ]; then
+              echo "- 模式：only_tag=**$ONLY_TAG**（绕过 v*/MIN_TAG）"
+            else
+              echo "- 模式：正常心跳（MIN_TAG=**$MIN_TAG**）"
+            fi
+            echo "- dry_run：**$DRY_RUN**（true 时 planned 只表示计划，未实际派发）"
+            echo "- 本轮真实派发：**$dispatched**"
+            echo "- 计划（dry_run）：**$planned**"
+            echo "- 跳过（在飞/success/冷却/触顶/tag-ref 缺失）：**$skipped**"
+            echo "- 读取/派发失败：**$failed**"
+            echo "- 扫描上限：per_page=100（单页，不分页）"
+          } >> "$summary_file"
+
+          if [ -n "$ONLY_TAG" ] && [ "$matched_only" -eq 0 ]; then
+            echo "::error::only_tag=$ONLY_TAG 在本轮扫描中 0 命中（Release 不存在 / 资产已完整 / 不在前 100 条）"
             exit 1
           fi
+          if [ "$failed" -gt 0 ]; then
+            echo "::error::$failed 个 release 读取或派发失败（其余 release 已处理，见上方日志）"
+            exit 1
+          fi
+          echo "tag-dispatch 完成：派发 $dispatched，计划 $planned，跳过 $skipped，失败 $failed"

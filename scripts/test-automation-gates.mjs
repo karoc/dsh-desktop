@@ -4,7 +4,7 @@
 // 它回答一个问题：**dsh 升级自动化链路上的那些判据，在"该失败"的时候会失败吗？**
 // 恒真的门禁比没有门禁更糟（它给出虚假的安心），所以每条判据都要有一条"注入对应缺陷 ⇒ 必须变红"的证据。
 //
-// 覆盖五个判据 + 一条元判据（全部在临时目录里跑，仓库文件只读）：
+// 覆盖六个判据 + 一条元判据（全部在临时目录里跑，仓库文件只读）：
 //   1. probe   `scripts/dsh-compat-probe.mjs`：版本三方一致 / seam / peer / overlay 目标行 —— 该红时红，
 //              该 FATAL（exit 2）时 FATAL；native 白名单与 CLI 开关**只算 YELLOW**（已知缺口，见下）。
 //   2. sla     `scripts/dsh-sla-report.mjs --check`：最近 N 个超 6h 判红、窗口外不判红、**没有数据判红**
@@ -19,6 +19,11 @@
 //   5. drift   `.github/workflows/preinstalled-sync.yml` 的"检测漂移"段（**逐字抽取后在临时目录里跑**）：
 //              目录缺失 / package.json 缺失 / npm 查询失败 / 返回值不是版本号 ⇒ 必须判红而不是"无漂移"；
 //              本地领先 npm latest ⇒ 不得"降级同步"。
+//   6. flow    `.github/workflows/tag-dispatch.yml` 的整个 `run: |` 块（**逐字抽取后在临时目录里跑**，
+//              gh 桩只实现 API / `workflow run` 形状，scan/policy 全在 Node ⇒ 不需要 jq）：
+//              有界扫描（per_page=100、不 paginate）、逐族资产、冷却/in-flight/success、only_tag 0 命中、
+//              tag ref 缺失、单条失败隔离、dry_run 不派发 —— scan→policy→dispatch 全链必须按语义走；
+//              run 块的三种变异（去 --repo / 去 --ref / 让 dispatch 恒失败）必须让本组变红。
 //
 // 三条纪律：
 //   ① **纯 node、零外部依赖**：不依赖 jq、不依赖本机 npm CLI。npm / gh / curl 一律用**桩**（写在临时
@@ -33,7 +38,7 @@
 //
 // 用法：
 //   node scripts/test-automation-gates.mjs                 # 全量（约 2 分钟）
-//   node scripts/test-automation-gates.mjs --only probe    # 只跑一组（probe|sla|watch|doctor|adapt|drift|mutation）
+//   node scripts/test-automation-gates.mjs --only probe    # 只跑一组（probe|sla|watch|doctor|adapt|drift|flow|mutation）
 //   node scripts/test-automation-gates.mjs --fast          # 跳过慢用例（canary 等待等），用于变异自证子跑
 //   node scripts/test-automation-gates.mjs --no-mutation   # 跳过变异自证（仍打印"跳过了什么"）
 //   node scripts/test-automation-gates.mjs --keep          # 保留临时目录（排障）
@@ -60,6 +65,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SELF = fileURLToPath(import.meta.url)
 const FIXTURE = join(ROOT, 'scripts/fixtures/dsh-web-app-patch-ids.json')
 const DRIFT_WORKFLOW = join(ROOT, '.github/workflows/preinstalled-sync.yml')
+const TAG_WORKFLOW = join(ROOT, '.github/workflows/tag-dispatch.yml')
 
 const argv = process.argv.slice(2)
 const has = (f) => argv.includes(f)
@@ -68,7 +74,7 @@ const ONLY = valOf('--only')
 const FAST = has('--fast')
 const KEEP = has('--keep')
 const NO_MUTATION = has('--no-mutation') || process.env.DSH_GATES_CHILD === '1'
-const GROUPS = ['probe', 'sla', 'watch', 'doctor', 'adapt', 'drift', 'mutation']
+const GROUPS = ['probe', 'sla', 'watch', 'doctor', 'adapt', 'drift', 'flow', 'mutation']
 if (ONLY && !GROUPS.includes(ONLY)) {
   console.error(`--only 只支持：${GROUPS.join(' | ')}`)
   process.exit(2)
@@ -1273,7 +1279,267 @@ function groupDrift() {
   check('drift', '多个包漂移 ⇒ drifted 恰好列出这两个（不吞、不多）', '@deepseek-ai/dsh-kanban@9.9.9 dsh-turn-navigator@0.5.0', String(r.drifted))
 }
 
-// ══ 6. mutation：本套件自己也要被证明会红 ═════════════════════════════════
+// ══ 6. flow（tag-dispatch 全链：scan → policy → dispatch，gh 桩）════════════
+// 2026-12-02（PR1）：tag-dispatch 的三段判据（有界扫描 / head_branch policy / dispatch 行）
+// 各自有单测（test-tag-dispatch-scan.mjs / -policy.mjs / -workflow.mjs），但「整条 run 块能不能
+// 从 JSONL 一路走到正确的 gh workflow run」没有任何测试 —— 单测全绿仍可能因为 bash 变量/默认值/
+// 失败隔离写错而整轮静默失效。这里把工作流的 `run: |` **逐字抽出**，在临时目录里用 gh 桩跑
+// 真实 bash：扫描 →（内联 Node）→ policy →（内联 Node）→ dispatch。stub 只实现 API 形状，
+// 不执行 jq（scan/policy 全在 Node），因此 CI 与本机都不需要 jq。
+/** 从 tag-dispatch.yml 抽出唯一的 `run: |` 块；结构变了就返回 null（调用方判红，不静默跳过）。 */
+function extractTagDispatchStep() {
+  if (!existsSync(TAG_WORKFLOW)) return null
+  const lines = readFileSync(TAG_WORKFLOW, 'utf8').split('\n')
+  if (lines.some((line) => /^\s*run:\s*>/.test(line))) return null
+  const starts = []
+  lines.forEach((line, i) => { if (/^\s*run:\s*\|\s*$/.test(line)) starts.push(i) })
+  if (starts.length !== 1) return null
+  const indent = lines[starts[0]].match(/^\s*/)[0].length
+  const body = []
+  for (let i = starts[0] + 1; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (line.trim() === '') { body.push(''); continue }
+    if (line.match(/^\s*/)[0].length <= indent) break
+    body.push(line.slice(indent + 2))
+  }
+  return body.length ? body.join('\n') : null
+}
+
+// 桩只认 tag-dispatch 用到的四种调用：releases 列表（--jq '.[]' → JSONL）、git/ref/tags、
+// build.yml runs、workflow run。所有失败注入都来自场景目录里的文本文件，不联网。
+const GH_FLOW_STUB = String.raw`#!/usr/bin/env node
+const { appendFileSync, existsSync, readFileSync } = require("node:fs")
+const args = process.argv.slice(2)
+if (process.env.GH_CALLS) appendFileSync(process.env.GH_CALLS, args.join(" ") + "\n")
+const dir = process.env.FLOW_STUB_DIR || ""
+const linesOf = (name) => {
+  const p = dir + "/" + name
+  return existsSync(p) ? readFileSync(p, "utf8").split("\n").map((s) => s.trim()).filter(Boolean) : []
+}
+const jsonOf = (name, fallback) => {
+  const p = dir + "/" + name
+  return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : fallback
+}
+const fail = (msg) => { process.stderr.write(msg + "\n"); process.exit(1) }
+if (args[0] === "workflow" && args[1] === "run") {
+  const i = args.indexOf("--ref")
+  const ref = i >= 0 ? args[i + 1] : ""
+  if (linesOf("fail-dispatch").includes(ref)) fail("HTTP 404: workflow build.yml not found on " + ref)
+  process.exit(0)
+}
+if (args[0] === "api") {
+  const path = args[1] || ""
+  const jqAt = args.indexOf("--jq")
+  const jq = jqAt >= 0 ? args[jqAt + 1] : null
+  const q = path.indexOf("?")
+  const bare = q >= 0 ? path.slice(0, q) : path
+  if (bare.endsWith("/releases")) {
+    const releases = jsonOf("releases.json", [])
+    if (jq === ".[]") process.stdout.write(releases.map((r) => JSON.stringify(r)).join("\n") + (releases.length ? "\n" : ""))
+    else process.stdout.write(JSON.stringify(releases))
+    process.exit(0)
+  }
+  const refMatch = /\/git\/ref\/tags\/(.+)$/.exec(bare)
+  if (refMatch) {
+    const tag = decodeURIComponent(refMatch[1])
+    if (linesOf("missing-refs").includes(tag)) fail("Not Found")
+    process.stdout.write(JSON.stringify({ ref: "refs/tags/" + tag }))
+    process.exit(0)
+  }
+  if (bare.endsWith("/actions/workflows/build.yml/runs")) {
+    const branch = new URLSearchParams(q >= 0 ? path.slice(q + 1) : "").get("branch") || ""
+    if (linesOf("fail-runs").includes(branch)) fail("HTTP 500: fake api failure")
+    const all = jsonOf("runs.json", {})
+    process.stdout.write(JSON.stringify(all[branch] || { total_count: 0, workflow_runs: [] }))
+    process.exit(0)
+  }
+  fail("fake gh api: unexpected path " + path)
+}
+fail("fake gh: unexpected argv " + args.join(" "))
+`
+
+function groupFlow() {
+  console.log('\n── 6. tag-dispatch 全链：有界扫描 → head_branch policy → dispatch（gh 桩）──')
+  if (process.platform === 'win32') {
+    skip('flow', 'tag-dispatch 全链用例', '需要 bash + gh 桩（CI 的 ubuntu runner / POSIX 上会真跑）')
+    return
+  }
+  const step = extractTagDispatchStep()
+  if (!step) {
+    nFail += 1
+    failures.push('[flow] 抽不到 tag-dispatch 的 run: | 块：.github/workflows/tag-dispatch.yml 结构变了（请更新抽取逻辑，不要静默跳过）')
+    console.log('  FAIL [flow] 抽不到 run: | 块 —— 工作流结构变了；请更新套件抽取逻辑（不要静默跳过）')
+    return
+  }
+  check('flow', '前置：唯一 run: | 块里 SCAN/POLICY 内联 Node 标记齐全', 'true|true|true|true',
+    `${step.includes('SCAN_NODE_BEGIN')}|${step.includes('SCAN_NODE_END')}|${step.includes('POLICY_NODE_BEGIN')}|${step.includes('POLICY_NODE_END')}`)
+  check('flow', '前置：run 块内没有 ${{ … }} 插值（三个 input 只经 env）', 'false', String(step.includes('${{')))
+
+  // 专用 gh 桩目录：PATH 最前面，确保工作流里的裸 `gh` 命中桩（其它组的 npm/gh 桩继续保留在 PATH 后面）。
+  const FBIN = join(TMP, 'tagdispatch-bin')
+  mkdirSync(FBIN, { recursive: true })
+  const stubPath = join(FBIN, 'gh')
+  writeFileSync(stubPath, GH_FLOW_STUB)
+  chmodSync(stubPath, 0o755)
+  const FLOW_PATH = `${FBIN}${process.platform === 'win32' ? ';' : ':'}${PATH_WITH_STUBS}`
+
+  const NOW = 1765000000
+  const iso = (seconds) => new Date(seconds * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  const asset = (name) => ({ name, size: 1024 })
+  const incomplete = (tag) => ({ tag_name: tag, draft: false, assets: [asset(`${tag}_amd64.deb`)] })
+  const payload = (runs) => ({ total_count: runs.length, workflow_runs: runs })
+  const runOf = (tag, seconds, conclusion, status = 'completed') => ({
+    status,
+    conclusion,
+    head_branch: tag,
+    created_at: iso(seconds),
+    updated_at: iso(seconds),
+  })
+  const dispatchLine = (tag) => `workflow run build.yml --ref ${tag} --repo karoc/dsh-desktop`
+
+  // 每个场景一个私有目录；env 显式把三个 input 变量设空 = schedule 触发的真实形态（inputs 上下文为空）。
+  const flowRun = (name, { releases = [], runs = {}, missingRefs = [], failRuns = [], failDispatch = [], env = {}, script = step } = {}) => {
+    const dir = join(TMP, 'tagdispatch', name)
+    rmSync(dir, { recursive: true, force: true })
+    mkdirSync(join(dir, 'runner'), { recursive: true })
+    writeFileSync(join(dir, 'releases.json'), JSON.stringify(releases))
+    writeFileSync(join(dir, 'runs.json'), JSON.stringify(runs))
+    writeFileSync(join(dir, 'missing-refs'), missingRefs.join('\n'))
+    writeFileSync(join(dir, 'fail-runs'), failRuns.join('\n'))
+    writeFileSync(join(dir, 'fail-dispatch'), failDispatch.join('\n'))
+    const calls = join(dir, 'gh-calls.log')
+    writeFileSync(calls, '')
+    const summary = join(dir, 'summary.md')
+    const scriptPath = join(dir, 'step.sh')
+    writeFileSync(scriptPath, script)
+    const r = cmd('bash', [scriptPath], {
+      cwd: dir,
+      env: {
+        PATH: FLOW_PATH,
+        FLOW_STUB_DIR: dir,
+        GH_CALLS: calls,
+        GH_TOKEN: 'stub-token',
+        REPO: 'karoc/dsh-desktop',
+        RUNNER_TEMP: join(dir, 'runner'),
+        GITHUB_STEP_SUMMARY: summary,
+        NOW_SECONDS: String(NOW),
+        RETRY_COOLDOWN_SECONDS: '',
+        ONLY_TAG: '',
+        DRY_RUN: '',
+        MIN_TAG: '',
+        ...env,
+      },
+    })
+    const callLines = readFileSync(calls, 'utf8').split('\n').filter(Boolean)
+    return {
+      ...r,
+      calls: callLines,
+      dispatches: callLines.filter((line) => line.startsWith('workflow run ')),
+      summary: existsSync(summary) ? readFileSync(summary, 'utf8') : '',
+      scanFile: existsSync(join(dir, 'runner', 'tag-dispatch-scan.tsv')) ? readFileSync(join(dir, 'runner', 'tag-dispatch-scan.tsv'), 'utf8') : '',
+    }
+  }
+
+  // ── 正向：scan → policy → dispatch 全链 ─────────────────────────────────
+  const a = flowRun('a-dispatch', {
+    releases: [incomplete('v0.9.9')],
+    runs: { 'v0.9.9': payload([runOf('v0.9.9', NOW - 7200, 'failure')]) },
+  })
+  check('flow', '失败已过冷却（2h > 1800s）⇒ 真实派发一次，argv 完整', '0|1|true',
+    `${a.status}|${a.dispatches.length}|${a.dispatches[0] === dispatchLine('v0.9.9')}`)
+  check('flow', '  且扫描结果只含待处理项（TSV：tag + 缺失族）', 'v0.9.9\texe,appimage', a.scanFile.trim())
+  check('flow', '  且 summary 记真实派发 1 / dry_run=false', 'true',
+    String(a.summary.includes('本轮真实派发：**1**') && a.summary.includes('dry_run：**false**')))
+  check('flow', '  有界扫描：只调一次 releases?per_page=100，全链无 --paginate', '1|1|false',
+    `${a.calls.filter((l) => l.startsWith('api repos/karoc/dsh-desktop/releases')).length}|${a.calls.filter((l) => l.startsWith('api repos/karoc/dsh-desktop/releases?per_page=100')).length}|${a.calls.some((l) => l.includes('--paginate'))}`)
+
+  const b = flowRun('b-cooldown', {
+    releases: [incomplete('v0.9.9')],
+    runs: { 'v0.9.9': payload([runOf('v0.9.9', NOW - 120, 'failure')]) },
+  })
+  check('flow', '刚失败（2min < 1800s）⇒ 冷却跳过、零派发', '0|0|true',
+    `${b.status}|${b.dispatches.length}|${b.out.includes('skip: cooldown')}`)
+
+  const c = flowRun('c-inflight-success', {
+    releases: [incomplete('v0.9.9'), incomplete('v0.9.8')],
+    runs: {
+      'v0.9.9': payload([runOf('v0.9.9', NOW - 60, null, 'in_progress')]),
+      'v0.9.8': payload([runOf('v0.9.8', NOW - 60, 'success')]),
+    },
+  })
+  check('flow', 'in-flight / success ⇒ 都跳过、零派发', '0|0|true|true',
+    `${c.status}|${c.dispatches.length}|${c.out.includes('skip: in-flight')}|${c.out.includes('skip: success')}`)
+
+  const d = flowRun('d-partial-fail', {
+    releases: [incomplete('v0.9.9'), incomplete('v0.9.8')],
+    failDispatch: ['v0.9.9'],
+  })
+  check('flow', '一条 dispatch 失败（404）⇒ 后续 tag 继续、exit 1、summary 记 1 失败', '1|2|1|1|true',
+    `${d.status}|${d.dispatches.length}|${d.summary.includes('读取/派发失败：**1**') ? 1 : 0}|${d.summary.includes('本轮真实派发：**1**') ? 1 : 0}|${d.dispatches.some((l) => l === dispatchLine('v0.9.8'))}`)
+
+  const schedule = flowRun('e-schedule', {
+    releases: [incomplete('v0.9.9'), incomplete('v0.9.8')],
+    runs: {
+      'v0.9.9': payload([runOf('v0.9.9', NOW - 120, 'failure')]),
+      'v0.9.8': payload([runOf('v0.9.8', NOW - 7200, 'failure')]),
+    },
+  })
+  check('flow', 'schedule 形态（三个 env 全空）⇒ 默认冷却 1800 生效：2min 跳过、2h 派发', '0|1|true',
+    `${schedule.status}|${schedule.dispatches.length}|${schedule.dispatches[0] === dispatchLine('v0.9.8')}`)
+
+  const dry = flowRun('f-dryrun', { releases: [incomplete('v0.9.9')], env: { DRY_RUN: 'true' } })
+  check('flow', 'dry_run=true ⇒ 只打印计划、零派发', '0|0|true|true',
+    `${dry.status}|${dry.dispatches.length}|${dry.out.includes('would dispatch build.yml for v0.9.9')}|${dry.summary.includes('计划（dry_run）：**1**')}`)
+
+  const miss = flowRun('g-only-miss', { releases: [incomplete('v0.9.9')], env: { ONLY_TAG: 'v7.7.7' } })
+  check('flow', 'only_tag 0 命中 ⇒ ::error:: + exit 1（不静默绿）', '1|0|true',
+    `${miss.status}|${miss.dispatches.length}|${miss.out.includes('::error::') && miss.out.includes('0 命中')}`)
+
+  const hit = flowRun('h-only-hit', { releases: [incomplete('v0.1.0'), incomplete('v0.9.9')], env: { ONLY_TAG: 'v0.1.0' } })
+  check('flow', 'only_tag 命中低于 MIN_TAG 的 tag ⇒ 绕过过滤、只派发它', '0|1|true',
+    `${hit.status}|${hit.dispatches.length}|${hit.dispatches[0] === dispatchLine('v0.1.0') && !hit.dispatches.some((l) => l.includes('v0.9.9'))}`)
+
+  const refMissing = flowRun('i-ref-missing', { releases: [incomplete('v0.9.9')], missingRefs: ['v0.9.9'] })
+  check('flow', 'tag ref 不存在 ⇒ warning + skip、不进 failed、exit 0', '0|0|true|true',
+    `${refMissing.status}|${refMissing.dispatches.length}|${refMissing.out.includes('tag ref 不存在')}|${refMissing.summary.includes('tag-ref 缺失）：**1**')}`)
+
+  const runsFail = flowRun('j-runs-fail', { releases: [incomplete('v0.9.9'), incomplete('v0.9.8')], failRuns: ['v0.9.9'] })
+  check('flow', '读 runs 的 gh api 失败 ⇒ 单条隔离（failed++）且后续 tag 继续、exit 1', '1|1|true|true',
+    `${runsFail.status}|${runsFail.dispatches.length}|${runsFail.dispatches.some((l) => l === dispatchLine('v0.9.8'))}|${runsFail.summary.includes('读取/派发失败：**1**')}`)
+
+  const unknownHead = flowRun('k-unknown-head', {
+    releases: [incomplete('v0.9.9')],
+    runs: { 'v0.9.9': payload([{ status: 'completed', conclusion: 'failure', head_branch: null, created_at: iso(NOW - 7200), updated_at: iso(NOW - 7200) }]) },
+  })
+  check('flow', 'head_branch=null ⇒ policy fail-closed 跳过（不盲派）', '0|0|true',
+    `${unknownHead.status}|${unknownHead.dispatches.length}|${unknownHead.out.includes('skip: unknown-head-branch')}`)
+
+  // ── 负向对照：把 run 块改坏 ⇒ 同一组断言必须变红（证明这套 flow 判据会失败）──
+  const dispatchPass = (r) => r.status === 0 && r.dispatches.length === 1 && r.dispatches[0] === dispatchLine('v0.9.9')
+  const negScenario = (script) => flowRun('z-negative', {
+    releases: [incomplete('v0.9.9')],
+    runs: { 'v0.9.9': payload([runOf('v0.9.9', NOW - 7200, 'failure')]) },
+    script,
+  })
+  check('flow', '负向对照基线：原始 run 块通过上面的派发断言', 'true', String(dispatchPass(negScenario(step))))
+  const negations = [
+    ['去掉 --repo', (source) => source.replace(' --repo "$REPO"', '')],
+    ['去掉 --ref', (source) => source.replace(' --ref "$tag"', '')],
+    ['让 dispatch 恒失败（if false）', (source) => source.replace('if gh workflow run build.yml --ref "$tag" --repo "$REPO"; then', 'if false; then')],
+  ]
+  for (const [label, mutate] of negations) {
+    const mutated = mutate(step)
+    if (mutated === step) {
+      nFail += 1
+      failures.push(`[flow] 负向对照未生效（run 块与文本脱钩）：${label}`)
+      console.log(`  FAIL [flow] 负向对照未生效（run 块与文本脱钩）：${label}`)
+      continue
+    }
+    check('flow', `负向对照：${label} ⇒ 派发断言变红`, 'false', String(dispatchPass(negScenario(mutated))))
+  }
+}
+
+// ══ 7. mutation：本套件自己也要被证明会红 ═════════════════════════════════
 const MUTATIONS = [
   {
     group: 'probe',
@@ -1349,7 +1615,7 @@ const MUTATIONS = [
 ]
 
 function groupMutation() {
-  console.log('\n── 6. 变异自证：把判据改坏 ⇒ 本套件必须变红（临时副本上做，仓库只读）──')
+  console.log('\n── 7. 变异自证：把判据改坏 ⇒ 本套件必须变红（临时副本上做，仓库只读）──')
   if (NO_MUTATION) {
     skip('mutation', `全部 ${MUTATIONS.length} 条变异自证`, '--no-mutation / 子跑（DSH_GATES_CHILD=1）')
     return
@@ -1406,6 +1672,7 @@ try {
   if (wants('doctor')) groupDoctor()
   if (wants('adapt')) groupAdapt()
   if (wants('drift')) groupDrift()
+  if (wants('flow')) groupFlow()
   if (wants('mutation')) groupMutation()
 } catch (error) {
   nFail += 1

@@ -11,6 +11,9 @@
 //   ⑥ 关掉 logrotate 的 @HOME@ 残留检查 ⇒ test-install-logrotate 必须红（该检查就是事故形态的防线）
 //   ⑦ 删掉代理 CONNECT 的早期 clientSocket error 监听 ⇒ test-proxy 必须红（2026-11-01 两次线上
 //      manager 崩溃的根因；门禁若抓不住它，等于这条回归线不存在）
+//   ⑧ 去掉 tag-dispatch 逐族资产的尾锚（.deb.sig 被当成安装包）/ 去掉 dispatch 的 --repo
+//      ⇒ test-tag-dispatch-scan / -workflow 必须红（2026-12-02：这两条判据是 PR1 的核心；
+//      除了套件内部的变异自证，这里验证真实文件被改坏时整条 npm test 真会红）
 //
 // 约定（2026-10-31 起）：新增/修改一个"守行为"的门禁，就同时给这里加一条注入对照；确实不能加（如纯静态
 // 文档门禁），在 PR 里写明理由。没有这一条，门禁本身的可失败性就没人验证。
@@ -28,7 +31,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const sh = (args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trim()
 // 对照只会改这些路径；脏树检查必须**只**看它们。记录层（KANBAN.json / .agents）几乎永远是脏的，
 // 若把它算进来，本机会永远 SKIP（2026-10-31 实测：提交后仍因看板改动跳过）—— 那等于本地从没跑过对照。
-const MUTATION_PATHS = ['scripts', 'src-tauri/resources', 'package.json']
+const MUTATION_PATHS = ['scripts', 'src-tauri/resources', 'package.json', '.github/workflows']
 const node = (script) => {
   try {
     execFileSync(process.execPath, [join(ROOT, script)], { cwd: ROOT, stdio: 'pipe' })
@@ -114,6 +117,22 @@ const controls = [
       'const plan = planPatchPluginGuard({ installedDsh: installedVersion(runtimeDir), plugins: [] }) // mutation-control',
     ),
     suite: 'scripts/test-plugin-floor.mjs',
+  },
+  {
+    // 2026-12-02：逐族资产判据是 PR1 的核心；去掉 deb 族尾锚后 .deb.sig 会被当成安装包，
+    // scan 套件的近名文件 fixture 必须立刻红（不是只检查"代码里有这个正则"）。
+    name: 'tag-dispatch 的 deb 族去掉结尾锚（.deb.sig 被当成安装包）⇒ scan 门禁必须红',
+    target: '.github/workflows/tag-dispatch.yml',
+    mutate: (s) => s.replace('/_amd64\\.deb$/', '/_amd64\\.deb/'),
+    suite: 'scripts/test-tag-dispatch-scan.mjs',
+  },
+  {
+    // 无 checkout 的 job 里裸 `gh` 会因 "not a git repository" 直接失败（run 46454930752）。
+    // --repo 是载荷参数：从真实工作流里删掉它，workflow 契约门禁必须红。
+    name: 'tag-dispatch 的 dispatch 行去掉 --repo ⇒ workflow 契约门禁必须红',
+    target: '.github/workflows/tag-dispatch.yml',
+    mutate: (s) => s.replace(' --repo "$REPO"', ''),
+    suite: 'scripts/test-tag-dispatch-workflow.mjs',
   },
 ]
 
