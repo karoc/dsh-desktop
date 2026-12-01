@@ -15,7 +15,8 @@
 #     schedule 触发时 inputs 全为空 ⇒ bash 用 `: "${VAR:=默认}"` 兜底；非法值 `::error::` + exit 1。
 #   · 扫描**有界**：`gh api releases?per_page=100` 单页（**不 --paginate**），过滤 draft / untagged / 非 v*，
 #     默认 MIN_TAG=v0.9.0（版本比较；v0.1.0/v0.2.0 这类单资产历史 release 跳过并计数）。
-#     only_tag 非空时只处理该 tag 并绕过 v*/MIN_TAG（E2E / 人工恢复用）；only_tag 0 命中 ⇒ `::error::` + exit 1。
+#     only_tag 非空时只处理该 tag 并绕过 v*/MIN_TAG（E2E / 人工恢复用；不要求 v 前缀，字符集
+#     `[0-9A-Za-z.+-]` 且首字符为字母/数字）；only_tag 0 命中 ⇒ `::error::` + exit 1。
 #   · 资产判据**逐族**：`*_x64-setup.exe`、`*_amd64.AppImage`、`*_amd64.deb` 各 ≥1，size>0，
 #     digest（若字段存在）非空；**不是**"任意 3 个文件"。近名（.deb.sig / .AppImage.zsync / .exe.sha256）不算。
 #   · 派发前先 `git/ref/tags/<tag>` 确认 tag 存在；缺失 ⇒ warning + skip（不进 failed）。
@@ -90,11 +91,13 @@ jobs:
             echo "::error::retry_cooldown_seconds 超出 0..86400（收到 '$RETRY_COOLDOWN_SECONDS'）"
             exit 1
           fi
+          # only_tag 允许空，或 `^[0-9A-Za-z][0-9A-Za-z.+-]*$`（**不要求 v 前缀**：PR3 E2E 要用
+          # 非 v tag，如 e2e-<UTC>；默认心跳仍按 v*/MIN_TAG 过滤，只有显式 only_tag 才看得见它）。
           if [ -n "$ONLY_TAG" ]; then
             case "$ONLY_TAG" in
-              v*) ;;
+              [0-9A-Za-z]*) ;;
               *)
-                echo "::error::only_tag 必须为空或以 v 开头（收到 '$ONLY_TAG'）"
+                echo "::error::only_tag 必须以 [0-9A-Za-z] 开头（收到 '$ONLY_TAG'）"
                 exit 1
                 ;;
             esac

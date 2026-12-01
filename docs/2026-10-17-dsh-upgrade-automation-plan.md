@@ -215,8 +215,9 @@ T0 = `time[该壳版本随包地板]`（可能是预发布），终点 = 首个�
 - **运行输入（2026-12-02，`workflow_dispatch`）**：`retry_cooldown_seconds`（默认 1800，0 合法；范围 0..86400）、
   `only_tag`（默认空；只处理该 tag 并绕过 `v*`/`MIN_TAG`，E2E/人工恢复用；0 命中 ⇒ `::error::` + exit 1）、
   `dry_run`（默认 false；只打印 `would dispatch build.yml for <tag>`，不派发）。三者**只经 `env:`** 进入 run 块；
-  schedule 触发时为空 ⇒ bash 用 `: "${VAR:=默认}"` 兜底。**注意**：`only_tag` 的 bash 校验目前要求 `v` 前缀，
-  所以 E2E 的临时 tag 需用 `v0.0.0-e2e-<ts>` 形式（非 `v*` tag 的例外只在 scan 程序层被测试覆盖）。
+  schedule 触发时为空 ⇒ bash 用 `: "${VAR:=默认}"` 兜底。`only_tag` **允许非 v tag**（`^[0-9A-Za-z][0-9A-Za-z.+-]*$`，
+  2026-12-01 按 PR3 E2E 需要放宽）：默认心跳仍按 `v*`/`MIN_TAG` 过滤，所以 `e2e-<UTC>` 这类 tag 只有显式
+  `only_tag` 才可见（flow 组同时断言「默认看不见、only_tag 能看见」）。
 - **重试/幂等（PR0 + 2026-12-02）**：`runs?branch=<tag>` 服务端过滤之外，policy 再按 `head_branch === <当前 tag>`
   客户端过滤（纵深防御）；`head_branch` 为 null/缺失 ⇒ fail-closed 跳过并计数（不盲派）。有 queued/in_progress
   ⇒ 跳过；有 success ⇒ 跳过；只有 failure/cancelled/timed_out ⇒ 冷却（默认 1800s）后重派、最多 3 条失败 run。
@@ -473,7 +474,7 @@ push 前 `git ls-remote` 取期望值 + `git fetch` 建远端跟踪引用 + 显�
 |---|---|
 | §3.1 probe | ✅ 用**历史版本**跑（如 `0.2.0-rc.1`）⇒ 报出与当年人工核对一致的差异（锚点）；再人为删掉 overlay 目标行 ⇒ red。另：探针**没产出报告**从"通过"改成失败（假绿修正） |
 | §3.2 watch | ✅ 本地桩掉 registry（`--registry` 指 stub，无需改仓库代码）⇒ 走完开 issue 的路径；同一版本跑两次 ⇒ 只开一次（**按标题词边界**，非状态文件）。`green ⇒ 自动建 PR` 已由 autopilot 接管（2026-10-20，见文末）；`red ⇒ blocked-upstream` 仍未做 |
-| §3.3 tag-dispatch | ✅ 2026-12-02：gates `flow` 组把工作流 `run: |` 逐字抽出，用 gh 桩从 `releases?per_page=100` 的 JSONL 跑到 `gh workflow run`（冷却/in-flight/success/only_tag 0 命中/tag ref 缺失/单条失败隔离/dry_run/head_branch=null 共 20 条断言），另有三种 run 块变异对照；`test-tag-dispatch-scan.mjs` 覆盖逐族资产/近名/0 字节/digest/draft/untagged/MIN_TAG/重复/两页量级。未做：真删一条 build run 记录来验证补派发（需要写操作，留给人工）；**分页未验证**（仓库现有 64 条，单页） |
+| §3.3 tag-dispatch | ✅ 2026-12-02：gates `flow` 组把工作流 `run: |` 逐字抽出，用 gh 桩从 `releases?per_page=100` 的 JSONL 跑到 `gh workflow run`（冷却/in-flight/success/only_tag 0 命中/only_tag 非 v tag 放行/非法 only_tag 拒绝/tag ref 缺失/单条失败隔离/dry_run/head_branch=null 共 24 条断言），另有三种 run 块变异对照；`test-tag-dispatch-scan.mjs` 覆盖逐族资产/近名/0 字节/digest/draft/untagged/MIN_TAG/重复/两页量级。未做：真删一条 build run 记录来验证补派发（需要写操作，留给人工）；**分页未验证**（仓库现有 64 条，单页） |
 | §3.5 canary 验收 | ⚠️ 未做（`scripts/canary-accept.ps1` 不存在）。已做的等价验证：`dsh:adapt --canary` 对**空闲的** dev 实例必须红，且错误信息指名"哪个标记来自哪个文件"（实测两个日志路径都解析到、新增字节数 session 0 / manager 0 ⇒ 红） |
 | §3.7 SLA 报表 | ✅ 用历史配对数据回算，与手工核算（本方案 §1）一致（实测 7 个版本、合计中位 47.62h）；门禁侧：`perVersion: []` ⇒ exit 1（无数据即红）、只有历史欠账 ⇒ exit 0 并列出欠账、`since` 之后新首发的超时版本 ⇒ exit 1。**两段延迟（2026-10-22）**：合成 git 仓库 + 合成 packument + gh 桩跑了 4 条负向对照（26 条断言全过）—— ① 有 issue 且时间可算 ⇒ 检测 6.00h / 3.50h（标题里同时有 target 与地板两个版本号时，`dsh <版本>` 锚点取对）；② 无 issue ⇒ `detection=null` + 表格印「未检测到」（不是 0）；③ issue 标题版本 `7.7.7` 不在 packument ⇒ 明说"不匹配"且不参与任何一行；④ 同一版本多条 issue（跨两个 label）⇒ 取最早那条并打印取哪条。另断言：`--check` 在同样数据上只看 `total`（输出里不出现"检测"）、`--now` 垃圾 ⇒ exit 2、`--json` 旧字段与改造前逐值相同。**2026-10-24 追加（去 label 化 + 共享键）**：真实仓库实跑 ⇒ `0.2.1-rc.3` 检测 **0.10h**（#201，`07:54Z → 08:00Z`，17 条同版本 issue 全部无 label 也照样命中）；同一批夹具上新旧实现 A/B ⇒ ① 无 label ⇒ 新 0.10h / 旧「未检测到」；② `rc.30` 不匹配 `rc.3`（`versionRe`=false）；③ 3 条同版本 ⇒ 新取最早 #10（0.26h）/ 旧只看得到带 label 的 #11（1.09h），且**已关闭**的 #10 必须算。`test-automation-gates` watch 组 32 条断言全绿（行为未变） |
 | §3.8 preinstalled-sync | ✅ 坏输入夹具：查询失败/返回值不是版本号 ⇒ 判红且不再造出假漂移；"本地领先"不再被降级同步 |

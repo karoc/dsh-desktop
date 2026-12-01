@@ -22,7 +22,8 @@
 //   6. flow    `.github/workflows/tag-dispatch.yml` 的整个 `run: |` 块（**逐字抽取后在临时目录里跑**，
 //              gh 桩只实现 API / `workflow run` 形状，scan/policy 全在 Node ⇒ 不需要 jq）：
 //              有界扫描（per_page=100、不 paginate）、逐族资产、冷却/in-flight/success、only_tag 0 命中、
-//              tag ref 缺失、单条失败隔离、dry_run 不派发 —— scan→policy→dispatch 全链必须按语义走；
+//              only_tag 非 v tag 放行（PR3 E2E）/非法 only_tag 拒绝、tag ref 缺失、单条失败隔离、dry_run 不派发
+//              —— scan→policy→dispatch 全链必须按语义走；
 //              run 块的三种变异（去 --repo / 去 --ref / 让 dispatch 恒失败）必须让本组变红。
 //
 // 三条纪律：
@@ -1498,6 +1499,23 @@ function groupFlow() {
   const hit = flowRun('h-only-hit', { releases: [incomplete('v0.1.0'), incomplete('v0.9.9')], env: { ONLY_TAG: 'v0.1.0' } })
   check('flow', 'only_tag 命中低于 MIN_TAG 的 tag ⇒ 绕过过滤、只派发它', '0|1|true',
     `${hit.status}|${hit.dispatches.length}|${hit.dispatches[0] === dispatchLine('v0.1.0') && !hit.dispatches.some((l) => l.includes('v0.9.9'))}`)
+
+  // 2026-12-01（Lead 决定）：only_tag 放宽为 `^[0-9A-Za-z][0-9A-Za-z.+-]*$`，供 PR3 E2E 用非 v tag；
+  // 默认心跳仍按 v*/MIN_TAG 过滤，所以非 v tag 只有显式 only_tag 才可见。
+  const e2e = flowRun('h2-only-non-v', { releases: [incomplete('e2e-20261201'), incomplete('v0.9.9')], env: { ONLY_TAG: 'e2e-20261201' } })
+  check('flow', 'only_tag 非 v tag（PR3 E2E）⇒ bash 校验放行、只派发它', '0|1|true',
+    `${e2e.status}|${e2e.dispatches.length}|${e2e.dispatches[0] === dispatchLine('e2e-20261201') && !e2e.dispatches.some((l) => l.includes('v0.9.9'))}`)
+  check('flow', '  且默认心跳看不到该非 v tag（同一 fixture 不带 only_tag ⇒ 零派发）', '0',
+    String(flowRun('h2-default-non-v', { releases: [incomplete('e2e-20261201')] }).dispatches.length))
+  const invalidOnly = [
+    ['-bad', '首字符非字母数字（-）'],
+    ['e2e/bad', '含非法字符（/）'],
+  ]
+  invalidOnly.forEach(([bad, why], i) => {
+    const r = flowRun(`h3-only-invalid-${i}`, { releases: [incomplete('v0.9.9')], env: { ONLY_TAG: bad } })
+    check('flow', `only_tag 非法（${why}）⇒ ::error:: + exit 1、零派发`, '1|0|true',
+      `${r.status}|${r.dispatches.length}|${r.out.includes('::error::')}`)
+  })
 
   const refMissing = flowRun('i-ref-missing', { releases: [incomplete('v0.9.9')], missingRefs: ['v0.9.9'] })
   check('flow', 'tag ref 不存在 ⇒ warning + skip、不进 failed、exit 0', '0|0|true|true',

@@ -645,7 +645,8 @@ MIT
   —— 不是「数 3 个文件」，`.deb.sig` / `.AppImage.zsync` / `.exe.sha256` 这类近名不算。
   **人工入口**：`workflow_dispatch` 的三个输入只经 `env:` 传给脚本（run 块内没有任何插值）：
   `retry_cooldown_seconds`（默认 1800，0..86400，0=不冷却）、`only_tag`（默认空；只处理该 tag 并绕过
-  `v*`/`MIN_TAG`，用于 E2E/人工恢复；0 命中直接 `::error::` + exit 1）、`dry_run`（默认 false；只打印
+  `v*`/`MIN_TAG`，用于 E2E/人工恢复；**允许非 v tag**（`e2e-<UTC>` 这类默认心跳看不见），0 命中直接
+  `::error::` + exit 1）、`dry_run`（默认 false；只打印
   `would dispatch build.yml for <tag>`，不派发）。schedule 触发时三者为空 ⇒ bash 用默认值。
   **判定**（`scripts/test-tag-dispatch-policy.mjs` 守）：`runs?branch=<tag>` 有 queued/in_progress ⇒ 跳过
   （避免与 build 的 cancel-in-progress 互相取消）；有 success ⇒ 跳过；只有 failure/cancelled/timed_out ⇒
