@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.29.1](https://github.com/karoc/dsh-desktop/compare/v0.29.0...v0.29.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **dsh:** 适配上游 dsh 0.2.3-alpha.3（autopilot） ([#334](https://github.com/karoc/dsh-desktop/issues/334)) ([4ae8076](https://github.com/karoc/dsh-desktop/commit/4ae80765f856eb00819e79be361f7d6b926a8efc))
+
 ## [0.29.0](https://github.com/karoc/dsh-desktop/compare/v0.28.3...v0.29.0) (2026-11-30)
 
 
