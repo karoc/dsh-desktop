@@ -776,8 +776,9 @@ disable、或脚本每轮都失败但 systemd 只负责重启时，**没有任�
 关闭）都通过之后**（末尾一步）才：① 写 `~/.dsh/heartbeat.json`（`{lastOkAt, version, didWrite}`）；
 ② 把 `last-ok=<UTC ISO>` 写进 canary 正文。**任一步失败 ⇒ 两者都不推进**（失败运行不写 `last-ok`，否则反向
 心跳会替一个坏掉的链路作伪证）。诊断信息走 stdout / `--json` 的 `lastFailAt`/`lastFailReason`，**不参与心跳
-判据**。云端 `.github/workflows/dsh-heartbeat-check.yml`（**每日 03:00 UTC + `workflow_dispatch`**）跑
-`node scripts/dsh-doctor.mjs --heartbeat-check --grace-hours 26`，**只读 canary 正文的 `last-ok`**。
+判据**。云端 `.github/workflows/dsh-heartbeat-check.yml`（**两条 cron：03:00 / 15:00 UTC** + `workflow_dispatch`）跑
+`node scripts/dsh-doctor.mjs --heartbeat-check --grace-hours 26 --repeat-hours 168`（显式钉住评论去重），**只读 canary 正文的 `last-ok`**。
+两条 cron 仍可能被 GitHub `schedule` 跳过/延迟，**不是保证**；强保证只能来自外部调度（未落地），本机 watchdog 仍是主判据（见 [告警/幂等清单](2026-10-24-alerting-and-idempotency-patterns.md) §3.5）。
 
 **双向判据（下表每一行都有桩覆盖；新鲜/宽限/陈旧三支另在真实 canary #221 上验过）**：
 

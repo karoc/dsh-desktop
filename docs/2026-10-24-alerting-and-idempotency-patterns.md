@@ -91,7 +91,7 @@ GraphQL: Resource not accessible by personal access token (addLabelsToLabelable)
 
 - issue 创建会触发通知（官方原文：`This endpoint triggers notifications.`）[已验证: <https://docs.github.com/en/rest/issues/issues>，“Create an issue”段]。
 - 但 bot 建的 issue 默认只通知**参与者 / 被 @ / 被 assign**。本仓已经加了 assignee + 正文 @ 提及 [已验证: `scripts/dsh-watch.mjs:266-269`；#217 的 assignee=karoc]。
-- **已补（2026-12-01，PR2）**：这一层现在有两条腿 —— ① 本机 `scripts/dsh-automation-health.mjs`（每 5 分钟只读探测 timer / 最近一次 tag-dispatch run，异常时维护一条 `[automation-health]` issue）；② 云端 `dsh-doctor --heartbeat-check` 的 **AND** 判据（`last-ok` 陈旧 **或** canary 正文的 `timers-bad` 非空 **或** `timers-at` 本身 >30h）。**剩余边界**：本机检测上界约 26–30 分钟；watchdog 自己死亡最坏 **~1–2 天**才被云端发现（doctor 日频 26h + `schedule` 实测 6.9–10.4h 抖动）；`timers-*` 字段在 2027-01-31T00:00:00Z 前缺失只警告。历史事实保留：`dsh-watch.service` 仍只有 systemd 的失败重启，没有 `OnFailure=` [已验证: `~/.config/systemd/user/dsh-watch.service:8-9`、`dsh-watch.timer:5-8`]。
+- **已补（2026-12-01，PR2）**：这一层现在有两条腿 —— ① 本机 `scripts/dsh-automation-health.mjs`（每 5 分钟只读探测 timer / 最近一次 tag-dispatch run，异常时维护一条 `[automation-health]` issue）；② 云端 `dsh-doctor --heartbeat-check` 的 **AND** 判据（`last-ok` 陈旧 **或** canary 正文的 `timers-bad` 非空 **或** `timers-at` 本身 >30h）。**剩余边界**：本机检测上界约 26–30 分钟；watchdog 自己死亡最坏 **~1–2 天**才被云端发现（doctor 日频 26h + `schedule` 近 7 天实测 **8.4–10.1h 延迟、2026-12-01 整日无 run**；2026-12-02 起加了 `0 15 * * *` 备份 cron，见 §3.5 —— 两条 cron 仍不是保证，强保证需要外部调度，未落地）；`timers-*` 字段在 2027-01-31T00:00:00Z 前缺失只警告。历史事实保留：`dsh-watch.service` 仍只有 systemd 的失败重启，没有 `OnFailure=` [已验证: `~/.config/systemd/user/dsh-watch.service:8-9`、`dsh-watch.timer:5-8`]。
 
 ### 0.5 本地链路（现状）
 
@@ -307,8 +307,8 @@ Healthchecks.io 把模式说得很清楚：
 | Alertmanager inhibition | 已知根因时压掉派生告警 | 根因告警本身没发出来 |
 | heartbeat / dead man's switch | 任务没跑、机器挂、跑太久 | 任务跑了但业务结果错（要靠任务内断言） |
 
-本仓现状（2026-12-01 起）：
-- **“脚本没跑” → 告警：已实现**（PR2）。本机 `scripts/dsh-automation-health.mjs` 每 5 分钟探测 timer（realtime `LastTriggerUSec` + `LoadState`/`ActiveState`/`Result` + service `Result`），异常时开/更新 issue；云端 `dsh-doctor --heartbeat-check` 用 **AND** 兜底本机 watchdog 自己死亡（`last-ok` 陈旧 **或** `timers-bad` 非空 **或** `timers-at` >30h）。**剩余边界**：最坏 ~1–2 天才发现“watchdog 自己死了”；本层只看退出码/最近 run 新鲜度，"跑了但业务结果错"仍要靠任务内断言。
+本仓现状（2026-12-02 起）：
+- **“脚本没跑” → 告警：已实现**（PR2）。本机 `scripts/dsh-automation-health.mjs` 每 5 分钟探测 timer（realtime `LastTriggerUSec` + `LoadState`/`ActiveState`/`Result` + service `Result`），异常时开/更新 issue；云端 `dsh-doctor --heartbeat-check` 用 **AND** 兜底本机 watchdog 自己死亡（`last-ok` 陈旧 **或** `timers-bad` 非空 **或** `timers-at` >30h）。云端 cron 从 2026-12-02 起有两条（`03:00Z` + `15:00Z`），但**两条都只是降低“整日无云端检查”的概率**（近 7 天 6/7 天有 run、延迟 8.4–10.1h、2026-12-01 整日缺失，见 §3.5）：**强保证只能来自 GitHub 之外的外部调度**（未落地），**本机 watchdog 仍是主判据**。**剩余边界**：最坏 ~1–2 天才发现“watchdog 自己死了”；本层只看退出码/最近 run 新鲜度，"跑了但业务结果错"仍要靠任务内断言。
 - **只有“issue”一个通道**：仍然如此 —— issue 创建成功不等于人看到（通知设置、折叠、bot 过滤都可能；healthchecks 文档明确建议多通道冗余）。多通道冗余**未做**。
 - **“同一 target 一个 issue”的 dedup：已实现** —— `dsh-watch` 用标题词边界、`dsh-automation-health` 用标题前缀 + 正文 marker；17 条重复的历史见 §0。
 - **watchdog 自己也可能是单点**：它由本机 systemd timer 驱动，未安装时 `doctor` 只标 `not-installed`、不报警（安装是用户动作）；`expected-units.json` 可显式声明“必须已安装”。
@@ -376,6 +376,29 @@ K8s 对“错过调度”的处理有明确文档：
 1. **`schedule` 不能作为 SLA 计时器**，也不能作为唯一告警路径。官方明确会延迟/丢弃，社区实测小时级 cron 可拉到 3–9 小时。
 2. 本仓应把**本机 systemd timer 作为主路径**（10 分钟、可控、日志在本地），GitHub Actions `schedule` 降级为**备份/演练**；主路径挂了用 heartbeat 检测，而不是等 CI 的 cron。
 3. 如果一定要用 CI 做备份，备份逻辑必须是“**检查主路径心跳是否过期，再决定是否接管**”，而不是“两边都无脑跑”（现在就是两边都跑，见 §0.5）。
+4. **两条 cron 也只是概率**：本仓 2026-12-02 把云端 heartbeat 加到两条 cron（§3.5），但官方语义是“可能延迟/丢弃”，两条仍可能同时缺席；**强保证只能来自外部调度**（GitHub 之外定时调 `workflow_dispatch`），在该方案落地前**本机 watchdog 仍是主判据**。
+
+### 3.5 本仓实测（2026-11-25 → 2026-12-01）：单条日频 cron 会整日缺席
+
+`dsh-heartbeat-check.yml` 原先只有一条 `0 3 * * *`。把 7 个计划日与 `event=schedule` 的 run 对账：
+
+| 计划日（UTC） | run `createdAt`（UTC） | 相对 03:00Z 的延迟 | 送达 |
+|---|---|---|---|
+| 11-25 | 12:15:03 | 9h15m | ✅ |
+| 11-26 | 11:58:37 | 8h59m | ✅ |
+| 11-27 | 11:50:52 | 8h52m | ✅ |
+| 11-28 | 11:26:07 | 8h26m | ✅ |
+| 11-29 | 11:37:13 | 8h37m | ✅ |
+| 11-30 | 13:03:28 | 10h03m | ✅ |
+| 12-01 | —— | —— | ❌ 整日无 schedule |
+
+[已验证: `./scripts/gh run list --workflow=dsh-heartbeat-check.yml --limit 40 --json event,createdAt,conclusion,updatedAt`，2026-12-02 取数。6 条 schedule run 的 `conclusion` 全为 `success`、单次耗时 7–11s；12-01 只有一条 `17:43:18Z` 的 `workflow_dispatch`（run 46706439593）。早先记录的 6.9–10.4h 是更早窗口的观测，结论一致：**延迟是常态，不是偶发**。]
+
+也就是说：“每天云端检查一次”在平台上不成立 —— 多数天晚 8–10h，偶尔一整天没有。单条 cron 下，云端兜底的检测上界因此不是 26h，而是 **26h + 一次整日缺席 + 一次延迟**（最坏 ~2 天）。
+
+**本轮加固（2026-12-02）**：workflow 增加第二条 `0 15 * * *`（23:00 CST），保留 `0 3 * * *`；显式传 `--repeat-hours 168` 钉住评论去重（等于原默认值）；`--grace-hours 26` 不变（它对应本机 doctor 的 24h 心跳周期，不是云端检查频率）。
+
+**但这仍不是保证**：官方原文是 `schedule` **can be delayed** / **some queued jobs may be dropped**（§3.1），两条 cron 各自独立地可能被跳过；延迟 9h 时 15:00Z 的实际执行会滑到次日 00:00Z 附近。**强保证只能来自 GitHub 之外的调度**：另一台常开机器或外部 cron 到点调 `workflow_dispatch`（dispatch 触发即排队，不经过 `schedule` 的延迟队列）。该方案本轮**未落地**（需要外部主机 + 调度凭据，属用户动作），因此 **本机 `dsh-automation-health.timer`（每 5 分钟）+ `dsh-doctor` 每日写 `last-ok` 仍是主判据，云端 heartbeat 只做兜底**。去重语义不变：停更期每天最多 2 个红 run（exit 3），评论仍最多 1 条/168h（label 每次确保）；canary 缺失仍走 `bootstrap-at` 宽限不误报。
 
 ---
 
@@ -702,7 +725,7 @@ App 级别取“最差子资源”：
 | # | 状态 | 落点 / 未落地的原因 |
 |---|---|---|
 | A1 / A2 | ✅ 已落地 | PR #220：确定性去重键（标题版本 + 正文 marker，**不看 label**）+ `flock` 单写者 + `~/.dsh/PAUSE` + 每轮收敛对账；CI 是**设计上的第二写者**，幂等靠上两条而不是锁 |
-| A3 / A5 | ✅ 已落地 | PR #222：`scripts/dsh-doctor.mjs`（真实凭据对专用 canary 做可逆写 + 能力矩阵）+ `~/.dsh/heartbeat.json` + `.github/workflows/dsh-heartbeat-check.yml`（26h 宽限，exit 3 = 已报警）。**后续修正**：矩阵现为八行；`last-ok` **只在全部必需能力通过后的末尾一步写**（失败运行不推进心跳） |
+| A3 / A5 | ✅ 已落地 | PR #222：`scripts/dsh-doctor.mjs`（真实凭据对专用 canary 做可逆写 + 能力矩阵）+ `~/.dsh/heartbeat.json` + `.github/workflows/dsh-heartbeat-check.yml`（26h 宽限，exit 3 = 已报警）。**后续修正**：矩阵现为八行；`last-ok` **只在全部必需能力通过后的末尾一步写**（失败运行不推进心跳）。**2026-12-02 云端调度加固**：schedule 从单条 `0 3 * * *` 改为 **`0 3 * * *` + `0 15 * * *`**（23:00 CST）；显式传 `--repeat-hours 168`（等于原默认）钉住去重 —— 停更期每天最多 2 个红 run（exit 3），评论仍最多 1 条/168h、label 每次确保；`--grace-hours 26` 不变（对应本机 doctor 的 24h 心跳周期，与云端检查次数无关）。近 7 天实测 **6/7 天有 run、延迟 8.4–10.1h、2026-12-01 整日缺失**（§3.5）。**两条 cron 仍可能被 GitHub 跳过/延迟，不是保证**；**强保证只能来自外部调度**（GitHub 之外定时 `workflow_dispatch`，本轮未落地），**本机 watchdog 仍是主判据**，云端只做兜底 |
 | A4 | ⏳ 未落地（本轮不做） | token 过期元数据的每日检查，**尚未实现**：截至 2026-10-24 `grep -rn 'token.meta\|expires_at' scripts/ CONTRIBUTING.md .github/workflows/` 零命中；已合并的 #224（SLA 去 label 化）、#227（GH_BIN 凭据纪律）都不是这一条，也没有其它开放 PR 在做。按分工留给后续卡；本清单其余项不依赖它 |
 | A6 | ✅ 已落地 | PR #223：`scripts/lib/backoff-state.mjs` 三态（healthy/degraded/broken）+ 5→10→20→40→60min 封顶 + 只在跃迁时通知；不可重试错误（403/404）直接 broken |
 | A7 | ✅ 已落地（**口径修正**） | `dsh-watch.yml` 头注释写明 `schedule` 不保证准时、`*/15` 只是"本机没在跑时的兜底"，**不是 SLA 主时钟**。原文写「SLA 计时只看本机 timer 的首次运行时间」——在双写者下不成立（CI 也可能先发现），实际实现取**同版本最早 issue 的 `createdAt`**（与写者无关），且检测延迟不进门禁 |
@@ -724,6 +747,7 @@ App 级别取“最差子资源”：
 |---|---|---|
 | 引入 PagerDuty / healthchecks.io / Opsgenie 等外部 SaaS | 用户已明确不采用；告警内容会离开本机；多一个外部依赖和凭据 | 任务约束；§2 的机制只用来自建，不引入服务 |
 | 把 GitHub Actions `schedule` 当 SLA 主时钟 | 官方明确会延迟/丢弃；社区实测小时级 cron 可到 3–9h | §3.1–3.2 |
+| 把“多加一条 GitHub cron”当云端告警的强保证 | `schedule` 的官方语义是可能延迟/丢弃（本仓 2026-12-01 整日缺失即为实例）；两条 cron 只把“整日无检查”的概率压低。强保证需要外部调度（外部主机定时调 `workflow_dispatch`），本轮未落地 | §3.5 |
 | 用 label 作为唯一去重键 | 本次 17 条重复的直接原因；label 是第二次写，可能静默失败 | §0.2 |
 | 直接 `gh issue create --label ...` 当“原子创建” | create 与 label/assignee 是不同权限边界；本次 create 成功、label 缺失 | §0.2、§4.2 |
 | 依赖 `GET /repos/...` 的 `permissions.admin=true` 判断 Issues 可写 | 本机反例：admin=true 仍 `updateIssue` 403 | §4.1；日志 `:2350` |
