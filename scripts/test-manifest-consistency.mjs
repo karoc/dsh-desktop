@@ -77,6 +77,21 @@ check('文档中的测试套数与 npm test 链一致', () => {
   for (const n of claimed) assert.equal(n, expected, `文档写 ${n} 套，npm test 实际 ${expected} 套`)
 })
 
+check('文档中的测试组成与 npm test 链一致', () => {
+  const chain = (pkg.scripts?.test ?? '').split(' && ').map(s => s.trim()).filter(Boolean)
+  const nodeCount = chain.filter((c) => c.startsWith('node ')).length
+  const npmCount = chain.filter((c) => c.startsWith('npm run ')).length
+  const conditionalCount = chain.length - nodeCount - npmCount
+  assert.equal(conditionalCount, 1, `链上应有 1 条条件式，实际 ${conditionalCount}`)
+  const readme = readFileSync(join(root, 'README.md'), 'utf8')
+  const contributing = readFileSync(join(root, 'CONTRIBUTING.md'), 'utf8')
+  for (const [name, text] of [['README.md', readme], ['CONTRIBUTING.md', contributing]]) {
+    assert.match(text, new RegExp(`全量 ${chain.length} 套（${nodeCount} 条 node`), `${name} 的“全量 N 套（M 条 node”与链不符`)
+    assert.match(text, new RegExp(`${npmCount} 条 \`?npm run\`?`), `${name} 的 npm run 条数与链不符`)
+    assert.match(text, new RegExp(`${conditionalCount} 条.*条件式`), `${name} 的条件式条数与链不符`)
+  }
+})
+
 if (failures > 0) {
   console.error(`\nFAILED: ${failures} 项`)
   process.exit(1)
