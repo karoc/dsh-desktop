@@ -154,3 +154,15 @@ node scripts/e2e-tag-dispatch.mjs --evidence-out docs/reports/e2e-$(date -u +%Y%
 cleanup 不在 finally 执行、`GH_BIN` 缺省成裸 gh。另跑 `--self-test` 的 8 个 gh 桩场景：
 dry-run 零写 / 合并前 dry-run / happy path（bot dispatch run + 30s 观察窗口 + 清理）/ 中途失败仍清理 /
 push run 抓到 / 清理失败不静默 / 用法错误 exit 2（不接触 gh）/ workflow 未合入 main 时真跑拒绝。
+
+## 10. 2026-12-01 验收记录（真实执行）
+
+在 main `0c3d285` 上执行 `node scripts/e2e-tag-dispatch.mjs --evidence-out docs/reports/e2e-20261201T123643Z.json`，`ok=true`，耗时 146s：
+
+- e2e-create-release run `46647872543`：success（`workflow_dispatch@main`，GITHUB_TOKEN 建 tag+release，0 资产）；
+- tag-dispatch run `46648085609`：success，日志 marker `已补派发构建` 命中，`only_tag=e2e-20261201T123643Z`；
+- build run `46648107817`：`event=workflow_dispatch`、`actor=github-actions[bot]`、`triggering_actor=github-actions[bot]`、`head_branch=e2e-20261201T123643Z` —— 证明 GITHUB_TOKEN 派发链路；
+- 脚本随即 cancel（conclusion=cancelled）、删除 release（`--cleanup-tag`）；release/tag 均 404；
+- 不可清理残留：该 cancelled build run（API 403 不可删），证据 JSON `cleanup.residual_runs` 登记。
+
+边界（照 §8）：非 v tag 的「无 push run」不能证明 GITHUB_TOKEN 建 tag 不触发 push；push 触发器是 `tags: [v*]`，本实验只到可观测层。
