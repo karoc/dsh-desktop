@@ -58,19 +58,24 @@ jobs:
             case "$tag" in v*) ;; *) echo "跳过非版本 tag: $tag"; continue ;; esac
             if [ "${assets:-0}" -ge 3 ]; then continue; fi
             runs_json=$(gh api "repos/$REPO/actions/workflows/build.yml/runs?branch=$tag&per_page=10")
-            decision=$(printf '%s' "$runs_json" | jq -r --argjson now "$(date +%s)" '
-              # POLICY_JQ_BEGIN
-              .workflow_runs as $runs
-              | if any($runs[]; .status == "queued" or .status == "in_progress") then "skip: in-flight"
-                elif any($runs[]; .conclusion == "success") then "skip: success"
-                else
-                  [$runs[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out"))] as $bad
-                  | if ($bad | length) >= 3 then "skip: attempt-cap"
-                    elif (($bad | length) > 0) and (($now - (($bad | map((.updated_at // .created_at)) | max) | fromdateiso8601)) < 1800) then "skip: cooldown"
-                    else "dispatch"
-                    end
-                end
-              # POLICY_JQ_END
+            # 2026-12-01：外部 jq 依赖会让本机/adapt 环境的 npm test 直接 ENOENT（#325 引入），
+            # 故 policy 改为内联 Node（GitHub runner 自带 node；本地测试也只依赖 node）。
+            decision=$(printf '%s' "$runs_json" | TAG="$tag" NOW_SECONDS="${NOW_SECONDS:-$(date +%s)}" RETRY_COOLDOWN_SECONDS="${RETRY_COOLDOWN_SECONDS:-1800}" node -e '
+              // POLICY_NODE_BEGIN
+              const fs = require("node:fs")
+              const payload = JSON.parse(fs.readFileSync(0, "utf8"))
+              const runs = Array.isArray(payload.workflow_runs) ? payload.workflow_runs : []
+              const now = Number(process.env.NOW_SECONDS)
+              const cooldown = Number(process.env.RETRY_COOLDOWN_SECONDS)
+              const bad = runs.filter((r) => r.status === "completed" && ["failure", "cancelled", "timed_out"].includes(r.conclusion))
+              const lastBadAt = Math.max(0, ...bad.map((r) => Date.parse(r.updated_at || r.created_at || 0)))
+              let decision = "dispatch"
+              if (runs.some((r) => r.status === "queued" || r.status === "in_progress")) decision = "skip: in-flight"
+              else if (runs.some((r) => r.conclusion === "success")) decision = "skip: success"
+              else if (bad.length >= 3) decision = "skip: attempt-cap"
+              else if (bad.length > 0 && now * 1000 - lastBadAt < cooldown * 1000) decision = "skip: cooldown"
+              process.stdout.write(decision + "\n")
+              // POLICY_NODE_END
             ')
             if [ "$decision" = "dispatch" ]; then
               if gh workflow run build.yml --ref "$tag" --repo "$REPO"; then
