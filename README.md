@@ -786,11 +786,13 @@ MIT
 - **反向心跳（A5，"没消息也报警"，2026-10-24）**：本机侧 `dsh-doctor` **只有全部必需能力通过（整轮 PASS）**
   才写 `~/.dsh/heartbeat.json`（`{lastOkAt, version, didWrite}`）并把 `last-ok=<ISO>` 写进 canary 正文
   （**末尾一步**；任一步失败 ⇒ 两者都**不推进** —— 失败运行绝不伪造心跳新鲜）。诊断信息走 stdout /
-  `--json`（`lastFailAt` / `lastFailReason`），**不进心跳判据**；云端 `--heartbeat-check` **只读 `last-ok`**。
+  `--json`（`lastFailAt` / `lastFailReason`），**不进心跳判据**；云端 `--heartbeat-check` 的判据是
+  **`last-ok` 陈旧 OR `timers-bad` 非空 OR `timers-at` 本身 >30h**（PR2 加的 AND；`timers-*` 不替代 `last-ok`）。
   云端侧 `.github/workflows/dsh-heartbeat-check.yml`（**每日一次**
   03:00 UTC + `workflow_dispatch`）跑 `node scripts/dsh-doctor.mjs --heartbeat-check --grace-hours 26`
-  —— 云端**看不到**本机文件，唯一可见的信号就是 canary 正文那个字段。**双向判据**（缺一不可）：心跳新鲜
-  （age ≤ 26h）⇒ **静默** exit 0；心跳陈旧 ⇒ 在 canary 评论 `@owner` + 加 `priority:high` + **exit 3**；
+  —— 云端**看不到**本机文件，唯一可见的信号就是 canary 正文的 `last-ok` 与 `timers-*` 字段。
+  **双向判据**（缺一不可）：心跳新鲜（age ≤ 26h）且 timers 快照无异常 ⇒ **静默** exit 0；
+  心跳陈旧 **或** `timers-bad` 非空 **或** 快照 `timers-at` >30h ⇒ 在 canary 评论 `@owner` + 加 `priority:high` + **exit 3**；
   canary 不存在 ⇒ **先创建再判断**（正文带 `bootstrap-at`，26h 宽限期）⇒ 本次静默、**不误报**。阈值 26h =
   24h 周期 + 2h 宽限（Actions `schedule` 本身可能延迟数小时，见方案 §3）；改 cron 周期要同时改
   `--grace-hours`。**exit 3 是"已报警"不是"job 坏了"**（exit 1 才是检查器自己坏了：读不到 issue / 报警
@@ -799,13 +801,37 @@ MIT
   必须报警（评论 + label）、5min 前 ⇒ 必须静默、canary 缺失 ⇒ 创建且不误报、403 注入 ⇒ 该项 ✗ 且
   **后续零写调用**、**评论 403（改正文已成功）⇒ `last-ok` 不得前进、心跳判据仍判陈旧**；
   错误里带 token ⇒ 必须被打码；桩写入的时间必须等于钉死的 `--now`（桩时钟与断言时钟同源，
-  否则真实 UTC 越过钉死点后去重判据会失效、门禁随时间永久变红）。共 **82 条断言**；另有 **3 条变异自证**
-  确认它会红（含新增的"把 `last-ok` 挪回改正文处"）。
+  否则真实 UTC 越过钉死点后去重判据会失效、门禁随时间永久变红）。共 **107 条断言**；另有 **4 条变异自证**
+  确认它会红（含新增的"把 `last-ok` 挪回改正文处"与"去掉 timers AND 判据"）。
   ⚠️ 诚实边界：① **PAT 过期时间读不到**（个人 fine-grained PAT 没有 REST 查询端点，`GET /user` 不返回
   `expires_at`）⇒ 只能人工录一次，已由下一小节的本地元数据方案补上（工具能查、能提醒，**录入本身仍需人手**）；② "issue 创建/评论是否真的叫醒人"取决于该账号 GitHub 通知设置，本机**不可验证**；
   ③ "本机每天有人跑 doctor"**不由本仓库安装**（systemd unit 属用户资产，模板参见 autopilot 头注释）；
   ④ 若 PAT 再丢 Issues:write，`last-ok` 就写不进去 ⇒ 反向心跳会在 26h 后**如实报警**——这是设计要的
   信号，不是噪音；修 PAT 或排障期手动 disable 该 workflow（**不要**手写 `last-ok` 绕过）。
+  ⑤ `timers-at` / `timers-bad` / `timers=<unit>:<ISO>` 是 PR2 新增的字段：老版本 doctor 写的正文没有它们，
+  云端在 **2027-01-31T00:00:00Z** 前按旧逻辑（只判 `last-ok`）+ 打印"字段缺失"警告，截止后缺失即 fail-loud。
+  判据只相对 `timers-at` 计算（不相对云端 now），避免 schedule 6.9–10.4h 抖动造成每日误报。
+- **本机自动化 watchdog（PR2，2026-12-01）**：`node scripts/dsh-automation-health.mjs`（无 npm 别名；新增套件
+  `node scripts/test-dsh-automation-health.mjs` —— **尚未接入 `npm test` 链，由 Lead 统一接线**）。
+  它补的是「**timer 停了 / 触发了但脚本失败 / dispatch 没被派发 / watchdog 自己死了**」这一层：
+  ① 每 5 分钟只读探测 `dsh-watch.timer` / `dsh-tagdispatch.timer` / `dsh-autopilot.timer` / `dsh-doctor.timer` 的
+  `LastTriggerUSec`（realtime；**busctl µs 优先**、GNU `date -d` 兜底；不用 `LastTriggerUSecMonotonic`、不用 `list-timers --json`）
+  + `LoadState`/`ActiveState`/`Result`/`ExecMainStatus`；缺失/删除/mask/disable/inactive/failed **都报警**，但
+  「从未安装且未在 `expected-units.json` 声明」只标 `not-installed`（安装是用户动作）。
+  ② 阈值：10 分钟 unit = 20 分钟；doctor = 27h；autopilot 若 service `ActiveState=active/activating` 或
+  `ActiveEnterTimestamp` 在阈值内 ⇒ 视为新鲜（长任务豁免，**只对它**）；开机/恢复宽限只对「从未触发」生效，
+  不掩盖 disabled。③ timer 触发 ≠ 工作成功：另看 service 上次 `Result`/`ExecMainStatus` 与
+  `gh run list --workflow tag-dispatch.yml --limit 1 --json createdAt,conclusion` 的新鲜度（40 分钟）。
+  ④ issue 生命周期沿用 `dsh-watch` 纪律：`flock` 单写者、`gh issue list --state all` 按标题前缀 + 正文
+  marker 查找（**不用 label 去重**）、正文首行 `@owner` + assignee、写后 `issue view` 复核、静默 edit、
+  只在发现/恢复各一条评论、全部恢复才关闭、手工关闭后仍异常 ⇒ reopen 并注明。`~/.dsh/PAUSE` 存在 ⇒ 零 GitHub 写。
+  ⑤ 退出码：`0` 静默 / `3` 已报警（unit 用 `SuccessExitStatus=3`，见脚本头注释）/ `1` 自身故障
+  （不更新 `~/.dsh/state/automation-health.json` 的 `lastSuccessAt`，doctor 30 分钟后按它报警）/ `2` 用法。
+  ⑥ 安装是**用户动作**：unit 模板在脚本头注释，`--print-unit` 打印、`--install-unit --unit-dir <dir>` 只写
+  文件并打印 `systemctl --user daemon-reload && systemctl --user enable --now dsh-automation-health.timer`，
+  **绝不执行** systemctl。⑦ **诚实边界**：本机检测上界约 **26–30 分钟**；watchdog 自己死亡的最坏发现时间是
+  **~1–2 天**（doctor 日频 26h + 云端 schedule 6.9–10.4h 抖动）；云端 AND 的 `timers-*` 字段在
+  2027-01-31 前缺失只警告、之后 fail-loud；`release` 资产与 `dsh-watch` 的“跑了但业务结果错”仍不在本层。
 - **PAT 过期元数据（A4，2026-10-24）**：`node scripts/dsh-token-meta.mjs …`（等价 `npm run dsh:token-meta`）
   —— 补的是"**这张 token 哪天过期**"这个 GitHub 不告诉你的问题。
   ① **为什么只能人工录**：个人 fine-grained PAT 的过期时间**没有可读的 REST 端点**（`GET /user` 不返回
@@ -889,7 +915,7 @@ MIT
   **验证**：`node scripts/test-backoff-state.mjs` —— 8 轮实测断言"第 1–2 轮完整错误 / 第 3 轮 broken /
   评论只有 2 条 / 第 4–8 轮每轮一行 / 恢复只多 1 条 / `--reset-state` 回 healthy"，
   外加一条**负向对照**（`--no-backoff` 时同一串失败必须退回"8 轮全量错误 + 0 条跃迁评论"。
-- **日志与状态文件在哪、怎么清理（2026-10-24，A7）**：三个 timer 的 service 都用
+- **日志与状态文件在哪、怎么清理（2026-10-24，A7）**：自动化 timer 的 service 都用
   `StandardOutput=append:` / `StandardError=append:` 指向 `~/.dsh/logs/*.log` —— systemd 的 `append:`
   **只保证不截断，不保证不涨破磁盘**（man page 里没有任何 rotate/maxsize 选项），轮转必须外部做。
   - **重复日志**（`~/.dsh/logs/`，2026-10-24 实测）：`dsh-watch-timer.log` ≈ 976KB / 1.7 万行
@@ -898,7 +924,8 @@ MIT
   - **轮转模板**：[scripts/logrotate.dsh.conf](scripts/logrotate.dsh.conf)（`daily` + `maxsize 20M` +
     `rotate 7` + `compress` + `delaycompress` + `copytruncate` + `missingok` + `notifempty`；
     `copytruncate` 是必须的：systemd 一直持有 append 模式的 fd，不能通知它 reopen，复制后原地截断是标准解，
-    代价是"复制 → 截断"之间极小的丢数据窗口）。**覆盖四个日志**（watch / autopilot / tagdispatch / doctor；
+    代价是"复制 → 截断"之间极小的丢数据窗口）。**覆盖五个日志**（watch / autopilot / tagdispatch / doctor /
+    automation-health（每 5 分钟写一轮，PR2）；
     `dsh-web.out.log` 由服务自身轮转、不纳管，避免两份配置抢文件）。安装与干跑（**用户级，不需要 root**）：
     `node scripts/install-logrotate.mjs`（带守卫：替换 `@HOME@`、校验无残留 / 路径为绝对路径 / `logrotate -d`
     语法干跑；任一校验失败**不落盘**并保留旧配置；`--dry-run` 只打印），
@@ -927,7 +954,8 @@ MIT
     每天那趟 —— 二选一，别同时装：两份配置会互相抢文件。模板头注释里写了 `--dsh` 版本要补 `su <user>`。）
   - **journald**：本机 journal 上限只有 ~100M（`AGENTS.md` 记录）且会 vacuum 旧日志 ⇒ **不要把 journal
     当长期取证源**；关键日志落在 `~/.dsh/logs/` 并交给上面的轮转。
-  - **退避状态与心跳**：`~/.dsh/state/dsh-watch.json` / `dsh-release-autopilot.json`
+  - **退避状态与心跳**：`~/.dsh/state/dsh-watch.json` / `dsh-release-autopilot.json` / `automation-health.json`
+    （后者是 PR2 watchdog 的成功心跳；doctor 读它的 `lastSuccessAt` 判“watchdog 活着”）
     （+ 同名 `.heartbeat`、`.detail.log`；`~/.dsh/locks/*.lock`、`~/.dsh/PAUSE`）。
     都可以安全删除：**删状态文件 = 忘掉退避历史**（下一轮从 healthy 重新数，不丢功能）；正规做法是
     `--reset-state`。`.detail.log` 自带 128KB 触发 / 只留尾部 400 行的自截断，不参与 logrotate。

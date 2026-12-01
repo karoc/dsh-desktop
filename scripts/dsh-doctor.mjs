@@ -20,19 +20,24 @@
 //      能力矩阵（默认模式）。用真实凭据对**专用 canary issue**（标题含 `[dsh-doctor] canary`，
 //      首次自动创建后复用）做可逆写：改正文（写探针行 → 读回 → 还原，**净变化为 0**）→ 评论 →
 //      加 label → 关闭；**全部通过后**才在末尾单独写 `last-ok`（心跳）。
-//      输出 8 行矩阵：读 issue 列表 / 建 canary / 改 canary 正文 / 评论 / 加 label / 关闭 /
-//      写心跳 last-ok + **PAT 过期（本地 token.meta，A4）**。每行 ✓ / ✗ + 实际错误信息（**错误信息里的 token 一律打码**）。
+//      输出 9 行矩阵：读 issue 列表 / 建 canary / 改 canary 正文 / 评论 / 加 label / 关闭 /
+//      写心跳 last-ok + **本机 timer 新鲜度（PR2，best-effort、不阻断退出码）** + **PAT 过期（本地 token.meta，A4）**。每行 ✓ / ✗ + 实际错误信息（**错误信息里的 token 一律打码**）。
 //      最后一行的数据源是**本机文件**（`~/.dsh/token.meta.json`），不是 GitHub：个人 fine-grained PAT 的
 //      过期时间没有 REST 端点可读 ⇒ 那一行永远不参与退出码（缺失 = "未知（建议 set）"，**不是失败**）。
 //      `--dry-run` 只读（不写、不写心跳文件）；`--json <out>` 把矩阵写成 JSON（`--json -` 打到 stdout）。
 //
 //   node scripts/dsh-doctor.mjs --heartbeat-check [--grace-hours 26] [--repeat-hours 168]
 //                               [--now <iso>] [--repo <owner/name>] [--dry-run] [--json <out>] [--strict-tree]
+//                               [--watchdog-state-file <path>]
 //      反向心跳判据（云端 dsh-heartbeat-check.yml 的薄壳内容）。**双向**：
 //        心跳新鲜（age ≤ grace）⇒ 静默，exit 0（不评论、不加 label）；
 //        心跳陈旧（age > grace）⇒ 评论 `@owner` + 加 `priority:high`，exit 3；
 //        canary 不存在 ⇒ 先创建（正文带 `bootstrap-at`，进入宽限期）再判断 ⇒ 本次静默，**不误报**。
 //      canary 在、但正文里既没有 `last-ok` 也没有 `bootstrap-at` ⇒ 无法判定 ⇒ 按陈旧报警（fail-loud）。
+//      **AND 判据（PR2）**：last-ok 陈旧 **或** `timers-bad` 非空 **或** `timers-at` 距今 >30h ⇒ 报警。
+//        `timers=<unit>:<ISO>` 只相对 **timers-at** 判新鲜（不相对云端 now，避开 schedule 6.9–10.4h 抖动）；
+//        timers-at 缺失（老版本 doctor 写的正文）⇒ 兼容期内按旧逻辑 + 显式警告，
+//        截止 2027-01-31T00:00:00Z 后 fail-loud。**timers 绝不替代 last-ok**（last-ok 语义不变）。
 //
 //   node scripts/dsh-doctor.mjs --self-test
 //      自测（零外部依赖：内置有状态 gh 桩，跑在临时目录里，不碰仓库/真实 gh/真实 ~/.dsh）。
@@ -57,8 +62,9 @@
 //   · 不会反复建 canary（按标题查找并复用；只允许全仓一条）；
 //   · 不会把 token 打进任何输出（含错误信息）；
 //   · 不会在 `--dry-run` 下写任何远端对象或本地心跳文件；
-//   · 不会在任何探测步骤失败时写 `last-ok`（失败运行不推进心跳；诊断信息只进 stdout / `--json`，
-//     不进心跳判据 —— 云端 `--heartbeat-check` **只读 `last-ok`**）；
+//   · 不会在任何探测步骤失败时写 `last-ok`（失败运行不推进心跳；诊断信息只进 stdout / `--json`）；
+//   · `timers-*` 字段只与 `last-ok` 在**同一次**正文写入里提交，且**不参与退出码**；timers 探测不可用时
+//     **不写**这些字段（云端兼容期按旧逻辑 + 警告，截止后 fail-loud）—— 绝不写空值假装“timer 都健康”；
 //   · 不会用 `permissions.admin=true` 推断 Issues 可写（那正是本次事故的反例）。
 //
 // ── 运行时守卫（2026-10-31，scripts/lib/tree-guard.mjs）────────────────────────
@@ -77,7 +83,7 @@
 //   （真实工作树 + `--dry-run --strict-tree` ⇒ exit 1 并点名文件）证明。
 
 import { execFileSync } from 'node:child_process'
-import { accessSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -85,6 +91,8 @@ import { randomBytes } from 'node:crypto'
 import { LEVEL_LABEL as TOKEN_LEVEL_LABEL, evaluate as evaluateTokenMeta } from './lib/token-meta.mjs'
 // 运行时守卫：ROOT 工作树是否偏离 origin/main（与 dsh-watch / dsh-release-autopilot 共用唯一实现，纯逻辑不 exit）。
 import { checkTreeDrift, formatTreeDrift } from './lib/tree-guard.mjs'
+// timers 快照（PR2）：探测/判定/云端 AND 判据都只有**一份实现**（watchdog 与 doctor 共用）。
+import { TIMERS_FIELD_GRACE_UNTIL, evaluateTimerSnapshot, judgeUnit, parseTimerSnapshot, probeSystemdUnits } from './dsh-automation-health.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
 const ROOT = join(dirname(SELF), '..')
@@ -118,6 +126,11 @@ if (!Number.isFinite(TIMEOUT_MS) || TIMEOUT_MS <= 0) {
   console.error(`--timeout 必须是正数（秒）：${valOf('--timeout')}`)
   process.exit(2)
 }
+// watchdog 自己的成功心跳（本机文件；doctor 只读）。超过 30 分钟没成功 ⇒ watchdog 可能死了。
+const WATCHDOG_STATE_FILE = valOf('--watchdog-state-file') || process.env.DSH_HEALTH_STATE || join(homedir(), '.dsh/state/automation-health.json')
+const WATCHDOG_SUCCESS_STALE_MS = 30 * 60 * 1000
+// canary 正文里 timers-* 字段的兼容截止日（与 dsh-automation-health.mjs 同一常量）。
+const TIMERS_GRACE = TIMERS_FIELD_GRACE_UNTIL
 
 // 仓库 / 属主解析顺序与 dsh-watch 一致（--repo > GH_REPO > GITHUB_REPOSITORY > git remote origin > 默认）。
 // 属主用于心跳报警里的 @提及；取不到就退回仓库 slug 的 owner，再取不到则**不加提及**并明确告警
@@ -228,6 +241,51 @@ function setField(body, key, value) {
   if (re.test(text)) return text.replace(re, () => `${key}=${value}`)
   return `${text.replace(/\s+$/, '')}\n${key}=${value}\n`
 }
+/** 设置**多行** `key=value` 字段：先删掉所有同名字段，再把 values 逐行追加（timers= 每 unit 一行）。 */
+function setFieldLines(body, key, values) {
+  const re = new RegExp('^' + key + '=.*$\\n?', 'gm')
+  const stripped = String(body ?? '').replace(re, '').replace(/\s+$/, '')
+  if (!values.length) return stripped + '\n'
+  return stripped + '\n' + values.map((v) => key + '=' + v).join('\n') + '\n'
+}
+
+/**
+ * 本机 timer 快照（默认模式用）。**best-effort**：CI / 无 user bus 时返回 unavailable，
+ * 不阻断既有能力探测（timers 行 required=false、不计入退出码），也不写 timers-* 字段
+ * （云端 --heartbeat-check 在兼容截止前按旧逻辑 + 警告，截止后缺失即 fail-loud）。
+ */
+function probeTimers() {
+  try {
+    const probe = probeSystemdUnits({
+      nowMs: NOW.getTime(),
+      systemctlBin: process.env.SYSTEMCTL_BIN || 'systemctl',
+      busctlBin: process.env.BUSCTL_BIN || 'busctl',
+      dateBin: process.env.DATE_BIN || 'date',
+    })
+    if (!probe.available) return { available: false, reason: 'systemctl --user 不可用（无 user bus / 非 systemd 机器）' }
+    const findings = probe.facts.map((f) => judgeUnit({ cfg: f.cfg, timer: f.timer, service: f.service, probeError: f.error, nowMs: NOW.getTime() }))
+    const bad = findings.filter((f) => !f.fresh).map((f) => f.unit)
+    const units = findings.filter((f) => f.lastTriggerAt).map((f) => ({ unit: f.unit, lastTriggerAt: f.lastTriggerAt }))
+    // watchdog 自己的存活：只在状态文件**存在**时判（未安装 = 用户动作，不报警；与 unit 未装同口径）。
+    let watchdog = { present: false, file: WATCHDOG_STATE_FILE }
+    if (existsSync(WATCHDOG_STATE_FILE)) {
+      try {
+        const data = JSON.parse(readFileSync(WATCHDOG_STATE_FILE, 'utf8'))
+        const at = data.lastSuccessAt ? Date.parse(data.lastSuccessAt) : NaN
+        const ageMs = Number.isNaN(at) ? null : NOW.getTime() - at
+        watchdog = { present: true, file: WATCHDOG_STATE_FILE, lastSuccessAt: data.lastSuccessAt ?? null, ageMs, stale: ageMs == null || ageMs > WATCHDOG_SUCCESS_STALE_MS }
+        if (watchdog.stale) bad.push('automation-health')
+      } catch (e) {
+        watchdog = { present: true, file: WATCHDOG_STATE_FILE, error: redact(e.message).slice(0, 120), stale: true }
+        bad.push('automation-health')
+      }
+    }
+    return { available: true, units, bad, findings, watchdog }
+  } catch (e) {
+    return { available: false, reason: redact(e.message).slice(0, 160) }
+  }
+}
+
 /** 去掉探测行（上次运行若在"还原"前崩溃，会留下它；幂等复用必须能自愈）。 */
 const stripProbe = (body) => String(body ?? '').replace(/^<!-- dsh-doctor:probe nonce=[0-9a-z]+ -->\n?/gm, '')
 const stripMarkers = (body) => stripProbe(String(body ?? '').replace(/\r\n/g, '\n')).trim()
@@ -253,12 +311,12 @@ const width = (s) => [...String(s)].reduce((n, ch) => n + (isWide(ch) ? 2 : 1), 
 const padEndW = (s, n) => s + ' '.repeat(Math.max(0, n - width(s)))
 const SYM = {
   ok: '✓', fail: '✗', skip: '⊘', dry: '⊘', pending: '·',
-  warn: '!', urgent: '!', critical: '✗', expired: '✗', unknown: '·',
+  warn: '!', urgent: '!', critical: '✗', expired: '✗', unknown: '·', bad: '!',
 }
 const VERDICT = {
   ok: '可用', fail: '不可用', skip: '未探测', dry: '未探测（dry-run）', pending: '未执行',
   warn: '提醒（≤14 天）', urgent: '尽快轮换（≤7 天）', critical: '立即轮换（≤1 天）',
-  expired: '已过期', unknown: '未知（未录入）',
+  expired: '已过期', unknown: '未知（未录入）', bad: '异常（不阻断退出码）',
 }
 
 function printMatrix(rows) {
@@ -569,6 +627,21 @@ function doctor() {
     }
   }
 
+  // ⑥′ 本机 timer 快照（best-effort；required=false ⇒ 不进退出码）。它随 ⑦ 一起写进 canary 正文，
+  //     供云端 --heartbeat-check 的 AND 判据兜底“timer 停摆 / watchdog 自己死了”。
+  const timersRow = row('timers', '本机 timer 新鲜度（watchdog 快照）', false)
+  const timersProbe = probeTimers()
+  if (!timersProbe.available) {
+    mark(timersRow, 'skip', '未探测：' + timersProbe.reason + ' —— 不写 timers-* 字段（云端在 ' + TIMERS_GRACE + ' 前按旧逻辑 + 警告，之后缺失即 fail-loud）')
+  } else if (timersProbe.bad.length) {
+    mark(timersRow, 'bad', timersProbe.bad.length + ' 项异常：' + timersProbe.bad.join('、') + '（**不阻断本脚本退出码**；云端 --heartbeat-check 的 AND 判据会报警）')
+  } else {
+    const wd = timersProbe.watchdog.present
+      ? '；watchdog lastSuccessAt=' + timersProbe.watchdog.lastSuccessAt
+      : '；watchdog 状态文件不存在（未安装/从未成功，不计入异常）'
+    mark(timersRow, 'ok', timersProbe.units.length + ' 个 unit 全部新鲜' + wd)
+  }
+
   // ⑦ 提交心跳：**只有前面所有必需能力（读/建/改/评论/label/关闭）都通过之后**，才把 last-ok 写进
   //    canary 正文。为什么必须放在末尾：last-ok 是云端唯一的新鲜度判据；任何一步失败都绝不能让它前进，
   //    否则失败运行会伪造"心跳新鲜"，反向心跳（"没消息=坏消息"）就永远不报警了。
@@ -589,7 +662,15 @@ function doctor() {
     } else {
       const before = stripProbe(String(v.data.body ?? ''))
       const prevLastOk = getField(before, 'last-ok')
-      const targetBody = setField(before, 'last-ok', NOW_ISO)
+      let targetBody = setField(before, 'last-ok', NOW_ISO)
+      // timers 快照与 last-ok 在**同一次**正文写入里提交（PR2）：
+      //  - last-ok 语义不变（仍只代表“全部必需能力通过”）；timers-* 是**独立**判据，绝不替代它。
+      //  - 探测不可用 ⇒ 不写 timers-*（云端兼容期按旧逻辑 + 警告；过了兼容截止日即 fail-loud）。
+      if (timersProbe.available) {
+        targetBody = setField(targetBody, 'timers-at', NOW_ISO)
+        targetBody = setField(targetBody, 'timers-bad', timersProbe.bad.join(','))
+        targetBody = setFieldLines(targetBody, 'timers', timersProbe.units.map((u) => u.unit + ':' + u.lastTriggerAt))
+      }
       const dir = mkdtempSync(join(tmpdir(), 'dsh-doctor-'))
       const fCommit = join(dir, 'last-ok.md')
       const fRollback = join(dir, 'last-ok-rollback.md')
@@ -813,6 +894,12 @@ function heartbeatCheck() {
   const valid = parsed && !Number.isNaN(parsed.getTime())
   const ageHours = valid ? (NOW.getTime() - parsed.getTime()) / 3_600_000 : null
   const fresh = valid && ageHours >= -0.1 && ageHours <= GRACE_HOURS
+  // PR2 AND 判据：last-ok 陈旧 **或** timers 快照说坏/快照太旧 ⇒ 报警。
+  // 判据只相对 timers-at 计算（云端 now 与快照可能差 4–10h，见 plan §4）；只有“快照本身年龄”相对 now。
+  const timerSnapshot = parseTimerSnapshot(body)
+  const timerEval = evaluateTimerSnapshot({ snapshot: timerSnapshot, nowMs: NOW.getTime() })
+  const andProblems = timerEval.problems
+  const alarm = !fresh || andProblems.length > 0
   console.log('')
   if (!src) {
     console.log('  心跳字段：正文里既没有 last-ok 也没有 bootstrap-at —— 无法判定（按陈旧处理，fail-loud）。')
@@ -823,25 +910,38 @@ function heartbeatCheck() {
     console.log(`  心跳字段：${src}=${parsed.toISOString()}（${label}；距今 ${ageHours.toFixed(2)}h，阈值 ${GRACE_HOURS}h）`)
   }
 
-  if (fresh) {
-    console.log(`\n结论：静默 —— 心跳新鲜（${ageHours.toFixed(2)}h ≤ ${GRACE_HOURS}h），不评论、不加 label。`)
-    emitJSON({ mode: 'heartbeat-check', at: NOW_ISO, repo: REPO, canary: { number: canaryNo, created }, field: src, value: parsed.toISOString(), ageHours, graceHours: GRACE_HOURS, verdict: 'fresh', actions, exitCode: 0 })
-    appendStepSummary(`## 反向心跳：静默（新鲜）\n\n- canary: ${canaryNo ? `#${canaryNo}` : '刚创建'}\n- ${src}: \`${parsed.toISOString()}\`（距今 ${ageHours.toFixed(2)}h ≤ ${GRACE_HOURS}h）`)
+  if (timerSnapshot.present) {
+    console.log(`  timers 快照：timers-at=${timerSnapshot.at}；timers-bad=${(timerSnapshot.bad ?? []).join(',') || '（空）'}${timerSnapshot.units.length ? `；timers= 共 ${timerSnapshot.units.length} 行` : ''}`)
+  }
+  for (const note of timerEval.notes) console.log(`  ⚠️ ${note}`)
+
+  if (!alarm) {
+    console.log(`\n结论：静默 —— 心跳新鲜（${ageHours.toFixed(2)}h ≤ ${GRACE_HOURS}h），且 timers 快照无异常；不评论、不加 label。`)
+    emitJSON({ mode: 'heartbeat-check', at: NOW_ISO, repo: REPO, canary: { number: canaryNo, created }, field: src, value: parsed.toISOString(), ageHours, graceHours: GRACE_HOURS, timerSnapshot: { present: timerSnapshot.present, at: timerSnapshot.at, bad: timerSnapshot.bad, units: timerSnapshot.units }, andProblems: [], andNotes: timerEval.notes, verdict: 'fresh', actions, exitCode: 0 })
+    appendStepSummary(`## 反向心跳：静默（新鲜）\n\n- canary: ${canaryNo ? `#${canaryNo}` : '刚创建'}\n- ${src}: \`${parsed.toISOString()}\`（距今 ${ageHours.toFixed(2)}h ≤ ${GRACE_HOURS}h）\n- timers: timers-at=${timerSnapshot.at ?? '缺失'}；timers-bad=${(timerSnapshot.bad ?? []).join(',') || '（空）'}`)
     process.exit(0)
   }
 
-  // 陈旧 ⇒ 报警：评论 @owner（会通知）+ priority:high（triage），并且 exit 3（"已报警"不是"job 坏了"）。
-  const reason = !src
-    ? '正文里既没有 last-ok 也没有 bootstrap-at'
-    : !valid
-      ? `${src} 不是合法时间（${String(raw).slice(0, 40)}）`
-      : ageHours < 0
-        ? `${src} 在未来（${parsed.toISOString()}，时钟可疑）`
-        : `${src} 距今 ${ageHours.toFixed(1)}h > ${GRACE_HOURS}h`
-  console.log(`\n判定：**心跳陈旧** —— ${reason}`)
+  // 报警：评论 @owner（会通知）+ priority:high（triage），并且 exit 3（"已报警"不是"job 坏了"）。
+  // 原因分两段写：last-ok 侧（旧逻辑）+ AND 侧（timers 快照），一眼看出是哪一层出问题。
+  const reasons = []
+  if (!fresh) {
+    reasons.push(!src
+      ? '正文里既没有 last-ok 也没有 bootstrap-at'
+      : !valid
+        ? `${src} 不是合法时间（${String(raw).slice(0, 40)}）`
+        : ageHours < 0
+          ? `${src} 在未来（${parsed.toISOString()}，时钟可疑）`
+          : `${src} 距今 ${ageHours.toFixed(1)}h > ${GRACE_HOURS}h`)
+  }
+  reasons.push(...andProblems)
+  const reason = reasons.join('；')
+  // AND 侧的报警与 last-ok 去重语义无关：last-ok 每天前进，不能让 timers-bad 被“心跳新鲜”吃掉。
+  const timersAlarm = fresh && andProblems.length > 0
+  console.log(`\n判定：**${fresh ? 'timers 快照异常（AND 判据）' : '心跳陈旧'}** —— ${reason}`)
   if (DRY) {
     console.log('[dry-run] 会：① 在 canary 评论 @' + OWNER + '；② 加 label ' + PRIORITY_LABEL + '；③ exit 3。未执行任何写操作。')
-    emitJSON({ mode: 'heartbeat-check', at: NOW_ISO, repo: REPO, canary: { number: canaryNo, created }, field: src, ageHours, graceHours: GRACE_HOURS, verdict: 'stale', reason, dryRun: true, actions, exitCode: 0 })
+    emitJSON({ mode: 'heartbeat-check', at: NOW_ISO, repo: REPO, canary: { number: canaryNo, created }, field: src, ageHours, graceHours: GRACE_HOURS, timerSnapshot: { present: timerSnapshot.present, at: timerSnapshot.at, bad: timerSnapshot.bad, units: timerSnapshot.units }, andProblems, andNotes: timerEval.notes, verdict: 'stale', reason, dryRun: true, actions, exitCode: 0 })
     process.exit(0)
   }
 
@@ -860,7 +960,7 @@ function heartbeatCheck() {
       // ② 或者距上一条报警不到 repeat-hours（"从未成功过"也必须重复提醒）。
       alreadyAlarmed = Boolean(
         lastAlarmAt && sinceLastAlarmH != null && sinceLastAlarmH >= 0
-        && (valid && src === 'last-ok' ? lastAlarmAt > parsed.getTime() : true)
+        && (timersAlarm ? true : (valid && src === 'last-ok' ? lastAlarmAt > parsed.getTime() : true))
         && sinceLastAlarmH < REPEAT_HOURS,
       )
       if (alarms.length) console.log(`  既有报警评论 ${alarms.length} 条（最近一条 ${sinceLastAlarmH?.toFixed(1)}h 前，重复阈值 ${REPEAT_HOURS}h）。`)
@@ -881,6 +981,7 @@ function heartbeatCheck() {
       `，超过阈值 ${GRACE_HOURS}h（判据：canary 正文 \`${src ?? 'last-ok'}\`）。`,
       '',
       `- 原因：${reason}`,
+      `- timers 快照判据（AND）：${andProblems.length ? andProblems.join('；') : '无异常（快照新鲜且 timers-bad 为空）'}`,
       `- 含义：本机自动化（dsh-watch / dsh-doctor / timer）可能没在跑、机器关机、timer 被 disable，或持证凭据写不了 issue。`,
       `- 修复：在跑自动化的机器上执行 \`node scripts/dsh-doctor.mjs\`；若报 Issues 写权限不足，给 PAT 勾 **Issues: Read and write**。`,
       `- 这条评论由 \`dsh-heartbeat-check.yml\` 生成；同一段停更期只发一次（label 每次确保）。`,
@@ -900,16 +1001,17 @@ function heartbeatCheck() {
   const exitCode = delivered ? 3 : 1
   console.log('')
   if (exitCode === 3) {
-    console.log('结论：**已报警**（心跳陈旧）。exit 3 = "报警"，不是 "job 坏了"；心跳恢复后下一次运行自动转静默。')
+    console.log(`结论：**已报警**（${fresh ? 'timers 快照异常（AND 判据）' : '心跳陈旧'}）。exit 3 = "报警"，不是 "job 坏了"；恢复后下一次运行自动转静默。`)
   } else {
     console.log('结论：报警未能送达（评论与 label 都失败）。exit 1 = 检查器坏了，需要人看 Actions 日志。')
   }
-  emitJSON({ mode: 'heartbeat-check', at: NOW_ISO, repo: REPO, canary: { number: canaryNo, created }, field: src, value: valid ? parsed.toISOString() : null, ageHours, graceHours: GRACE_HOURS, repeatHours: REPEAT_HOURS, verdict: 'stale', reason, actions, exitCode })
+  emitJSON({ mode: 'heartbeat-check', at: NOW_ISO, repo: REPO, canary: { number: canaryNo, created }, field: src, value: valid ? parsed.toISOString() : null, ageHours, graceHours: GRACE_HOURS, repeatHours: REPEAT_HOURS, timerSnapshot: { present: timerSnapshot.present, at: timerSnapshot.at, bad: timerSnapshot.bad, units: timerSnapshot.units }, andProblems, andNotes: timerEval.notes, verdict: 'stale', reason, actions, exitCode })
   appendStepSummary([
     '## 反向心跳：**报警（陈旧）**',
     '',
     `- canary: ${canaryNo ? `#${canaryNo}` : '无'}`,
     `- 判据: \`${src ?? '无字段'}\`${valid ? ` = \`${parsed.toISOString()}\`（距今 ${ageHours.toFixed(1)}h > ${GRACE_HOURS}h）` : '（缺失/非法）'}`,
+    `- timers 快照（AND）: timers-at=${timerSnapshot.at ?? '缺失'}；timers-bad=${(timerSnapshot.bad ?? []).join(',') || '（空）'}；问题=${andProblems.join('；') || '无'}`,
     `- 评论: ${actions.comment}；label: ${actions.label}`,
     `- 退出码 3 = 已报警（不是 job 坏了）`,
   ].join('\n'))
@@ -1042,6 +1144,33 @@ function selfTest() {
   const BIN = join(TMP, 'gh')
   writeFileSync(BIN, STUB_SOURCE)
   chmodSync(BIN, 0o755)
+  // timers 探测的两个桩（PR2）：systemctl 只返回形状正确的 Key=Value；busctl 返回相对 STUB_NOW 的微秒。
+  // 为什么用 busctl 桩：不同 CI 机器的 TZ 不同，微秒 epoch 没有时区歧义；pretty/CST 路径由
+  // scripts/test-dsh-automation-health.mjs 的端到端夹具覆盖（那里 TZ 钉成 Asia/Shanghai）。
+  const SYSTEMCTL_STUB_FILE = join(TMP, 'systemctl')
+  writeFileSync(SYSTEMCTL_STUB_FILE, [
+    '#!/usr/bin/env node',
+    'const argv = process.argv.slice(2)',
+    'const unit = argv[2]',
+    'const isService = unit.endsWith(".service")',
+    'const lines = isService',
+    '  ? ["LoadState=loaded", "ActiveState=inactive", "Result=success", "ExecMainStatus=0", "ActiveEnterTimestamp="]',
+    '  : ["LastTriggerUSec=", "Unit=" + unit.replace(".timer", ".service"), "Result=success", "Id=" + unit, "ActiveState=active", "LoadState=loaded", "ActiveEnterTimestamp="]',
+    'process.stdout.write(lines.join("\\n") + "\\n")',
+    '',
+  ].join('\n'))
+  chmodSync(SYSTEMCTL_STUB_FILE, 0o755)
+  const BUSCTL_STUB_FILE = join(TMP, 'busctl')
+  writeFileSync(BUSCTL_STUB_FILE, [
+    '#!/usr/bin/env node',
+    'const path = process.argv.slice(2)[3] || ""',
+    'const at = Date.parse(process.env.STUB_NOW || "")',
+    'const minutes = Number(process.env.STUB_DOCTOR_TRIGGER_MINUTES || "5")',
+    'if (!Number.isFinite(at) || !path.includes("_2etimer")) { process.stdout.write("t 0\\n"); process.exit(0) }',
+    'process.stdout.write("t " + (at - minutes * 60000) * 1000 + "\\n")',
+    '',
+  ].join('\n'))
+  chmodSync(BUSCTL_STUB_FILE, 0o755)
   const HOME = join(TMP, 'home')
   mkdirSync(HOME, { recursive: true })
   const HB = join(HOME, '.dsh/heartbeat.json')
@@ -1066,16 +1195,23 @@ function selfTest() {
     const t = new Date(args[i + 1])
     return Number.isNaN(t.getTime()) ? '' : t.toISOString()
   }
-  const run = (args, extraEnv = {}) => {
-    const r = execFileSync(process.execPath, [SELF, ...args], {
+  const WDS = join(HOME, 'watchdog-state.json')
+  const run = (args, extraEnv = {}, selfPath = SELF) => {
+    const fullArgs = args.includes('--watchdog-state-file') ? args : [...args, '--watchdog-state-file', WDS]
+    const r = execFileSync(process.execPath, [selfPath, ...fullArgs], {
       encoding: 'utf8',
-      env: { ...process.env, GH_BIN: BIN, STUB_STATE: statePath, STUB_NOW: stubNowOf(args), HOME, GH_TOKEN: '', GITHUB_TOKEN: '', DSH_TOKEN_META: join(HOME, 'token.meta.json'), ...extraEnv },
+      env: {
+        ...process.env, GH_BIN: BIN, STUB_STATE: statePath, STUB_NOW: stubNowOf(args), HOME,
+        GH_TOKEN: '', GITHUB_TOKEN: '', DSH_TOKEN_META: join(HOME, 'token.meta.json'),
+        SYSTEMCTL_BIN: SYSTEMCTL_STUB_FILE, BUSCTL_BIN: BUSCTL_STUB_FILE,
+        ...extraEnv,
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     return { status: 0, out: String(r ?? '') }
   }
-  const runStatus = (args, extraEnv = {}) => {
-    try { const r = run(args, extraEnv); return { status: 0, out: r.out } } catch (e) { return { status: e.status ?? 1, out: `${e.stdout ?? ''}${e.stderr ?? ''}` } }
+  const runStatus = (args, extraEnv = {}, selfPath = SELF) => {
+    try { const r = run(args, extraEnv, selfPath); return { status: 0, out: r.out } } catch (e) { return { status: e.status ?? 1, out: `${e.stdout ?? ''}${e.stderr ?? ''}` } }
   }
   const writeCalls = (calls) => calls.filter(({ argv: a }) => {
     if (a[0] === 'label') return true
@@ -1280,6 +1416,91 @@ function selfTest() {
   check('正常 ⇒ 那一行 ✓ + 剩余天数', /✓ PAT 过期（本地 token\.meta）\s+—— 2027-04-01（剩余 159 天）/.test(t4.out), rowLine(t4.out, 'PAT 过期'))
   eq('正常 ⇒ exit 0', 0, t4.status)
 
+  console.log('\n[8] timers 快照：doctor 在最终正文里同时写 timers-at/timers-bad/timers（不阻断退出码）')
+  writeState(seed())
+  if (existsSync(WDS)) rmSync(WDS, { force: true })
+  const r8 = runStatus(['--repo', 'o/r', '--heartbeat-file', join(HOME, 'hb8.json'), '--now', fixNow])
+  eq('[8] timers 可用时仍 exit 0（timers 行不参与退出码）', 0, r8.status)
+  check('[8] 矩阵有 timers 行且是 ✓', /✓ 本机 timer 新鲜度/.test(r8.out), rowLine(r8.out, 'timer 新鲜度'))
+  s = readState()
+  const body8 = String(s.issues[0].body)
+  check('[8] 正文写入 timers-at=本次 now', body8.split('\n').includes('timers-at=' + pinnedIso), body8.split('\n').filter((l) => l.startsWith('timers')).join(' | '))
+  check('[8] 正文 timers-bad 为空', body8.split('\n').includes('timers-bad='), '')
+  const timerLines8 = body8.split('\n').filter((l) => l.startsWith('timers='))
+  check('[8] timers= 每 unit 一行（4 行）', timerLines8.length === 4, timerLines8.join(' | '))
+  check('[8] timers= 是 unit:ISO 且时间 = now-5min', timerLines8.includes('timers=dsh-watch.timer:' + new Date(Date.parse(fixNow) - 5 * 60000).toISOString()), timerLines8.join(' | '))
+  check('[8] last-ok 仍然写入（语义不变）', body8.split('\n').includes('last-ok=' + pinnedIso), '')
+
+  console.log('\n[8b] timers 异常：doctor 仍 exit 0，但正文 timers-bad 非空（让云端 AND 报警）')
+  writeState(seed())
+  const r8b = runStatus(['--repo', 'o/r', '--heartbeat-file', join(HOME, 'hb8b.json'), '--now', fixNow], { STUB_DOCTOR_TRIGGER_MINUTES: '60' })
+  eq('[8b] exit 0（timers-bad 不阻断 doctor 的凭据判据）', 0, r8b.status)
+  check('[8b] 矩阵 timers 行是 !（bad）', /! 本机 timer 新鲜度/.test(r8b.out), rowLine(r8b.out, 'timer 新鲜度'))
+  s = readState()
+  const badLine8b = String(s.issues[0].body).split('\n').find((l) => l.startsWith('timers-bad=')) || ''
+  check('[8b] 正文 timers-bad 含 dsh-watch.timer', badLine8b.includes('dsh-watch.timer'), badLine8b)
+
+  console.log('\n[8c] watchdog 状态文件存在且 lastSuccessAt 陈旧 ⇒ timers-bad 加 automation-health')
+  writeState(seed())
+  writeFileSync(WDS, JSON.stringify({ lastSuccessAt: new Date(Date.parse(fixNow) - 2 * 3600 * 1000).toISOString() }))
+  const r8c = runStatus(['--repo', 'o/r', '--heartbeat-file', join(HOME, 'hb8c.json'), '--now', fixNow])
+  eq('[8c] exit 0', 0, r8c.status)
+  s = readState()
+  const badLine8c = String(s.issues[0].body).split('\n').find((l) => l.startsWith('timers-bad=')) || ''
+  check('[8c] timers-bad 含 automation-health', badLine8c.includes('automation-health'), badLine8c)
+  rmSync(WDS, { force: true })
+
+  console.log('\n[9] --heartbeat-check AND：last-ok 新鲜但 timers-bad 非空 / 快照陈旧 / unit 陈旧 ⇒ 必须报警')
+  const hbFreshIso = new Date(Date.parse(fixNow) - 5 * 60 * 1000).toISOString()
+  const hbStaleIso = new Date(Date.parse(fixNow) - 48 * 3600 * 1000).toISOString()
+  const uFresh = 'timers=dsh-watch.timer:' + new Date(Date.parse(fixNow) - 2 * 60 * 1000).toISOString()
+  const uOld = 'timers=dsh-watch.timer:' + new Date(Date.parse(fixNow) - 40 * 60 * 1000).toISOString()
+  const hbBody = (extra) => 'dsh-doctor canary\n\nlast-ok=' + hbFreshIso + '\nbootstrap-at=' + hbStaleIso + '\n' + extra
+  const seedCanary = (body) => writeState(seed({ issues: [{ number: 7, title: CANARY_TITLE, body, state: 'OPEN', labels: [], comments: [], createdAt: hbStaleIso }] }))
+  seedCanary(hbBody('timers-at=' + pinnedIso + '\ntimers-bad=dsh-watch.timer\n' + uFresh + '\n'))
+  const h9a = runStatus(['--heartbeat-check', '--repo', 'o/r', '--now', fixNow])
+  eq('[9a] last-ok 新鲜但 timers-bad 非空 ⇒ exit 3', 3, h9a.status)
+  check('[9a] 判定原因是 timers-bad', /timers-bad 非空/.test(h9a.out), h9a.out.split('\n').filter((l) => l.includes('判定')).join(' | '))
+  check('[9a] 报警评论写了 timers 判据', String((readState().issues[0].comments || [])[0]?.body || '').includes('timers 快照判据'), '')
+
+  seedCanary(hbBody('timers-at=' + new Date(Date.parse(fixNow) - 31 * 3600 * 1000).toISOString() + '\ntimers-bad=\n'))
+  const h9b = runStatus(['--heartbeat-check', '--repo', 'o/r', '--now', fixNow])
+  eq('[9b] 快照本身 >30h ⇒ exit 3', 3, h9b.status)
+  check('[9b] 判定原因含 timers-at', /timers-at 距今/.test(h9b.out), h9b.out.split('\n').filter((l) => l.includes('判定')).join(' | '))
+
+  seedCanary(hbBody('timers-at=' + pinnedIso + '\ntimers-bad=\n' + uOld + '\n'))
+  const h9c = runStatus(['--heartbeat-check', '--repo', 'o/r', '--now', fixNow])
+  eq('[9c] unit 相对快照 40min 陈旧 ⇒ exit 3（即使 timers-bad 为空）', 3, h9c.status)
+  check('[9c] 判定原因点名该 unit', /timers=dsh-watch\.timer/.test(h9c.out), h9c.out.split('\n').filter((l) => l.includes('判定')).join(' | '))
+
+  seedCanary(hbBody('timers-at=' + pinnedIso + '\ntimers-bad=\n' + uFresh + '\n'))
+  const h9d = runStatus(['--heartbeat-check', '--repo', 'o/r', '--now', fixNow])
+  eq('[9d] 全部新鲜 ⇒ exit 0（AND 不误报）', 0, h9d.status)
+  eq('[9d] 不评论', 0, (readState().issues[0].comments || []).length)
+
+  seedCanary('dsh-doctor canary\n\nlast-ok=' + hbFreshIso + '\nbootstrap-at=' + hbStaleIso + '\n')
+  const h9e = runStatus(['--heartbeat-check', '--repo', 'o/r', '--now', fixNow])
+  eq('[9e] 老正文没有 timers-* + last-ok 新鲜 ⇒ exit 0（兼容期旧逻辑）', 0, h9e.status)
+  check('[9e] 输出显式警告字段缺失与兼容截止', /兼容截止 2027-01-31/.test(h9e.out), h9e.out.split('\n').filter((l) => l.includes('兼容')).join(' | '))
+
+  // [9f] 变异对照：去掉 AND ⇒ [9a] 的夹具必须不再报警（证明 [9a] 不是恒真断言）。
+  const andAnchor = 'const alarm = !fresh || and' + 'Problems.length > 0'
+  const docSrc = readFileSync(SELF, 'utf8')
+  const andHits = docSrc.split(andAnchor).length - 1
+  check('[9f] AND 注入点唯一', andHits === 1, '命中 ' + andHits + ' 次（应为 1）')
+  if (andHits === 1) {
+    // 变异副本必须放在 <dir>/scripts/ 下（doctor 用相对路径 import ./lib/*.mjs，直接放 TMP 会 ERR_MODULE_NOT_FOUND）。
+    const mutantRoot = join(TMP, 'mutant')
+    mkdirSync(join(mutantRoot, 'scripts'), { recursive: true })
+    try { symlinkSync(join(ROOT, 'scripts', 'lib'), join(mutantRoot, 'scripts', 'lib'), 'dir') } catch { /* 已存在 */ }
+    try { symlinkSync(join(ROOT, 'scripts', 'dsh-automation-health.mjs'), join(mutantRoot, 'scripts', 'dsh-automation-health.mjs')) } catch { /* 已存在 */ }
+    const mutant = join(mutantRoot, 'scripts', 'dsh-doctor.mjs')
+    writeFileSync(mutant, docSrc.replace(andAnchor, 'const alarm = !fresh'))
+    seedCanary(hbBody('timers-at=' + pinnedIso + '\ntimers-bad=dsh-watch.timer\n' + uFresh + '\n'))
+    const h9f = runStatus(['--heartbeat-check', '--repo', 'o/r', '--now', fixNow], {}, mutant)
+    eq('[9f] 去掉 AND 后同一夹具不再报警（[9a] 必然变红）', 0, h9f.status)
+  }
+
   const total = nPass + failures.length
   console.log(`\n自测结果：${nPass}/${total} 通过，${failures.length} 失败`)
   if (failures.length) {
@@ -1294,7 +1515,7 @@ function selfTest() {
 // ── 入口 ────────────────────────────────────────────────────────────────────
 const KNOWN_FLAGS = new Set([
   '--dry-run', '--heartbeat-check', '--self-test', '--json', '--repo', '--now', '--assignee',
-  '--grace-hours', '--repeat-hours', '--heartbeat-file', '--token-meta', '--timeout', '--help', '-h',
+  '--grace-hours', '--repeat-hours', '--heartbeat-file', '--watchdog-state-file', '--token-meta', '--timeout', '--help', '-h',
   '--strict-tree',
 ])
 const UNKNOWN = argv.find((a, i) => a.startsWith('--') && !KNOWN_FLAGS.has(a))
@@ -1305,7 +1526,7 @@ if (UNKNOWN) {
 if (has('--help') || has('-h')) {
   // 前 50 行 = 用法 + 退出码（含 --strict-tree）；窗口长度随头注释增长调整过（46 → 50），
   // 否则 --help 会停在「退出码」段中间。
-  console.log(readFileSync(SELF, 'utf8').split('\n').slice(0, 50).join('\n'))
+  console.log(readFileSync(SELF, 'utf8').split('\n').slice(0, 60).join('\n'))
   process.exit(0)
 }
 
