@@ -21,6 +21,7 @@
 | 自动化发版/告警链路防错清单（幂等 · 告警 · 定时 · 凭据 · 保留 · 退避） | [`2026-10-24-alerting-and-idempotency-patterns.md`](2026-10-24-alerting-and-idempotency-patterns.md) | 一次性调研；每条结论带官方文档/源码坐标；§7 是采用清单（11 条，S=7/M=4），§8 是不采用，§9 是 `[假设]`（不进采用清单） |
 | 上游缺陷内部记录·渲染成本（**不提交**） | [`reports/2026-10-05-upstream-web-gui-never-idles.md`](reports/2026-10-05-upstream-web-gui-never-idles.md) | 实测空闲仍 ~120 次/秒 style+layout 失效；长会话 + 大图下 GPU 可被拉满 |
 | dsh 日常升级自动化方案（目标：官方发布后 6 小时内出稳定版） | [`2026-10-17-dsh-upgrade-automation-plan.md`](2026-10-17-dsh-upgrade-automation-plan.md) | **implemented（P0/P1/P2 已落地并在 main 运行，P3 可选未做）**；§1 的基线是 2026-10-17 快照；§3.x 里**未实现**的条目已就地标注「设计稿（未实现）」并写明实际实现（SLA 定义/四批实施/probe · watch · tag 补派发 · dsh:adapt · canary 验收 · SLA 报表 · 预装同步）| 
+| release-please 无 push 路径 E2E（tag 补派发验收） | [`e2e-tag-dispatch.md`](e2e-tag-dispatch.md) | 常驻 main 的 dispatch-only fixture workflow + 本地编排器（dry-run/self-test/finally 清理）+ 契约门禁；含前置、判定、失败处置与不可清理残留 |
 | 自动适配的 AI 值班（脚本修不了 → agent 诊断请求） | [`2026-11-28-autopilot-agent-escalation.md`](2026-11-28-autopilot-agent-escalation.md) | 触发阈值/24h 冷却、请求字段、`autopilot-escalation.mjs list|show|finish` 协议、值班会话（每 2h、单会话）、边界（只开 PR 不合并） |
 | 上游缺陷内部记录（**不提交**，2026-10-05 决定） | [`reports/2026-10-05-upstream-403-misclassified-as-auth.md`](reports/2026-10-05-upstream-403-misclassified-as-auth.md) | 403+`server_error` 被归类 AUTH 且不在可重试白名单（GUI 报「API 密钥无效」）；**决定不提交，作为内部记录** |
 | 决策理由（为什么这么做、放弃了什么） | [`../.agents/notes/implemented/**`](../.agents/notes/implemented) | 每次非平凡改动一篇；按 class 分目录 |
