@@ -42,7 +42,7 @@
 > `cp scripts/git-hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`
 > 为什么需要它：2026-09-27 与 2026-10-04 两次误直推 `main`（第二次发生在纪律写进技能之后）——靠自觉不够。
 
-npm test                          # 全量 41 套（39 条 node + 1 条 `npm run` + 1 条 `[ -f … ]` 条件式；行为 + 契约 + 副本一致性 +
+npm test                          # 全量 42 套（40 条 node + 1 条 `npm run` + 1 条 `[ -f … ]` 条件式；行为 + 契约 + 副本一致性 +
                                   #   清单/补丁目标门禁 + 升级标记 + 自动化链路门禁自证 + gh 凭据纪律）
 
 `scripts/test-silent-failures.mjs` 是**静默失效审计**：它扫描"销毁/写入类操作的结果被忽略"的站点（Rust `let _ = std::fs::remove|copy|write|rename|create_dir*`、`.ok()` 吞错、JS 空 catch），每个站点必须在本行或上一行带 `// fail-open-ok: <理由>`。它**先跑 4 个变异夹具自检再跑审计**（自检不过即失败），也可单独跑 `npm run audit:self-test` —— 恒真的门禁不算门禁。
@@ -52,7 +52,7 @@ npm test                          # 全量 41 套（39 条 node + 1 条 `npm run
 
 **依赖面（2026-10-17 起是机制，不靠谁想起来）**：仓库已开启 Dependabot **漏洞告警** + **自动安全修复**（核验：`gh api -i /repos/<owner>/<repo>/vulnerability-alerts` 返回 204、`/automated-security-fixes` 返回 200；开启命令是同路径的 `-X PUT`），告警出现在仓库 Security 页、修复以 PR 自动开出。本地自查用 `npm audit --omit=dev`（当前 0 漏洞）。**为什么不把 `npm audit` 塞进 CI 必过**：它依赖 registry 网络，上游发一条与我们无关的 advisory 就会红掉整条 PR —— 门禁的信噪比比覆盖率更重要。
 
-**门禁可信度对照（`scripts/test-controls.mjs`，链上第 33 套，2026-12-02 扩到 11 条）**：光有断言不算门禁 —— 必须证明"注入真实缺陷它会红、还原它会绿"。当前 11 条：资源副本篡改／版本号篡改／manager 空 catch／tree-guard 忽略未提交改动／版本比较把正式版判成与同号预发布相等／logrotate 残留检查被关掉，分别要求 copy-consistency、manifest、silent-failures、tree-guard、version-compare-parity、install-logrotate 变红。**约定**：新增或修改一个"守行为"的门禁，就同时给它加一条注入对照；确实不能加（例如纯静态文档门禁），在 PR 里写明理由 —— 否则没人知道这个门禁能不能失败。
+**门禁可信度对照（`scripts/test-controls.mjs`，链上第 34 套，2026-12-02 扩到 12 条）**：光有断言不算门禁 —— 必须证明"注入真实缺陷它会红、还原它会绿"。当前 12 条：资源副本篡改／版本号篡改／manager 空 catch／tree-guard 忽略未提交改动／版本比较把正式版判成与同号预发布相等／logrotate 残留检查被关掉，分别要求 copy-consistency、manifest、silent-failures、tree-guard、version-compare-parity、install-logrotate 变红。**约定**：新增或修改一个"守行为"的门禁，就同时给它加一条注入对照；确实不能加（例如纯静态文档门禁），在 PR 里写明理由 —— 否则没人知道这个门禁能不能失败。
 
 `scripts/test-chrome-bootstrap.mjs`（链上紧随 `test-shell-chrome`）是**壳注入脚本"真实初始化路径"的纯 Node
 门禁**：`test-shell-chrome.mjs` 设了 `__DSH_CHROME_TEST__` ⇒ chrome 在 TEST_HOOK 处提前 return ⇒ 它后面那段
