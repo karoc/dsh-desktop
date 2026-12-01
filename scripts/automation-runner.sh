@@ -13,28 +13,71 @@
 #
 # 语义：
 #   * fetch 节流 300s（多个 10 分钟心跳共享一次 fetch）；节流窗口内只做本地 reset，仍与已知 origin/main 一致；
-#   * fetch / reset 失败 **不上报失败**，只告警并沿用当前 checkout —— 自动化不能因为一次网络抖动停摆；
-#     沿用旧代码这件事会写进日志，脚本自身的 tree-guard 也会独立告警（双保险）；
+#   * fetch **传输类失败有界重试**（2026-12-02）：默认 3 次、2/5/10s 退避、单次 120s 超时（与
+#     scripts/lib/transport-retry.mjs 的 FETCH_RETRY 同口径）；**只有 fetch 真正成功才写** `.automation-fetch-at`，
+#     最终失败会明确告警并沿用旧 checkout（下一个节流窗口会再试）—— 自动化不能因为一次网络抖动停摆，
+#     但也绝不能把「没 fetch 到」记成「已 fetch 到」；
+#   * reset 失败 **不上报失败**，只告警并沿用当前 checkout；沿用旧代码这件事会写进日志，
+#     脚本自身的 tree-guard 也会独立告警（双保险）；
 #   * checkout 不存在 ⇒ exit 3（拒绝在未知目录跑自动化）；
 #   * 代理发现交给 run-with-proxy.sh（本机 ~/.dsh/bin/，可用 DSH_RUN_WITH_PROXY 覆盖；不存在就直接 exec）。
+#   * 测试注入：DSH_AUTOMATION_FETCH_ATTEMPTS / DSH_AUTOMATION_FETCH_BACKOFFS（秒，空格分隔）
+#     / DSH_AUTOMATION_FETCH_TIMEOUT（秒）—— 只给门禁用，正常环境不要设。
 set -uo pipefail
 DIR="${DSH_AUTOMATION_DIR:-$HOME/dsh-automation}"
 THROTTLE="${DSH_AUTOMATION_FETCH_THROTTLE:-300}"
 STAMP="$DIR/.automation-fetch-at"
 PROXY="$HOME/.dsh/bin/run-with-proxy.sh"
+FETCH_ATTEMPTS="${DSH_AUTOMATION_FETCH_ATTEMPTS:-3}"
+FETCH_BACKOFFS="${DSH_AUTOMATION_FETCH_BACKOFFS:-2 5 10}"
+FETCH_TIMEOUT="${DSH_AUTOMATION_FETCH_TIMEOUT:-120}"
+TIMEOUT_BIN="$(command -v timeout 2>/dev/null || true)"
 [ -n "${DSH_RUN_WITH_PROXY:-}" ] && PROXY="$DSH_RUN_WITH_PROXY"
 if [ ! -d "$DIR/.git" ]; then
   echo "[automation] $DIR 不存在或不是 git 仓库 —— 拒绝在未知目录跑自动化（先按注释里的 clone 一次）" >&2
   exit 3
 fi
+if [ -z "$TIMEOUT_BIN" ]; then
+  echo "[automation] 没有 timeout 命令 —— git fetch 不设单次超时（每次 ${FETCH_TIMEOUT}s 的有界性失效）" >&2
+fi
+# 第 n 次重试前的等待秒数（超过列表长度取最后一个；缺省 5s）。
+backoff_at() {
+  local want="$1" i=1 d=5
+  for d in $FETCH_BACKOFFS; do
+    if [ "$i" -ge "$want" ]; then printf "%s" "$d"; return 0; fi
+    i=$((i + 1))
+  done
+  printf "%s" "$d"
+}
+run_fetch() {
+  if [ -n "$TIMEOUT_BIN" ]; then
+    "$TIMEOUT_BIN" "$FETCH_TIMEOUT" git -C "$DIR" fetch -q --no-tags origin main 2>/dev/null
+  else
+    git -C "$DIR" fetch -q --no-tags origin main 2>/dev/null
+  fi
+}
 now=$(date +%s)
 last=$(cat "$STAMP" 2>/dev/null || echo 0)
 case "$last" in (*[!0-9]*|"") last=0 ;; esac
 if [ $((now - last)) -ge "$THROTTLE" ]; then
-  if git -C "$DIR" fetch -q --no-tags origin main 2>/dev/null; then
+  attempt=1
+  fetched=0
+  while [ "$attempt" -le "$FETCH_ATTEMPTS" ]; do
+    if run_fetch; then fetched=1; break; fi
+    if [ "$attempt" -lt "$FETCH_ATTEMPTS" ]; then
+      delay="$(backoff_at "$attempt")"
+      echo "[automation] git fetch origin main 失败（第 ${attempt}/${FETCH_ATTEMPTS} 次），${delay}s 后重试" >&2
+      sleep "$delay" 2>/dev/null || true
+    fi
+    attempt=$((attempt + 1))
+  done
+  if [ "$fetched" -eq 1 ]; then
     echo "$now" > "$STAMP" 2>/dev/null || true
+    if [ "$attempt" -gt 1 ]; then
+      echo "[automation] git fetch 在第 ${attempt}/${FETCH_ATTEMPTS} 次成功（传输抖动已恢复，推进 fetch stamp）" >&2
+    fi
   else
-    echo "[automation] git fetch origin main 失败，沿用已知的 origin/main（可能是旧代码）" >&2
+    echo "[automation] git fetch origin main 连续 ${FETCH_ATTEMPTS} 次失败 —— 沿用旧 checkout（可能是旧代码）；下一轮会再试" >&2
   fi
 fi
 if ! git -C "$DIR" reset -q --hard origin/main 2>&1; then

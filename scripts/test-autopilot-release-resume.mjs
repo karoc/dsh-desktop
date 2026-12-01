@@ -21,6 +21,13 @@
 //    11. 另一个实例**真持锁** ⇒ 本轮打印「另一实例在跑」+ exit 0、零 gh 调用（不是失败、不写）
 //    12. 子进程失败是多行 ssh 错误 ⇒ 文案含**首行**（旧实现只留末 3 行）、完整 stderr 落盘到
 //        `<state-dir>/<tool>.detail.log` 并把路径打印出来
+//   传输 / 幂等（2026-12-02）：
+//    13. git fetch 抖动 ⇒ 3 次重试后放弃，且不把版本计入失败计数（git 桩，exit 3）
+//    14. 非传输类 git 失败 ⇒ 仍计入失败计数（负向对照，证明判据没退化成「什么都不计」）
+//    15. gh 读调用 proxyconnect 两次后成功 ⇒ 第 3 次清空四个 proxy 变量直连（stub 记录每次 proxy env）
+//    16. 合并响应丢失（服务端已 MERGED，客户端只收到 proxyconnect）⇒ pr view 对账后按成功收尾，不重复 merge
+//    17. 派发响应丢失（runCount 已 +1）⇒ buildRunCount>0 视为已派发，不重复 dispatch
+//    18. 非传输错误（HTTP 404）⇒ 绝不重试（merge 只调用 1 次、零退避）
 //
 // 退出码：0 = 全部断言通过；1 = 有断言失败。
 // 只读仓库文件；所有桩、状态、日志都写在临时目录（`--keep` 保留现场）。
@@ -56,9 +63,26 @@ const argv = process.argv.slice(2)
 // 可选：本调用先同步睡 N 毫秒（并发 flock 用例要一个"持锁且正在干活"的实例）。
 // 用 Atomics.wait 同步睡眠，不依赖事件循环/定时器。
 if (scenario.sleepMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(scenario.sleepMs))
-appendFileSync(join(DIR, 'calls.log'), JSON.stringify({ argv }) + '\\n')
+// 逐调用记录 argv + 四个 proxy 变量：重试用例要断言"最后一次尝试清空了代理"。
+const PROXIES = Object.fromEntries(['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'].map((k) => [k, process.env[k] ?? null]))
+appendFileSync(join(DIR, 'calls.log'), JSON.stringify({ argv, proxies: PROXIES }) + '\\n')
 const out = (obj) => { process.stdout.write(JSON.stringify(obj) + '\\n'); process.exit(0) }
 const die = (m) => { process.stderr.write(m + '\\n'); process.exit(1) }
+// 传输失败注入：scenario.transportFail = { call: 'pr view', times: 2 }
+// ⇒ 该 argv 前缀的前 times 次调用以 proxyconnect 错误退出（模拟代理端口死掉、响应丢失）。
+const tf = scenario.transportFail
+if (tf) {
+  const key = argv.slice(0, 2).join(' ')
+  if (key === tf.call) {
+    state.counters = state.counters ?? {}
+    const n = Number(state.counters[tf.call] ?? 0)
+    if (n < Number(tf.times)) {
+      state.counters[tf.call] = n + 1
+      writeFileSync(statePath, JSON.stringify(state))
+      die('proxyconnect tcp: dial tcp 127.0.0.1:44955: connect: connection refused')
+    }
+  }
+}
 const pr = scenario.pr ?? null
 const files = (scenario.files ?? []).map((p) => ({ path: p }))
 const checks = scenario.checks ?? []
@@ -79,16 +103,26 @@ if (argv[0] === 'pr' && argv[1] === 'view') {
 }
 if (argv[0] === 'pr' && argv[1] === 'merge') {
   if (scenario.conflicting) die('gh: pull request is not mergeable')
+  // 非传输错误（404）：绝不能重试。
+  if (scenario.merge404) die('gh: Not Found (HTTP 404)')
   state.merged = true
   writeFileSync(statePath, JSON.stringify(state))
+  // 响应丢失：服务端已合并，客户端只收到 proxyconnect ⇒ autopilot 必须先 pr view 对账再决定是否重试。
+  if (scenario.mergeTransportLoss) die('proxyconnect tcp: dial tcp 127.0.0.1:44955: connect: connection refused')
   out({ merged: true })
 }
 if (argv[0] === 'release' && argv[1] === 'list') out(state.merged ? [{ tagName: scenario.tag }] : [])
 if (argv[0] === 'release' && argv[1] === 'view') out({ tagName: argv[2], assets: (scenario.assets ?? []).map((n) => ({ name: n, size: 1024, digest: 'sha256:' + 'a'.repeat(64) })) })
-if (argv[0] === 'api') out({ total_count: Number(scenario.buildRuns ?? 0) })
+if (argv[0] === 'api') out({ total_count: Number(state.runCount ?? scenario.buildRuns ?? 0) })
 if (argv[0] === 'workflow' && argv[1] === 'run') {
   // 诊断用例：派发构建失败时给一段多行 ssh 错误（首行是根因，末 3 行是"请确认权限"那类尾巴）。
   if (scenario.workflowRunStderr) die(scenario.workflowRunStderr)
+  // 响应丢失：服务端已受理派发（runCount+1），客户端只收到 proxyconnect。
+  if (scenario.workflowRunTransportLoss) {
+    state.runCount = Number(state.runCount ?? scenario.buildRuns ?? 0) + 1
+    writeFileSync(statePath, JSON.stringify(state))
+    die('proxyconnect tcp: dial tcp 127.0.0.1:44955: connect: connection refused')
+  }
   out({})
 }
 if (argv[0] === 'issue' && argv[1] === 'view') out({ comments: [] })
@@ -455,6 +489,68 @@ console.log(`test-autopilot-release-resume：仓库 ${ROOT}\n临时目录 ${TMP}
   check('条目带当前根因指纹（64 位 hex）与失败时间',
     /^[0-9a-f]{64}$/.test(String(entry?.fingerprint)) && !Number.isNaN(Date.parse(String(entry?.lastFailureAt))), JSON.stringify(entry))
   check('日志打印连续失败 1 次', c.output.includes('连续失败 1 次'), c.output.slice(-600))
+}
+
+// 15. gh 读调用代理抖动 ⇒ 3 次重试、第 3 次直连（2026-12-02 事故：proxyconnect 44955 refused）
+// 与 case13 的区别：这是 **gh**（HTTPS+代理）而不是 git fetch（SSH），且要证明「最后一次清空代理」真的
+// 作用到子进程环境上（stub 逐调用记录四个 proxy 变量）。
+{
+  console.log('\n[15] gh 读调用 proxyconnect 两次后成功 ⇒ 第 3 次清空代理直连')
+  const PROXY = 'http://127.0.0.1:44955'
+  const c = runCase('case15', {
+    watch: NO_TARGET,
+    scenario: releasePr({ transportFail: { call: 'pr view', times: 2 } }),
+    env: { HTTPS_PROXY: PROXY, HTTP_PROXY: PROXY, https_proxy: PROXY, http_proxy: PROXY },
+  })
+  eq('exit 0（抖动恢复，不是整轮失败）', 0, c.status)
+  eq('stage = release-resumed', 'release-resumed', c.result?.stage)
+  check('重试日志逐次打印（1/3、2/3）', /第 1\/3 次失败/.test(c.output) && /第 2\/3 次失败/.test(c.output), c.output.slice(-1200))
+  check('日志明说第 3 次清空代理直连', /清空 HTTPS_PROXY\/HTTP_PROXY\/https_proxy\/http_proxy 直连/.test(c.output), c.output.slice(-1200))
+  check('恢复后打印「第 3 次成功」', /第 3 次成功/.test(c.output), c.output.slice(-600))
+  const views = c.calls.filter((x) => x.argv[0] === 'pr' && x.argv[1] === 'view').map((x) => x.proxies ?? {})
+  const proxied = (p) => ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'].some((k) => p[k] !== null && p[k] !== undefined)
+  eq('前 2 次 pr view 仍走代理（不是一上手就直连）', 'true,true', [proxied(views[0]), proxied(views[1])].join(','))
+  eq('第 3 次 pr view 的四个 proxy 变量全为空（直连）', 'null,null,null,null',
+    ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'].map((k) => String(views[2]?.[k])).join(','))
+  check('合并/派发/资产核验照常完成', c.has('pr', 'merge') && c.calls.some((x) => x.argv[0] === 'workflow' && x.argv.includes('v0.21.2')))
+  eq('资产 3 个', 3, c.result?.assets?.length)
+}
+
+// 16. 合并请求已被服务端执行，但客户端只收到传输错误 ⇒ 必须先对账（pr view=MERGED），不能重复 merge
+{
+  console.log('\n[16] 合并响应丢失（服务端已 MERGED）⇒ 对账后按成功收尾，不重复 merge')
+  const c = runCase('case16', { watch: NO_TARGET, scenario: releasePr({ mergeTransportLoss: true }) })
+  eq('exit 0', 0, c.status)
+  eq('stage = release-resumed', 'release-resumed', c.result?.stage)
+  eq('pr merge 只调用 1 次（对账发现已 MERGED，不重试）', 1,
+    c.calls.filter((x) => x.argv[0] === 'pr' && x.argv[1] === 'merge').length)
+  check('日志说明「传输失败但副作用已生效」', /传输失败但服务端副作用已生效/.test(c.output), c.output.slice(-800))
+  eq('资产仍核验到 3 个', 3, c.result?.assets?.length)
+}
+
+// 17. 派发请求已被服务端受理（runCount+1），客户端只收到传输错误 ⇒ buildRunCount>0 即视为已派发
+{
+  console.log('\n[17] 派发响应丢失（已有构建运行）⇒ 不重复 dispatch')
+  const c = runCase('case17', { watch: NO_TARGET, scenario: releasePr({ workflowRunTransportLoss: true }) })
+  eq('exit 0', 0, c.status)
+  eq('stage = release-resumed', 'release-resumed', c.result?.stage)
+  eq('workflow run 只调用 1 次（不重复派发）', 1,
+    c.calls.filter((x) => x.argv[0] === 'workflow' && x.argv[1] === 'run').length)
+  check('日志说明「已有运行、不重复派发」', /不重复派发/.test(c.output), c.output.slice(-800))
+  check('guard 真的查了 build runs（api 调用 ≥2 次：派发前 + 派发失败后）', c.calls.filter((x) => x.argv[0] === 'api').length >= 2,
+    JSON.stringify(c.calls.filter((x) => x.argv[0] === 'api')))
+  eq('资产核验到 3 个', 3, c.result?.assets?.length)
+}
+
+// 18. 负向对照：非传输错误（404）绝不重试 —— 否则「有重试」会退化成「什么都重试」。
+{
+  console.log('\n[18] 非传输错误（HTTP 404）⇒ 绝不重试（merge 仅 1 次、零退避）')
+  const c = runCase('case18', { watch: NO_TARGET, scenario: releasePr({ merge404: true }) })
+  eq('exit 1（合并真的失败了）', 1, c.status)
+  eq('pr merge 只调用 1 次（404 不重试）', 1,
+    c.calls.filter((x) => x.argv[0] === 'pr' && x.argv[1] === 'merge').length)
+  check('输出里没有任何「…后重试」行（零退避）', !/后重试/.test(c.output), c.output.slice(-600))
+  check('失败原因点名合并失败', /合并失败/.test(c.output), c.output.slice(-600))
 }
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`)
