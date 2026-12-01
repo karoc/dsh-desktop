@@ -114,8 +114,8 @@ check('① --dry-run 打印目标路径/字节数/校验结论/内容，且不�
   }
 })
 
-// ② 真跑：原子写入 + 0600 + 四个日志路径 + 无占位符。
-check('② 真跑写入成功：无 @HOME@、含四个日志路径、权限 0600（POSIX）', () => {
+// ② 真跑：原子写入 + 0600 + 五个日志路径 + 无占位符。
+check('② 真跑写入成功：无 @HOME@、含五个日志路径、权限 0600（POSIX）', () => {
   const dest = join(TMP, 'installed', 'logrotate.dsh.conf')
   const r = runInstaller(withHome(dest))
   assert.equal(r.status, 0, `应 exit 0，实际 ${r.status}\n${r.output}`)
@@ -124,13 +124,13 @@ check('② 真跑写入成功：无 @HOME@、含四个日志路径、权限 0600
 
   const content = readFileSync(dest, 'utf8')
   assert.ok(!content.includes('@HOME@'), '安装后的配置不得残留 @HOME@')
-  for (const name of ['dsh-watch-timer.log', 'dsh-autopilot.log', 'dsh-tagdispatch.log', 'dsh-doctor.log']) {
+  for (const name of ['dsh-watch-timer.log', 'dsh-autopilot.log', 'dsh-tagdispatch.log', 'dsh-doctor.log', 'dsh-automation-health.log']) {
     assert.ok(
       content.includes(join(HOME_DIR, '.dsh', 'logs', name)),
       `安装后的配置应含 ${name}（doctor 日志漏纳管是本次要修的缺陷）`,
     )
   }
-  assert.match(r.output, /4 条日志路径均为绝对路径/)
+  assert.match(r.output, /5 条日志路径均为绝对路径/)
   const tainted = content.split('\n').map((line) => line.trim())
     .filter((line) => line !== '' && !line.startsWith('#') && line.includes('dsh-web.out.log'))
   assert.deepEqual(tainted, [], 'dsh-web.out.log 不得被纳管（dsh-web.service 自己维护 .prev.log）')

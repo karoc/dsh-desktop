@@ -134,7 +134,9 @@ GitHub 只承载正式版。详见 README「开发版」小节与 `dsh-desktop-s
 ## gh token（按项目隔离）
 
 gh CLI 默认读全局 `~/.config/gh/hosts.yml`。本项目使用**项目专用 fine-grained PAT**
-（仅授权 karoc/dsh-desktop，Permissions：Pull requests / Administration / Actions → write）：
+（仅授权 karoc/dsh-desktop，Permissions：Pull requests / Administration / Actions → write；
+另需 **Issues → Read and write**（本机 `dsh-watch` / `dsh-doctor` / `dsh-automation-health` 写/改/关 issue）
+与 **Actions → Read**（watchdog 用 `gh run list` 判 tag-dispatch 最近一次 run 的新鲜度）：
 
 1. 创建 token 后粘贴到 `~/.config/gh-dsh-desktop/token`（权限 600；`#` 注释行自动忽略）。
 2. 进入项目目录时 direnv 自动 `export GH_TOKEN`（`.envrc`，已 gitignore，首次需 `direnv allow`）；
@@ -142,6 +144,10 @@ gh CLI 默认读全局 `~/.config/gh/hosts.yml`。本项目使用**项目专用 
    脚本若走 `GH_BIN`，**缺省值必须指向 `./scripts/gh`，禁止默认裸 `gh`**（裸 gh 用全局 `hosts.yml`
    里的另一个 PAT，权限不同）；CI 里显式 `GH_BIN=gh` 是唯一例外。门禁：`node scripts/test-gh-bin-discipline.mjs`。
 3. git push 走 SSH，不受 token 影响；CI 用 `secrets.GITHUB_TOKEN`，与个人 token 无关。
+4. **watchdog 的读权限**：`scripts/dsh-automation-health.mjs` 每 5 分钟跑 `gh run list --workflow tag-dispatch.yml`
+   （Actions → Read）与 issue 生命周期写（Issues → Read and write）。缺 Actions 权限 ⇒ watchdog 按自身故障
+   `exit 1`（不写 issue，doctor 的 lastSuccessAt 会陈旧并触发云端 AND 告警）；缺 Issues 权限 ⇒ 告警写不出去。
+   改权限后重跑一次 `node scripts/dsh-automation-health.mjs --dry-run` 复核。
 4. **过期纪律（A4）**：fine-grained PAT 的过期时间**没有 REST 端点可读**（`GET /user` 不返回
    `expires_at`）⇒ **创建/轮换 token 的最后一步必须把日期录进去**，否则没人知道它哪天失效：
    ```bash
