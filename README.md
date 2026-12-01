@@ -791,8 +791,8 @@ MIT
   （**末尾一步**；任一步失败 ⇒ 两者都**不推进** —— 失败运行绝不伪造心跳新鲜）。诊断信息走 stdout /
   `--json`（`lastFailAt` / `lastFailReason`），**不进心跳判据**；云端 `--heartbeat-check` 的判据是
   **`last-ok` 陈旧 OR `timers-bad` 非空 OR `timers-at` 本身 >30h**（PR2 加的 AND；`timers-*` 不替代 `last-ok`）。
-  云端侧 `.github/workflows/dsh-heartbeat-check.yml`（**每日一次**
-  03:00 UTC + `workflow_dispatch`）跑 `node scripts/dsh-doctor.mjs --heartbeat-check --grace-hours 26`
+  云端侧 `.github/workflows/dsh-heartbeat-check.yml`（**两条 cron**：03:00 / 15:00 UTC，+ `workflow_dispatch`）
+  跑 `node scripts/dsh-doctor.mjs --heartbeat-check --grace-hours 26 --repeat-hours 168`（显式钉住评论去重；两条 cron 仍可能被 GitHub 跳过/延迟，**不是保证** —— 本机 watchdog 仍是主判据，见方案 §3.5）
   —— 云端**看不到**本机文件，唯一可见的信号就是 canary 正文的 `last-ok` 与 `timers-*` 字段。
   **双向判据**（缺一不可）：心跳新鲜（age ≤ 26h）且 timers 快照无异常 ⇒ **静默** exit 0；
   心跳陈旧 **或** `timers-bad` 非空 **或** 快照 `timers-at` >30h ⇒ 在 canary 评论 `@owner` + 加 `priority:high` + **exit 3**；
