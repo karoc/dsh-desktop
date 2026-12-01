@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SELF = fileURLToPath(import.meta.url)
-const GH_CONSUMERS = ['dsh-watch.mjs', 'dsh-release-autopilot.mjs', 'dsh-sla-report.mjs', 'dsh-doctor.mjs']
+const GH_CONSUMERS = ['dsh-watch.mjs', 'dsh-release-autopilot.mjs', 'dsh-sla-report.mjs', 'dsh-doctor.mjs', 'e2e-tag-dispatch.mjs']
 
 let failures = 0
 const check = (label, fn) => {

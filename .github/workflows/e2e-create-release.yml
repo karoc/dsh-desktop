@@ -1,0 +1,107 @@
+# E2E fixture workflow：用 GITHUB_TOKEN 走 **Releases API** 建一个非 `v*` 的 tag+release，
+# 供 `scripts/e2e-tag-dispatch.mjs` 验证「release-please 路径（GITHUB_TOKEN + Releases API）
+# 不产生 push 构建；随后由 tag-dispatch 的 `only_tag` 白名单补派发一次 `event=workflow_dispatch`
+# 的 build」。E2E 脚本负责清理（`gh release delete --cleanup-tag`）与证据落盘。
+#
+# 为什么是**常驻 main 的 dispatch-only workflow**（2026-12-01/02 审计结论）：
+#   GitHub 只允许 dispatch「已存在于默认分支」的 workflow；临时分支上的新 workflow 首次无法 dispatch，
+#   所以它必须像工具一样合入 main，但**没有任何自动触发器**（无 push / pull_request / schedule），
+#   只能由人（或 E2E 脚本经 PAT）手动 dispatch。
+#
+# 安全边界（每一条都对应一个可失败的契约检查，见 scripts/test-e2e-tag-dispatch.mjs）：
+#   · 触发方式只有 workflow_dispatch；
+#   · permissions 只有 contents: write（创建 tag/release 的最小权限，没有 actions write）；
+#   · tag 输入必须匹配 ^e2e-[0-9]{8}T[0-9]{6}Z$（只允许 E2E 命名空间，碰不到 v* 正式版本）；
+#   · confirm 必须等于 yes（防误点）；
+#   · actor 必须是仓库 owner（别人 fork 后 dispatch 会被拒）；
+#   · tag/release 已存在则 fail（不覆盖、不移动任何已有 ref）；
+#   · 只用 secrets.GITHUB_TOKEN 创建，**禁止 PAT**：PAT 建 ref 会触发 push 事件，
+#     而这里要验证的正是「GITHUB_TOKEN 的递归保护 ⇒ 无 push 构建」这条 release-please 路径；
+#   · 输入只经 env 传入，run 块内不出现任何 ${{ }} 插值（避免注入/引号错误）。
+#
+# 因果声明只写可观测层：GITHUB_TOKEN + Releases API 无 push（v0.29.0 实测）；PAT + git/refs 有 push
+# （v0.0.0–v0.0.3 实测）。**不写「token 身份是唯一原因」**（路径与 token 同时变）。
+name: e2e-create-release
+# run-name 把 tag 写进 run 标题：编排脚本据此在 run 列表里精确匹配自己这次 dispatch，
+# 不依赖「拿最新一条」这种会与并发 run 混淆的启发式。
+run-name: e2e-create-release ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'E2E tag（必须匹配 ^e2e-[0-9]{8}T[0-9]{6}Z$，例如 e2e-20261201T120000Z）'
+        required: true
+        type: string
+      confirm:
+        description: '确认创建（必须等于 yes）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 校验输入 / actor / 残留（只读，任何一项不满足都判红）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          TAG: ${{ inputs.tag }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+
+          if [ "$CONFIRM" != "yes" ]; then
+            echo "::error::confirm 必须等于 yes（收到 '$CONFIRM'）—— 该 workflow 会创建公开可见的 tag/release"
+            exit 1
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^e2e-[0-9]{8}T[0-9]{6}Z$'; then
+            echo "::error::tag 必须匹配 ^e2e-[0-9]{8}T[0-9]{6}Z$（收到 '$TAG'）—— 只允许 E2E 命名空间，禁止碰 v* 正式版本"
+            exit 1
+          fi
+          owner="${REPO%%/*}"
+          if [ "$ACTOR" != "$owner" ]; then
+            echo "::error::只允许仓库 owner dispatch（actor='$ACTOR'，owner='$owner'）"
+            exit 1
+          fi
+          if gh api "repos/$REPO/releases/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::release 已存在：$TAG（E2E 不会覆盖/移动已有 release，请换一个 tag）"
+            exit 1
+          fi
+          if gh api "repos/$REPO/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::tag 已存在：$TAG（E2E 不会覆盖/移动已有 ref，请换一个 tag）"
+            exit 1
+          fi
+          echo "preflight ok：tag=$TAG actor=$ACTOR repo=$REPO（tag/release 均不存在）"
+
+      - name: 用 GITHUB_TOKEN 创建 release（Releases API 路径，无 push）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # --target main：由 Releases API 在 main 的当前 commit 上创建 tag（不是本地 git push）；
+          # --prerelease：只做 E2E 样本，绝不占用仓库的「Latest release」；
+          # 失败（权限不足 / tag 已被抢占 / API 错误）⇒ 非零退出 ⇒ job 红，绝不留半成品当成功。
+          url=$(gh release create "$TAG" --repo "$REPO" --target main --prerelease \
+            --title "$TAG（E2E fixture）" \
+            --notes "由 e2e-create-release workflow 通过 GITHUB_TOKEN + Releases API 创建；仅用于验证无 push 的补派发路径，编排脚本会在同一次运行内删除。")
+          echo "release_url=$url"
+          echo "release_url=$url" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+      - name: 回读 release（结果态，不是只看命令退出码）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$REPO" --json tagName,url,isDraft,isPrerelease \
+            --template 'confirmed {{.tagName}} draft={{.isDraft}} prerelease={{.isPrerelease}} {{.url}}{{"\n"}}'
+

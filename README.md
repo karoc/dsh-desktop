@@ -655,6 +655,9 @@ MIT
   再按 `head_branch == <tag>` 过滤（纵深防御；实测 tag 运行的 head_branch 就是 tag 名，2026-12-01 复核
   v0.29.0）；`head_branch` 为 null/缺失 ⇒ fail-closed 跳过（不盲派）。全链由 `test-automation-gates.mjs` 的
   `flow` 组用 gh 桩从 JSONL 跑到 dispatch 验证（`node scripts/test-automation-gates.mjs --only flow`）。
+  **无 push 路径 E2E**：`docs/e2e-tag-dispatch.md`（常驻 main 的 `e2e-create-release.yml` 用 `GITHUB_TOKEN` 建
+  非 `v*` fixture release ⇒ `only_tag` 补派发 ⇒ 断言 bot 的 `workflow_dispatch` build run ⇒ finally 清理；
+  `node scripts/e2e-tag-dispatch.mjs --dry-run/--self-test`，契约由 `scripts/test-e2e-tag-dispatch.mjs` 守）。
 
 - **告警如何送达**（2026-10-20 起，`dsh-watch` / `dsh-sla-report` 共用）：这两个脚本的 issue 都是 bot
   （`GITHUB_TOKEN`）创建的，而 GitHub 的推送默认只覆盖「参与中 / 被 @ 提及 / 被赋值」的线程 ——
