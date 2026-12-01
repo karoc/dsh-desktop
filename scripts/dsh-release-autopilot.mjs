@@ -1041,7 +1041,9 @@ function runAdapt(cloneDir, runtimeDir, target, { canary = false } = {}) {
     if (opts.devLog) args.push('--dev-log', opts.devLog)
     if (opts.managerLog) args.push('--manager-log', opts.managerLog)
   }
-  const r = run(NODE, args, { cwd: cloneDir, timeout: 60 * 60 * 1000 })
+  // 锁标记只属于 autopilot 自己：dsh-adapt 的第 7 步会跑全量门禁，子进程若继承
+  // DSH_AUTOPILOT_LOCK_HELD=1 会误以为已在锁内（test-autopilot-release-resume case11 实测 60/4）。
+  const r = run(NODE, args, { cwd: cloneDir, timeout: 60 * 60 * 1000, env: { ...process.env, DSH_AUTOPILOT_LOCK_HELD: '' } })
   const text = `${r.stdout}\n${r.stderr}`
   // 转发哪些行：① 每步汇总 `[ ok ]/[skip]/[FAIL]`；② **第 7 步失败的套件名**（`      FAIL node scripts/x.mjs`）
   // 与汇总段的 `  ✗ …`；③ 汇总标题。旧实现只有 ①③ ⇒ autopilot 日志里只剩"N/N 套失败"，看不到是哪套

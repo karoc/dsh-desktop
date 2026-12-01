@@ -151,6 +151,9 @@ function runCase(name, { watch, scenario, extraArgs = [], stateDir = null, env =
       GIT_BIN: '/bin/false',
       DSH_AUTOPILOT_WATCH_JSON: join(dir, 'watch.json'),
       AUTOPILOT_STUB_DIR: dir,
+      // 父进程可能是 autopilot（dsh-adapt 由它拉起），它用 DSH_AUTOPILOT_LOCK_HELD=1 表示
+      // “本进程已在锁内”。子进程若继承该值，会跳过 flock，case11 的锁断言必红（实测 60/4）。
+      DSH_AUTOPILOT_LOCK_HELD: '',
       NO_COLOR: '1',
       ...env,
     },
@@ -316,6 +319,7 @@ console.log(`test-autopilot-release-resume：仓库 ${ROOT}\n临时目录 ${TMP}
       GIT_BIN: '/bin/false',
       DSH_AUTOPILOT_WATCH_JSON: join(aDir, 'watch.json'),
       AUTOPILOT_STUB_DIR: aDir,
+      DSH_AUTOPILOT_LOCK_HELD: '',
       NO_COLOR: '1',
     },
   })
