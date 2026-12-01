@@ -192,7 +192,12 @@ import {
 import { checkTreeDrift, formatTreeDrift } from './lib/tree-guard.mjs'
 import { releaseShippedFloor } from './lib/release-floor.mjs'
 // 目标逐级回退（2026-11-28）：不可适配的最高版本（如 alpha 破坏性变更）不能把整条链堵死。
-import { chooseTarget } from './lib/target-fallback.mjs'
+// 失败计数衰减（2026-12-02）：计数带「根因指纹 + 上次失败时间」，修了根因或过了 TTL 就自动清零重试
+// ——只在根因没变时跳过，而不是永久隔离（alpha.3 曾因此被 {alpha.3:3} 卡 70+ 小时）。
+import {
+  attemptCount, chooseTarget, clearAttempt, decayAttempts, DEFAULT_ATTEMPT_TTL_MS, DEFAULT_MIN_RETRY_MS,
+  pipelineFingerprint, recordAttemptFailure,
+} from './lib/target-fallback.mjs'
 // AI-in-the-loop 升级（2026-11-28）：脚本修不了时把现场落成请求，由值班 agent 会话诊断。
 import { buildEscalation, lastHandledAt, shouldEscalate, writeEscalation } from './lib/escalation.mjs'
 
@@ -394,10 +399,15 @@ const HEARTBEAT_FILE = heartbeatFileFor(STATE_FILE)
 // 不搬锁 —— 锁永远跟着 `--state-dir`，手工轮次与 timer 轮次才共享同一把。
 const LOCK_FILE = join(STATE_DIR, 'locks', `${TOOL}.lock`)
 // 每个目标版本的连续失败次数（目标回退用）。与退避状态分开存：退避是「本轮要不要干活」，
-// 这里是「这个版本还值不值得再试」。成功一次即清零。
+// 这里是「这个版本还值不值得再试」。2026-12-02 起条目形状是
+// {count, fingerprint, lastFailureAt}（旧纯数字仍可读，选目标前由 decayAttempts 迁移成全零）；
+// 「同根因 24h 内才跳过、修了根因/过了 TTL 立即重试、成功一次即删除」的语义见 lib/target-fallback.mjs。
 const ATTEMPTS_FILE = join(STATE_DIR, 'state', `${TOOL}-attempts.json`)
 function readAttempts() {
-  try { return JSON.parse(readFileSync(ATTEMPTS_FILE, 'utf8')) ?? {} } catch { return {} }
+  try {
+    const parsed = JSON.parse(readFileSync(ATTEMPTS_FILE, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch { return {} }
 }
 function saveAttempts(attempts) {
   if (opts.dryRun) return
@@ -1566,13 +1576,32 @@ async function flow() {
   // 为什么需要：alpha 通道可能有需要插件侧迁移的破坏性改动（实测 0.2.3-alpha.2 删 seam
   // settings.plugins.tab ⇒ 探针 RED），旧实现每轮都重试它，把可适配的次高版本挡了 10 天。
   {
-    const attempts = readAttempts()
+    // 先衰减：旧纯数字迁移清零；修了根因（管线源码指纹变化）或同根因已过 TTL ⇒ 清零重试；
+    // 同根因且 TTL 内 ⇒ 保留跳过。只在选目标前做一次，结果立即落盘（dry-run 由 saveAttempts 拦住）。
+    const fingerprint = pipelineFingerprint({ root: ROOT })
+    STATE.pipelineFingerprint = fingerprint
+    const decayed = decayAttempts({
+      attempts: readAttempts(), fingerprint, now: Date.now(),
+      ttlMs: DEFAULT_ATTEMPT_TTL_MS, minRetryMs: DEFAULT_MIN_RETRY_MS, failoverAfter: opts.failoverAfter,
+    })
+    const fp8 = (v) => (v ? String(v).slice(0, 8) : '未知')
+    for (const r of decayed.reset) {
+      if (r.reason === 'legacy') {
+        log(`[fallback] ${r.version} 旧格式失败计数（${r.previousCount} 次、无根因指纹），迁移并重置失败计数`)
+      } else if (r.reason === 'fingerprint') {
+        log(`[fallback] ${r.version} 根因指纹变化（${fp8(r.fingerprint)} → ${fp8(r.currentFingerprint)}），重置失败计数`)
+      } else {
+        log(`[fallback] ${r.version} 距上次失败超过 TTL（${Math.round(DEFAULT_ATTEMPT_TTL_MS / 3600000)}h），重置失败计数`)
+      }
+    }
+    if (decayed.changed) saveAttempts(decayed.attempts)
+    const attempts = decayed.attempts
     const pick = chooseTarget({
       target: probe.target, channel: probe.channel, floor: probe.floor, tags: probe.tags,
       attempts, failoverAfter: opts.failoverAfter,
     })
     if (pick.reason === 'fallback') {
-      log(`[fallback] ${pick.from.target}（${pick.from.channel}）已连续失败 ${attempts[pick.from.target] ?? 0} 次 ≥ ${opts.failoverAfter} ⇒ 降到 ${pick.target}（${pick.channel} 通道）`)
+      log(`[fallback] ${pick.from.target}（${pick.from.channel}）已连续失败 ${attemptCount(attempts, pick.from.target)} 次 ≥ ${opts.failoverAfter} ⇒ 降到 ${pick.target}（${pick.channel} 通道）`)
       probe.target = pick.target
       probe.channel = pick.channel
     } else if (pick.reason === 'all-exhausted') {
@@ -1833,22 +1862,26 @@ try {
   exitCode = err instanceof AutopilotError ? err.exitCode : 1
   STATE.error = { message: short(err.stack ?? err.message, 1500), exitCode }
   // 目标失败计数（回退用）：只统计「探测出目标之后」的失败，成功一次会在下面清零。
+  // 条目形状 {count, fingerprint, lastFailureAt}：指纹=当前管线源码哈希，下次选目标前据此判断根因是否变化。
   if (STATE.target) {
-    const attempts = readAttempts()
-    attempts[STATE.target] = (Number(attempts[STATE.target]) || 0) + 1
+    const fingerprint = STATE.pipelineFingerprint ?? pipelineFingerprint({ root: ROOT })
+    const recorded = recordAttemptFailure({
+      attempts: readAttempts(), version: STATE.target, fingerprint, now: Date.now(),
+    })
+    const attempts = recorded.attempts
     saveAttempts(attempts)
-    log(`[fallback] ${STATE.target} 连续失败 ${attempts[STATE.target]} 次（≥ ${opts.failoverAfter} 次后降级）`)
+    log(`[fallback] ${STATE.target} 连续失败 ${recorded.count} 次（≥ ${opts.failoverAfter} 次后降级；根因指纹 ${String(fingerprint).slice(0, 8)}）`)
     // AI-in-the-loop：达到阈值就落一条诊断请求。脚本只会退避重试，修不了「上游破坏性变更 /
     // 门禁自身坏了 / runner 环境漂移」——这些正是这次 204 轮连败的三类根因。
     if (!opts.dryRun && !opts.noEscalation && shouldEscalate({
-      attempts: attempts[STATE.target], threshold: opts.escalateAfter,
+      attempts: recorded.count, threshold: opts.escalateAfter,
       lastHandledAt: lastHandledAt(STATE_DIR, STATE.target),
     })) {
       try {
         const { path } = writeEscalation(STATE_DIR, buildEscalation({
           target: STATE.target,
           channel: STATE.channel,
-          attempts: attempts[STATE.target],
+          attempts: recorded.count,
           floor: STATE.floor,
           error: STATE.error?.message,
           adaptDetailPath: join(STATE_DIR, 'dsh-adapt.detail.log'),
@@ -1872,10 +1905,13 @@ try {
   }
   STATE.stage = 'failed'
 } finally {
-  // 成功（或目标已由别人发布）⇒ 清零该目标的失败计数，下次同样的目标重新获得完整重试窗口。
+  // 成功（或目标已由别人发布）⇒ 删除该目标的失败计数，下次同样的目标重新获得完整重试窗口。
   if (exitCode === 0 && STATE.target && (STATE.stage === 'done' || STATE.stage === 'already-published')) {
-    const attempts = readAttempts()
-    if ((Number(attempts[STATE.target]) || 0) !== 0) { attempts[STATE.target] = 0; saveAttempts(attempts) }
+    const { attempts, cleared } = clearAttempt({ attempts: readAttempts(), version: STATE.target })
+    if (cleared) {
+      saveAttempts(attempts)
+      log(`[fallback] ${STATE.target} 适配成功 ⇒ 清零失败计数`)
+    }
   }
   printSummary(exitCode)
   emitJson(exitCode)

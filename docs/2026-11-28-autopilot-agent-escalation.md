@@ -49,9 +49,33 @@ node scripts/autopilot-escalation.mjs finish <target> --outcome pr-opened|blocke
 - **escalation**：保证被跳过的版本**仍有人跟进** —— 落请求、值班 agent 诊断；
 - 两者共用同一个失败计数文件（`dsh-release-autopilot-attempts.json`），阈值可分别调。
 
+### 失败计数何时重置（2026-12-02 起）
+
+旧实现是纯数字且只增不减：达到 `--failover-after` 后**永久**跳过，哪怕根因已经修好
+（实测 `0.2.3-alpha.3` 被 `{alpha.3:3}` 卡了 70+ 小时，修好探针锚点也不重试）。
+现在条目形状是 `{count, fingerprint, lastFailureAt}`，autopilot 每轮**选目标前**先调
+`decayAttempts` 衰减（`scripts/lib/target-fallback.mjs`，纯函数、不读写文件、不调 gh）：
+
+- **旧纯数字**：无法证明与当前根因相同 ⇒ 迁移为对象并清零（日志 `[fallback] … 旧格式失败计数…迁移并重置失败计数`）；
+- **根因指纹变化** ⇒ 清零重试。指纹 = 下面 7 个文件的**排序后内容 sha256**（`pipelineFingerprint`）：
+  `scripts/dsh-adapt.mjs`、`scripts/dsh-compat-probe.mjs`、`scripts/dsh-rehearse.mjs`、
+  `scripts/dsh-release-autopilot.mjs`、`scripts/lib/target-fallback.mjs`、
+  `scripts/test-autopilot-release-resume.mjs`、`scripts/fixtures/dsh-web-app-patch-ids.json`
+  —— 它们就是「人能修的东西」；文件缺失用固定占位符参与哈希（缺失也是稳定状态，不会产生假的新指纹）；
+- **同指纹但距上次失败 > 24h（TTL）** ⇒ 清零重试（即使没人改代码也不能永久堵链）；
+- **同指纹且未过 TTL** ⇒ 保留跳过；**适配成功** ⇒ 删除该版本条目；
+- 边界：指纹变化触发的重置要满足 **最短重试间隔 5 分钟**（避免相邻两次运行把同一波失败反复清零）；
+  算不出指纹时**不**做指纹重置（只留 TTL/legacy 兜底）；低于 `failover-after` 的计数不衰减；
+  `--dry-run` 只打印不写盘。
+
+效果：修好根因或时间流逝都会自动解除跳过；同一个根因 24h 内仍不会反复重试吃 SLA。
+
 ## 验证
 
 - 单测（gates `sla` 组）：未达阈值不派 / 达阈值派 / 冷却期不重复派 / 合并保留 `firstSeenAt` 并累计 `seenCount`；
+- 计数衰减（gates `sla` 组，2026-12-02）：legacy 迁移清零 / 同指纹未过 TTL 保留 / 指纹变化清零 / 超过 TTL 清零 /
+  成功删除 / 对象格式计数同样驱动回退 / 指纹函数稳定且缺失文件稳定；负向对照 2 条
+  （删掉指纹比较、删掉 TTL ⇒ 套件必须变红）；
 - CLI 端到端：`write → list → show → finish`（`--state-dir` 指向临时目录），finish 后 `list` 为空；
 - 线上：下一次 autopilot 失败达到阈值时，`~/.dsh/state/autopilot-escalations/pending/` 出现文件，
   值班会话下一轮（≤2h）读取并处理。
