@@ -9,12 +9,20 @@
 // 负向对照（必须变红）：
 //   - 把任一 script 的路径改成一个不存在的文件；
 //   - 把 Cargo.lock 里 dsh-desktop 的 version 改回 0.6.3。
+//
+// 2026-12-03（W2 / 0.29.4）：本门禁必须在**未做任何预同步的原始检出**上通过。build.yml 的 test 作业
+// 不再在 `npm test` 前 sync Cargo.lock（旧行为把 release-please 合并后的漂移修绿）；版本 PR 分支的
+// 同步由 .github/workflows/release-please.yml + scripts/release-pr-sync.mjs 在同一 run 里完成，
+// 同步后立刻复跑本门禁。
+//   DSH_MANIFEST_ROOT 只给回归测试用（scripts/test-release-pr-sync.mjs 指向临时夹具树）；正常构建不设。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const root = process.env.DSH_MANIFEST_ROOT
+  ? resolve(process.env.DSH_MANIFEST_ROOT)
+  : resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 
 let failures = 0

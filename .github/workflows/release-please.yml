@@ -9,11 +9,21 @@
 # 旧注释写的 "The v* tag then triggers the existing build.yml" 与行为不符，已删。
 # 零 secret 是刻意选择（引入 PAT 属凭证面扩张，2026-09-22 已明文否决）。
 #
-# ⚠️ 2026-11-16：版本 PR 里补上 Cargo.lock 的同步提交（见文件末尾两步）。
+# ⚠️ 2026-11-16：版本 PR 里补上 Cargo.lock 的同步提交。
 # release-please 的 extra-files 对 Cargo.lock 的过滤式 jsonpath 实测不生效（sync 脚本头注释有记录），
 # 而 src-tauri/Cargo.lock 里 dsh-desktop 的 version 是 Cargo.toml 的**派生物** ⇒ 不补就每次发版后
 # main 上「四处版本」差一档（2026-11-16 实测：lock 0.24.1 vs package.json/tauri/Cargo.toml 0.24.3），
-# 别人 clone 后本地 `npm test` 必红，CI 只是靠 build.yml 先跑 sync 掩盖。
+# 别人 clone 后本地 `npm test` 必红。
+#
+# ⚠️ 2026-12-03（W2 / 0.29.4）：同步不再只看 `steps.release.outputs.prs`。
+# 该输出只在"本 run 创建/更新了 PR"时非空；PR 由**别的 run** 创建时为空 —— 旧实现直接跳过，
+# 而同步步骤失败也不阻断合并（PR #346 / v0.29.3：Cargo.lock 停在 0.29.2，tag 不可复现）。
+# 现在由 scripts/release-pr-sync.mjs 统一处理：
+#   resolve：action 输出为空时**显式查询 open release PR**（gh pr list）；查询失败 / 多个候选 ⇒ exit 1；
+#            确无 PR 才是显式 SKIP（exit 0）。
+#   sync：检出该 PR 分支 → 同步 Cargo.lock → **同一 run 复跑原始树四版本门禁** → commit/push →
+#            git ls-remote 校验远端 head。sync/门禁/push 任一失败 ⇒ exit 1（fail closed）。
+# 普通 PR / main / tag 的 build.yml 不再预同步 Cargo.lock（漂移必须红，不允许被 CI 修绿）。
 name: release-please
 on:
   push:
@@ -29,6 +39,9 @@ jobs:
   release-please:
     runs-on: ubuntu-latest
     steps:
+      # resolve/sync 需要 git 仓库上下文（gh 也据此解析仓库）；release-please-action 本身只走 API。
+      - uses: actions/checkout@v4
+
       - uses: googleapis/release-please-action@v4
         id: release
         with:
@@ -36,25 +49,25 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-      # 只在「本轮有 release PR（新建或更新）」时补同步；没有 PR（纯 docs 提交等）直接跳过。
-      - name: 检出 release-please 的版本 PR 分支
-        if: steps.release.outputs.prs != '' && steps.release.outputs.prs != '[]'
+      - name: 解析需要同步的 release PR（action 输出为空时显式查询 open PR）
+        id: release_pr
+        env:
+          ACTION_PRS: ${{ steps.release.outputs.prs }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release-pr-sync.mjs resolve
+
+      - name: 检出 release PR 分支
+        if: steps.release_pr.outputs.found == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ fromJson(steps.release.outputs.prs)[0].headBranchName }}
+          ref: ${{ steps.release_pr.outputs.branch }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 把 Cargo.lock 的同步提交补进版本 PR
-        if: steps.release.outputs.prs != '' && steps.release.outputs.prs != '[]'
-        run: |
-          set -euo pipefail
-          node scripts/sync-cargo-lock-version.mjs
-          if git diff --quiet -- src-tauri/Cargo.lock; then
-            echo 'Cargo.lock 已与 Cargo.toml 一致，无需提交'
-            exit 0
-          fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add src-tauri/Cargo.lock
-          git commit -m 'chore(release): 同步 Cargo.lock（Cargo.toml 的派生物，随版本 PR 一起合并）'
-          git push
+      - name: 同步 Cargo.lock 并在同一 run 复跑原始树门禁（失败即红）
+        if: steps.release_pr.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_BIN: gh
+          RELEASE_PR_BRANCH: ${{ steps.release_pr.outputs.branch }}
+          RELEASE_PR_NUMBER: ${{ steps.release_pr.outputs.number }}
+        run: node scripts/release-pr-sync.mjs sync --branch "$RELEASE_PR_BRANCH"
