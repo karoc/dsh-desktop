@@ -694,6 +694,44 @@ assert.equal(calls.length, 1, 'P2-4: an unknown kind still notifies')
 assert.ok(!String(calls[0][1].body).includes('[object'), 'P2-4: must never stringify the object into the body')
 disposePend()
 
+// ── scenario 40 (dsh 0.2.3-alpha.3): uiSession.sessionStatus is a separate
+// Cordis service `uiSession.sessionStatus`. Reading ctx.uiSession.sessionStatus
+// without injecting it throws; resolve the full service name via ctx.get()
+// without requiring inject (plugin must stay boot-safe).
+state = { ids: [], byId: {}, current: undefined, phase: 'ready', subagentsByParent: {}, jobsBySession: {}, currentAddress: undefined }
+allPosts = []
+calls = []
+statusMap = new Map()
+let uiSessionReads = 0
+const directStatus = uiSession.sessionStatus
+const directCtx = {
+  get(name) {
+    if (name === 'uiSession.sessionStatus') return directStatus
+    if (name === 'sessions') return { list }
+    if (name === 'uiWorkspace') return { openSession: (target) => { openedSessions.push(target) } }
+    if (name === 'connection') return ctx.connection
+    return undefined
+  },
+  get uiSession() { uiSessionReads += 1; throw new Error('cannot get property "uiSession" without inject') },
+}
+// eslint-disable-next-line no-eval
+eval(clientJs)
+const disposeDirect = windowStub.__handoff.factory().apply(directCtx)
+introduce('direct-A', { running: true, title: '新服务名' })
+mutateStatus(new Map([['direct-A', { running: true, pendingInteraction: { key: 'req-direct', kind: 'approval', sessionId: 'direct-A' } }]]))
+await flush()
+assert.equal(calls.length, 1, 'dsh 0.2.3: full-name uiSession.sessionStatus must drive pending notifications')
+assert.equal(uiSessionReads, 0, 'dsh 0.2.3: must not read ctx.uiSession.sessionStatus (would throw)')
+assert.ok(
+  allPosts.some((e) => String(e[0]).includes('/log') && String(e[1] && e[1].body || '').includes('uiSession.sessionStatus wired')),
+  'dsh 0.2.3: status service must be wired via the full service name',
+)
+assert.ok(
+  !allPosts.some((e) => String(e[0]).includes('/log') && String(e[1] && e[1].body || '').includes('cannot get property')),
+  'dsh 0.2.3: no status-error from the old nested read',
+)
+disposeDirect()
+
 // ── scenario 39 (D1): the launcher banner must render the bounded auto-restart
 // verdict, and must never claim a fix. STATIC contract check — src/app.js is
 // browser code evaluated by the launcher page, not importable here; the dynamic
