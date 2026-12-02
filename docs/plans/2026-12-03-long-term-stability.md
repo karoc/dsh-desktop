@@ -1,12 +1,20 @@
 # 长期稳定版差距闭环计划（0.29.4，审计后修订）
 
-Status: revised after independent audit; pending re-audit
+Status: r5 independent audit PASS; pending implementation
 Date: 2026-12-03
 Owner: Lead
 
 ## 0. 审计修正说明
 
 首轮独立审计（docs/audits/2026-12-03-long-term-stability.md）为 FAIL。本版逐条修正，未关闭前不实施。修正要点：复用现有四版本门禁；调整 CI sync 顺序；release-please 同 run 同步并禁止失败合并；0.29.4 版本 PR 分支同步；补 0.2.17 preinstalled sync 与 dev 构建 owner；WebView2 编译期隔离/身份判据/依赖；edit 验收迁 fixture workspace；空归档改为唯一播报断言；soak 判据与脱敏；回滚 inventory；开工前同步 main/environment。
+
+### r5 审计后残余关闭
+
+r5 审计报告将 3 条列为非阻塞残余；当前计划已逐条关闭，r5 报告仅作为历史快照保留该表述：
+
+- `.credentials.yaml`：已明确为“预存记录保留、新记录允许”，不再要求记录数精确相等（W6 §2）。
+- T6 新 agent/Lead/test 会话：已要求使用 fixture workspace，或在 T6 前加入排除表（W4 §4）。
+- P1 插件首开记录：已从旧卡 card-bf22f08b 改到 card-7c1982b1 + docs/audits/2026-12-10-perf-acceptance.md（§1、假设台账）。
 
 ## 1. 目标与判定
 
