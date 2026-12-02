@@ -4989,6 +4989,13 @@ fn inject_shell_chrome(app: &AppHandle) {
             serde_json::to_string(&port.to_string()).unwrap_or_else(|_| "\"0\"".into())
         ));
     }
+    // 仅 webview-debug（dev 构建）：CDP 验收脚本据此区分"真壳"与外部
+    // Edge/Chrome——外部浏览器同样报 Edg/，只有壳注入的标记不可伪造。
+    #[cfg(all(windows, feature = "webview-debug"))]
+    prefix.push_str(&format!(
+        ";window.__DSH_WEBVIEW_DEBUG_MARKER__={}",
+        serde_json::to_string(WEBVIEW_DEBUG_MARKER).unwrap_or_else(|_| "\"\"".into())
+    ));
     // 2026-10-15 修复（生产事故"顶栏/菜单消失"的真根因）：原先直接 eval —— 若注入发生在**导航早期**
     // （`document.body`/`head` 还不存在），chrome 里任何早期的 DOM 访问（`.style`、`appendChild`）都会抛异常，
     // 而这里 `let _ =` 会把错误**静默丢弃** ⇒ 顶栏与菜单永远不出现，日志里毫无痕迹。
@@ -5398,7 +5405,87 @@ fn disable_third_party_plugins(app: AppHandle) -> Result<serde_json::Value, Stri
     }))
 }
 
+// ── WebView2 dev debugging (compile-time isolated; 0.29.4 W3) ──────────────
+// Real-WebView2 acceptance needs CDP. The port is gated by the Cargo feature
+// `webview-debug`, enabled ONLY by the dev build script
+// (`npm run bundle:dev:webview-debug`); `npm run bundle` (release) never
+// passes it. Runtime `devMode` in dsh.json is deliberately NOT consulted: a
+// release build launched with devMode=true must not listen on the port.
+// scripts/verify-webview-release.mjs launches the release binary with
+// devMode=true (and a debug-port env var) and asserts 127.0.0.1:9333 is closed.
+#[cfg(any(test, all(windows, feature = "webview-debug")))]
+const WEBVIEW_DEBUG_PORT: u16 = 9333;
+
+/// Marker injected into the page preamble only when `webview-debug` is on.
+/// scripts/connect-dev-webview2.mjs asserts it so an external Chrome/Edge
+/// (Edge also reports `Edg/`) cannot impersonate the shell.
+#[cfg(any(test, all(windows, feature = "webview-debug")))]
+const WEBVIEW_DEBUG_MARKER: &str = "dsh-desktop-webview-debug";
+
+/// Production bundle identifier: even a misconfigured `--features webview-debug`
+/// release build must not expose CDP. The dev build uses
+/// `dsh.smoothly.desktop.dev` (src-tauri/tauri.dev.conf.json).
+#[cfg(any(test, all(windows, feature = "webview-debug")))]
+const WEBVIEW_DEBUG_PROD_IDENTIFIER: &str = "dsh.smoothly.desktop";
+
+/// Compile-time feature AND build identity. `devMode` is not an input.
+#[cfg(any(test, all(windows, feature = "webview-debug")))]
+fn webview_debug_allowed(identifier: &str) -> bool {
+    cfg!(feature = "webview-debug") && identifier != WEBVIEW_DEBUG_PROD_IDENTIFIER
+}
+
+/// WebView2 browser args for the dev CDP port. Keeps wry's default switches
+/// (mini menu / PDF OOUI / SmartScreen) and the shell's GPU policy:
+/// `--disable-gpu` is appended only when the user turned GPU off.
+#[cfg(any(test, all(windows, feature = "webview-debug")))]
+fn webview_debug_browser_args(gpu: bool) -> String {
+    let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+    args.push_str(&format!(" --remote-debugging-port={WEBVIEW_DEBUG_PORT}"));
+    if !gpu {
+        args.push_str(" --disable-gpu");
+    }
+    args
+}
+
+/// Apply the dev CDP port before the Tauri Builder creates any window.
+///
+/// Two delivery paths, both set to the SAME argument string:
+///   1. `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` (process env) — the documented
+///      Playwright/WebView2 recipe;
+///   2. `WindowConfig::additional_browser_args` — wry always passes its own
+///      AdditionalBrowserArguments, and WebView2 runtimes disagree on whether
+///      the env var or the programmatic property wins (Playwright docs vs
+///      WebView2Feedback #5571). Setting both makes either behavior safe.
+#[cfg(all(windows, feature = "webview-debug"))]
+fn apply_webview_debug_config(
+    context: &mut tauri::Context<tauri::Wry>,
+    identifier: &str,
+    gpu: bool,
+) -> bool {
+    if !webview_debug_allowed(identifier) {
+        // Loud refusal: a release build with the feature accidentally on must
+        // never expose CDP, and the misconfiguration must be visible.
+        eprintln!(
+            "[dsh-desktop] webview-debug refused: production identifier {identifier} (port stays closed)"
+        );
+        return false;
+    }
+    let args = webview_debug_browser_args(gpu);
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &args);
+    for window in context.config_mut().app.windows.iter_mut() {
+        if window.label == "main" {
+            window.additional_browser_args = Some(args.clone());
+        }
+    }
+    true
+}
+
 pub fn run() {
+    // The context is created ONCE so the dev-only CDP args can be injected
+    // into app.windows before the Builder creates the main window (wry reads
+    // them when it creates the WebView2 environment).
+    #[allow(unused_mut)]
+    let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
     // ── GPU 加速开关：窗口创建前按 dsh.json webview.gpu 注入 WebView2 参数 ──
     // WebView2 的浏览器参数在创建 environment 时读取，必须在此（Builder 构建
     // 窗口之前）设置进程级环境变量；子进程继承，不影响用户全局环境。
@@ -5406,8 +5493,7 @@ pub fn run() {
     // 供排查"大模型执行中黑屏"类 GPU 问题（原用户级 --disable-gpu 的用途）。
     #[cfg(windows)]
     {
-        let cfg: tauri::Context<tauri::Wry> = tauri::generate_context!();
-        let ident = cfg.config().identifier.clone();
+        let ident = context.config().identifier.clone();
         let home = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
         if let Some(home) = home {
             let runtime = home.join(&ident).join("runtime");
@@ -5417,6 +5503,26 @@ pub fn run() {
                 std::env::remove_var(var);
             } else {
                 std::env::set_var(var, "--disable-gpu");
+            }
+        }
+    }
+    // ── dev-only CDP port（编译期隔离；devMode 不参与判断）─────────────────
+    // 这一段只有在 `--features webview-debug` 且 Windows 构建里才存在；
+    // release 二进制根本没有这条路径，因此 devMode=true 也不可能开端口。
+    #[cfg(all(windows, feature = "webview-debug"))]
+    {
+        let ident = context.config().identifier.clone();
+        if let Some(home) = std::env::var_os("APPDATA").map(std::path::PathBuf::from) {
+            let data = home.join(&ident);
+            let runtime = data.join("runtime");
+            let gpu = gpu_accel(&runtime);
+            if apply_webview_debug_config(&mut context, &ident, gpu) {
+                // fail-open-ok: 仅用于写 CDP 启动日志；目录建不出来不影响端口参数注入（Builder 随后会自行创建 app data）。
+                let _ = std::fs::create_dir_all(&data);
+                log_line(
+                    &data,
+                    &format!("webview-debug: CDP on 127.0.0.1:{WEBVIEW_DEBUG_PORT} (gpu={gpu})"),
+                );
             }
         }
     }
@@ -6010,6 +6116,54 @@ pub fn run() {
             cleanup_legacy_install,
             cleanup_caches
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running DSH Smoothly Desktop");
+}
+
+#[cfg(test)]
+mod webview_debug_tests {
+    use super::*;
+
+    #[test]
+    fn args_pin_the_fixed_loopback_port_and_keep_wry_defaults() {
+        let args = webview_debug_browser_args(true);
+        assert!(args.contains(&format!("--remote-debugging-port={WEBVIEW_DEBUG_PORT}")));
+        assert!(
+            args.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"),
+            "wry 默认参数必须保留，否则 mini menu / SmartScreen 回归"
+        );
+        assert!(!args.contains("--disable-gpu"), "GPU 开启时不能带 --disable-gpu");
+    }
+
+    #[test]
+    fn args_preserve_software_rendering_when_gpu_is_off() {
+        let args = webview_debug_browser_args(false);
+        assert!(args.contains("--disable-gpu"));
+        assert!(args.contains(&format!("--remote-debugging-port={WEBVIEW_DEBUG_PORT}")));
+    }
+
+    #[test]
+    fn dev_identifier_is_gated_by_the_compile_time_feature() {
+        // 默认构建（release / npm test）feature 关闭 ⇒ false；用
+        // `cargo test --features webview-debug` 编译时 ⇒ true。若有人把
+        // cfg! 去掉，默认构建这条立即变红。
+        assert_eq!(
+            webview_debug_allowed("dsh.smoothly.desktop.dev"),
+            cfg!(feature = "webview-debug")
+        );
+    }
+
+    #[test]
+    fn debug_marker_is_stable_and_script_facing() {
+        // scripts/connect-dev-webview2.mjs hardcodes the same marker; the
+        // static gate (scripts/test-webview-debug.mjs) compares both files.
+        assert_eq!(WEBVIEW_DEBUG_MARKER, "dsh-desktop-webview-debug");
+    }
+
+    #[test]
+    fn production_identifier_is_refused_even_with_the_feature() {
+        // 负向对照的另一半：即使误把 --features webview-debug 传给正式版，
+        // 端口也不能开。
+        assert!(!webview_debug_allowed(WEBVIEW_DEBUG_PROD_IDENTIFIER));
+    }
 }

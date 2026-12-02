@@ -108,6 +108,17 @@ Windows 上已装正式版时，覆盖安装会动到工作数据。项目支持
 npm run bundle:dev        # = tauri build --config src-tauri/tauri.dev.conf.json --bundles nsis
 ```
 
+需要真实 WebView2 的 CDP 验收（Playwright connectOverCDP）时，用编译期 feature 单独打 debug 构建：
+正式版 `npm run bundle` 永不启用该 feature，release 即使 `devMode=true` 也不会开端口。
+
+```bash
+npm run bundle:dev:webview-debug  # dev 身份 + 固定 loopback CDP 端口 127.0.0.1:9333
+npm run verify:webview-debug      # 断言 Edg/ + 壳内 __DSH_WEBVIEW_DEBUG_MARKER__；
+                                  # 外部 Chrome/Edge 负向对照：--expect-reject
+npm run verify:webview-release    # Windows release 门禁：devMode=true 启动后断言 9333 不监听
+                                  # （CI 由 build.yml 的 windows job 调用，脚本自身也带 --self-test）
+```
+
 `src-tauri/tauri.dev.conf.json` 只覆盖两个顶层字段（深合并到 tauri.conf.json，其余
 配置原样继承）：`productName: "DSH Smoothly Desktop Dev"`、`identifier: "dsh.smoothly.desktop.dev"`。
 由此带来的隔离：
@@ -137,7 +148,7 @@ node_modules 符号链接树、写迁移标记、绝不上移覆盖已有新数�
 ## 本地验证（Linux 可跑的部分）
 
 ```bash
-npm test                 # 全量 42 套（40 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / 升级标记 /
+npm test                 # 全量 43 套（41 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / 升级标记 /
                          #   通知插件 / 控制面 / 代理 / 代理e2e / 启动页设置 / 壳顶栏契约 / 壳不吞页面原生行为
                          #   （拖放与外链，见下）/ 壳引导桩（纯 Node，无浏览器）/ 启动器扫动 / 请求头预算 /
                          #   半截安装自愈 / 副本一致性 / 版本比较 parity /
@@ -148,6 +159,9 @@ npm test                 # 全量 42 套（40 条 node 直接可跑 + 1 条 npm 
                          #   **挂起看护判据**（scripts/test-watchdog-policy.mjs 纯逻辑边界 + scripts/test-watchdog-recovery.mjs
                          #   八场景自测，含 8 个变异自证：启动宽限 5 miss/15s、宽限外 3 miss/9s、dump 前长窗口盘活、
                          #   CPU-aware 有界扩展（忙继续等 / 空闲立刻重启 / 60s ceiling））
+                         #   **WebView2 调试端口门禁**（scripts/test-webview-debug.mjs：webview-debug feature 仅 dev 构建、
+                         #   release bundle 不得启用、lib.rs 激活路径必须在编译期 cfg 后且不看 devMode、固定端口/GPU 策略、
+                         #   Edg/ + 壳内标记 vs 外部 Chrome/Edge 的负向对照 —— 并含 4 个源码变异自证）
                          #   **gh 凭据纪律**（scripts/test-gh-bin-discipline.mjs：裸 gh 缺省扫描 + 消费者兜底 + unit 模板）
                          #   **PAT 过期元数据**（scripts/test-token-meta.mjs：五级分级/退出码、缺失与损坏 ⇒ 未知且
                          #   exit 0、meta 不含 token + 600、每日门控、跃迁式通知的 gh 桩，**含 3 条变异自证**）
