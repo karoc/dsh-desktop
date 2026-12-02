@@ -256,6 +256,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # 0.29.4 W3: a release binary with devMode=true must never expose the
+      # WebView2 CDP port (the compile-time webview-debug feature is not set
+      # by `npm run bundle`). Fails closed if startup evidence is missing.
+      - name: Verify release build rejects WebView2 debug port
+        shell: pwsh
+        run: node scripts/verify-webview-release.mjs
+
       # Layout assertion: the packaged installer must actually contain the
       # bundled Node at the exact path the Rust probe expects.
       - name: Install 7zip (for NSIS inspection)

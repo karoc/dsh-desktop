@@ -8,6 +8,15 @@ edition = "2021"
 name = "dsh_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Dev-only, compile-time isolated WebView2 CDP debugging (0.29.4 W3).
+# Only `npm run bundle:dev:webview-debug` enables it; `npm run bundle`
+# (release) must never pass it. The code additionally refuses the production
+# bundle identifier, so even a misconfigured `--features webview-debug`
+# release build does not open the port. Guarded by scripts/test-webview-debug.mjs.
+default = []
+webview-debug = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
