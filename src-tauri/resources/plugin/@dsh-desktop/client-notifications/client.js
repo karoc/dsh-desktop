@@ -61,6 +61,25 @@ window.__ModuleLoader__.load({
       try { return ctx ? ctx[name] : undefined } catch { return undefined }
     }
 
+    // 2026-12-02 dsh 0.2.3-alpha.3: `uiSession.sessionStatus` is a separate
+    // Cordis service; reading `ctx.uiSession.sessionStatus` without injecting
+    // `'uiSession.sessionStatus'` throws. Resolve the full service name first
+    // via ctx.get(); keep the old nested property as a fallback for versions
+    // where it still lives under uiSession. Optional lookup keeps this plugin
+    // boot-safe (no required inject).
+    function statusService(ctx) {
+      try {
+        if (ctx && typeof ctx.get === 'function') {
+          const direct = ctx.get('uiSession.sessionStatus')
+          if (direct) return direct
+        }
+      } catch { /* fall through to the old nested shape */ }
+      try {
+        const ui = svc(ctx, 'uiSession')
+        return ui && ui.sessionStatus
+      } catch { return undefined }
+    }
+
     function post(path, payload) {
       if (!BRIDGE_PORT || BRIDGE_PORT.startsWith('__DSH')) return Promise.resolve()
       return fetch(`http://127.0.0.1:${BRIDGE_PORT}${path}`, {
@@ -240,12 +259,11 @@ window.__ModuleLoader__.load({
         let statusDiag = false
         function statusOf(id) {
           try {
-            const ui = svc(ctx, 'uiSession')
-            if (!ui) {
-              if (!statusDiag) { statusDiag = true; logEvent('status-missing', null, 'ctx.uiSession undefined') }
+            const obs = statusService(ctx)
+            if (!obs) {
+              if (!statusDiag) { statusDiag = true; logEvent('status-missing', null, 'uiSession.sessionStatus unavailable') }
               return undefined
             }
-            const obs = ui.sessionStatus
             if (!obs || typeof obs.getSnapshot !== 'function') {
               if (!statusDiag) {
                 statusDiag = true
@@ -355,8 +373,7 @@ window.__ModuleLoader__.load({
         // between the UI dot and this store is visible in the shell log.
         setTimeout(() => {
           try {
-            const ui = svc(ctx, 'uiSession')
-            const obs = ui && ui.sessionStatus
+            const obs = statusService(ctx)
             const snap = obs && typeof obs.getSnapshot === 'function' ? obs.getSnapshot() : null
             if (!snap || typeof snap.forEach !== 'function') {
               logEvent('status-dump', null, 'no snapshot')
@@ -528,8 +545,7 @@ window.__ModuleLoader__.load({
         function wireStatus() {
           if (disposed || statusReady) return
           try {
-            const ui = svc(ctx, 'uiSession')
-            const obs = ui && ui.sessionStatus
+            const obs = statusService(ctx)
             if (obs && typeof obs.subscribe === 'function') {
               unsubscribeStatus = obs.subscribe(scan)
               statusReady = true
