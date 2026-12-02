@@ -195,13 +195,20 @@ function readBoardSync(cwd) {
 	if (!isBoardData(parsed)) throw new Error(`kanban: ${path} does not match the KANBAN.json shape (expected { version: 1, cards: [...] })`);
 	return parsed;
 }
-/** Atomically write the board document (tmp + rename). */
-async function writeBoard(cwd, board) {
-	const path = boardPath(cwd);
+/**
+* Atomically write one JSON document (temp file + rename). Shared by the live
+* board and the archive: both are read-modify-write files under the workspace,
+* and a torn write would lose the other writer's change.
+*/
+async function writeJsonAtomic(path, value) {
 	await mkdir(dirname(path), { recursive: true });
 	const tmp = `${path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
-	await writeFile(tmp, JSON.stringify(board, null, 2) + "\n", "utf8");
+	await writeFile(tmp, JSON.stringify(value, null, 2) + "\n", "utf8");
 	await renameWithRetry(tmp, path);
+}
+/** Atomically write the board document (tmp + rename). */
+async function writeBoard(cwd, board) {
+	await writeJsonAtomic(boardPath(cwd), board);
 }
 /**
 * Rename with bounded retry for Windows: the board page polls KANBAN.json and
@@ -240,38 +247,156 @@ async function archiveExcessDone(cwd, board) {
 	const ids = new Set(toArchive.map((card) => card.id));
 	board.cards = board.cards.filter((card) => !ids.has(card.id));
 	const path = archivePath(cwd);
-	await mkdir(dirname(path), { recursive: true });
-	let existing = [];
-	let raw;
-	try {
-		raw = await readFile(path, "utf8");
-	} catch (error) {
-		if (error.code !== "ENOENT") throw error;
-	}
-	if (raw !== void 0) {
-		let parsed;
-		try {
-			parsed = normalizeBoardTimestamps(JSON.parse(raw));
-		} catch (error) {
-			throw new Error(`kanban: archive ${path} is not valid JSON (${error.message}); refusing to overwrite it`);
-		}
-		const archive = parsed;
-		if (archive.version !== 1 || !Array.isArray(archive.archived) || !archive.archived.every(isBoardCard)) throw new Error(`kanban: archive ${path} is not a recognized {version:1, archived:[…]} document; refusing to overwrite it`);
-		existing = archive.archived;
-	}
+	const existing = (await readArchiveDocument(cwd)).archived;
 	const known = new Set(existing.map((card) => card.id));
 	const appended = toArchive.filter((card) => !known.has(card.id));
 	existing.push(...appended);
-	const tmp = `${path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
-	await writeFile(tmp, JSON.stringify({
+	await writeJsonAtomic(path, {
 		version: 1,
 		archived: existing
-	}, null, 2) + "\n", "utf8");
-	await renameWithRetry(tmp, path);
+	});
 	return {
 		count: appended.length,
 		path
 	};
+}
+/**
+* Read and validate the archive document. A missing file yields an empty
+* archive; invalid JSON or an unrecognized shape throws instead of being
+* repaired — the archive is user data, and silently rewriting a file we did
+* not understand is how cards get lost.
+*
+* Timestamps are normalized exactly like the live board's (parseable ISO
+* strings become epoch ms; every other shape violation still fails closed).
+* @param cwd - absolute workspace root.
+* @returns the archive document.
+*/
+async function readArchiveDocument(cwd) {
+	const path = archivePath(cwd);
+	let raw;
+	try {
+		raw = await readFile(path, "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") return {
+			version: 1,
+			archived: []
+		};
+		throw error;
+	}
+	let parsed;
+	try {
+		parsed = normalizeBoardTimestamps(JSON.parse(raw));
+	} catch (error) {
+		throw new Error(`kanban: archive ${path} is not valid JSON (${error.message}); refusing to overwrite it`);
+	}
+	const archive = parsed;
+	if (typeof parsed !== "object" || parsed === null || archive.version !== 1 || !Array.isArray(archive.archived) || !archive.archived.every(isBoardCard)) throw new Error(`kanban: archive ${path} is not a recognized {version:1, archived:[…]} document; refusing to overwrite it`);
+	return {
+		version: 1,
+		archived: archive.archived
+	};
+}
+/** Build a detached {@link ArchiveView} from a document. */
+function archiveViewOf(cwd, archive) {
+	return {
+		path: archivePath(cwd),
+		archived: archive.archived,
+		count: archive.archived.length
+	};
+}
+/**
+* Read one workspace's archive (done cards moved out of the live board).
+* A missing file yields the empty view; a broken document fails loud and is
+* never rewritten.
+*
+* Reads do not take the board lock: every writer commits with an atomic
+* temp-file + rename, so a reader always sees one complete document.
+* @param cwd - absolute workspace root.
+* @returns the archive view.
+*/
+async function readArchive(cwd) {
+	return archiveViewOf(cwd, await readArchiveDocument(cwd));
+}
+/** The editable keys of an archive card; every other key is rejected. */
+const ARCHIVED_CARD_FIELDS = [
+	"title",
+	"description",
+	"summary",
+	"rationale",
+	"rejected",
+	"tags"
+];
+/**
+* Validate an archive edit before any file work. `status`, `id`, `createdAt`
+* and `updatedAt` are structurally out of reach: an archived card is read-only
+* history except for its prose and tags, and `updatedAt` is the edit stamp the
+* mutation writes itself. Unknown keys are rejected too (with a specific error
+* for the forbidden ones) so a caller that meant to change status gets a loud
+* error instead of a no-op.
+*/
+function assertArchivedCardInput(input) {
+	if (typeof input !== "object" || input === null || Array.isArray(input)) throw new TypeError("kanban: archived card update requires a field object");
+	const record = input;
+	for (const key of Object.keys(record)) {
+		if (ARCHIVED_CARD_FIELDS.includes(key)) continue;
+		if (key === "status" || key === "id" || key === "createdAt" || key === "updatedAt") throw new TypeError(`kanban: archived card update cannot change ${key}`);
+		throw new TypeError(`kanban: archived card update does not accept field ${JSON.stringify(key)}`);
+	}
+	if (record.title !== void 0 && typeof record.title !== "string") throw new TypeError("kanban: archived card title must be a string");
+	for (const field of [
+		"description",
+		"summary",
+		"rationale",
+		"rejected"
+	]) if (record[field] !== void 0 && typeof record[field] !== "string") throw new TypeError(`kanban: archived card ${field} must be a string`);
+	if (record.tags !== void 0 && (!Array.isArray(record.tags) || record.tags.some((tag) => typeof tag !== "string"))) throw new TypeError("kanban: tags must be an array of strings");
+	if (input.title !== void 0 && input.title.trim() === "") throw new TypeError("kanban: archived card title must be a non-empty string");
+}
+/**
+* Edit one archived card in place: title, description, summary, rationale,
+* rejected and tags only. `status`, `id` and `createdAt` are immutable (the
+* card stays the done-history record it was), `updatedAt` is bumped, and every
+* other archived card is kept exactly as it was.
+*
+* The write takes the SAME advisory lock as the live board
+* (`KANBAN.json.lock` — one workspace, one mutation at a time) and commits with
+* a temp-file + rename. It does NOT call {@link archiveExcessDone}: editing the
+* archive must never move cards between the board and the archive, and it never
+* removes a card.
+* @param cwd - absolute workspace root.
+* @param id - exact archived card id.
+* @param input - the editable fields.
+* @returns the fresh archive view plus the updated card.
+*/
+async function updateArchivedCard(cwd, id, input) {
+	if (id === "" || id.trim() !== id) throw new TypeError("kanban: archived card id must be a non-empty, untrimmed string");
+	assertArchivedCardInput(input);
+	if (input.title === void 0 && input.description === void 0 && input.summary === void 0 && input.rationale === void 0 && input.rejected === void 0 && input.tags === void 0) throw new TypeError("kanban: archived card update requires at least one field");
+	return await withBoardLock(cwd, async () => {
+		const archive = await readArchiveDocument(cwd);
+		const card = archive.archived.find((candidate) => candidate.id === id);
+		if (card === void 0) throw new Error(`kanban: no archived card with id ${JSON.stringify(id)}`);
+		if (input.title !== void 0) card.title = input.title.trim();
+		for (const field of [
+			"description",
+			"summary",
+			"rationale",
+			"rejected"
+		]) {
+			const value = input[field];
+			if (value === void 0) continue;
+			const trimmed = value.trim();
+			if (trimmed === "") delete card[field];
+			else card[field] = trimmed;
+		}
+		if (input.tags !== void 0) card.tags = normalizeTags(input.tags);
+		card.updatedAt = Date.now();
+		await writeJsonAtomic(archivePath(cwd), archive);
+		return {
+			view: archiveViewOf(cwd, archive),
+			card
+		};
+	});
 }
 /** Build a detached {@link BoardView} from a document. */
 function viewOf$1(cwd, board, archived) {
@@ -1807,6 +1932,14 @@ function registerWebApi(ctx) {
 			handleCounts(req, res).catch((error) => sendRouteError(res, error));
 		}
 	}), "kanban: /kanban/counts");
+	ctx.effect(() => server.register({
+		kind: "prefix",
+		path: "/kanban/archive",
+		handler: (req, res, peer) => {
+			if (rejectUntrusted(ctx, req, res, peer)) return;
+			handleArchive(req, res).catch((error) => sendRouteError(res, error));
+		}
+	}), "kanban: /kanban/archive");
 	async function handleCounts(req, res) {
 		if ((req.method ?? "GET") !== "GET") {
 			sendJson(res, 405, {
@@ -1874,6 +2007,68 @@ function registerWebApi(ctx) {
 				hasOverrides: spec.hasOverrides,
 				overridesPath: noteOverridesPath(cwd)
 			});
+			return;
+		}
+		sendJson(res, 405, {
+			ok: false,
+			error: `kanban: method ${method} not allowed`
+		});
+	}
+	async function handleArchive(req, res) {
+		const method = req.method ?? "GET";
+		if (method === "GET") {
+			const cwd = routeWorkspace(new URL(req.url ?? "/", "http://localhost").searchParams.get("cwd"), res, "GET /kanban/archive");
+			if (cwd === void 0 || !await requireExistingWorkspace(cwd, res)) return;
+			sendJson(res, 200, {
+				ok: true,
+				...await readArchive(cwd)
+			});
+			return;
+		}
+		if (method === "POST") {
+			if (requireJsonContentType(req, res)) return;
+			const raw = await readBody(req);
+			let body;
+			try {
+				body = JSON.parse(raw);
+			} catch (error) {
+				sendJson(res, 400, {
+					ok: false,
+					error: `kanban: invalid JSON body: ${error.message}`
+				});
+				return;
+			}
+			const cwd = routeWorkspace(body.cwd, res, "POST /kanban/archive");
+			if (cwd === void 0 || !await requireExistingWorkspace(cwd, res)) return;
+			try {
+				if (body.op !== "update") throw new TypeError(`kanban: unknown archive op ${JSON.stringify(body.op)}`);
+				if (body.id === void 0) throw new TypeError("kanban: archive update requires id");
+				if (typeof body.id !== "string") throw new TypeError("kanban: archive update id must be a string");
+				for (const field of [
+					"status",
+					"createdAt",
+					"updatedAt"
+				]) if (body[field] !== void 0) throw new TypeError(`kanban: archived card update cannot change ${field}`);
+				const patch = {};
+				if (body.title !== void 0) patch.title = body.title;
+				if (body.description !== void 0) patch.description = body.description;
+				if (body.summary !== void 0) patch.summary = body.summary;
+				if (body.rationale !== void 0) patch.rationale = body.rationale;
+				if (body.rejected !== void 0) patch.rejected = body.rejected;
+				if (body.tags !== void 0) {
+					if (!Array.isArray(body.tags) || body.tags.some((tag) => typeof tag !== "string")) throw new TypeError("kanban: tags must be an array of strings");
+					patch.tags = body.tags;
+				}
+				sendJson(res, 200, {
+					ok: true,
+					...(await updateArchivedCard(cwd, body.id, patch)).view
+				});
+			} catch (error) {
+				sendJson(res, 400, {
+					ok: false,
+					error: error instanceof Error ? error.message : String(error)
+				});
+			}
 			return;
 		}
 		sendJson(res, 405, {
