@@ -129,33 +129,34 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      # W2（0.29.4）：原始树门禁必须在不做任何预同步的检出上通过。
+      # 2026-12-03 前这里在 npm test 前**无条件** sync Cargo.lock，结果是 release-please 合并后的
+      # main 被“修绿”：v0.29.3 tag 实测 package.json/tauri.conf/Cargo.toml 0.29.3、Cargo.lock 0.29.2，
+      # 本地门禁红、CI 却绿。派生文件的同步只允许发生在 release-please 的版本 PR 分支上
+      # （.github/workflows/release-please.yml → scripts/release-pr-sync.mjs，同一 run 复跑本门禁）；
+      # 普通 PR / main / tag 一律只验证原始树。漂移 ⇒ 这里直接红，不再由 CI 悄悄修正。
+      - name: Raw-tree four-version gate（禁止预同步修绿）
+        if: steps.changed.outputs.board_only != 'true'
+        run: node scripts/test-manifest-consistency.mjs
       - run: npm ci
-      - name: Sync derived Cargo.lock version (before npm test)
-        # 2026-10-10：条件原来是"仅 tag"，于是 **release-please 的发布 PR 自己跑 npm test 时**
-        # Cargo.lock 仍是旧版本 ⇒ 四版本一致门禁必然红 ⇒ 本仓的发布 PR 在结构上永远过不了"两项检查全绿"
-        # （历史遗留：这也是 v0.15.0 那次发布事故的同一根因，而当时的修复只覆盖了 tag 构建那一侧）。
-        # 2026-10-16：**条件整个去掉**，任何跑 npm test 的场合都先同步。原因是一条实测出来的死循环：
-        # release-please 只改 package.json / tauri.conf.json / Cargo.toml，**不动 Cargo.lock** ⇒
-        # 合并发布 PR 后的 main 内容就是漂移的 ⇒ 此后**每一个**基于 main 的 PR 都会红在"四处版本一致"
-        # （v0.18.1 实测：PR #164 的 test job 7 秒红）。让派生文件在测试前对齐，比让 CI 常红更诚实 ——
-        # 常红会掩盖真失败。**代价说清楚**：这一门禁因此不再能抓"手改 Cargo.toml 漏改 Cargo.lock"，
-        # 但该漂移不影响任何出厂产物（tag / main 的打包路径本来就先同步；上游那次是 Cargo.lock 停在
-        # 0.15.0 而 Cargo.toml 已 0.16.0，属于**发布产物**层面的问题，仍被这一行挡住）。
-        run: node scripts/sync-cargo-lock-version.mjs
       - run: npm test
         if: steps.changed.outputs.board_only != 'true'
-      # 2026-10-22：CI 辅助逻辑的负向对照。两套脚本都必须能"证明自己会红"，
+      # 2026-10-22：CI 辅助逻辑的负向对照。三套脚本都必须能"证明自己会红"，
       # 否则「修好了 linux-smoke / 给 choco 加了重试」只是口头承诺：
       #   · ci-choco-install 自检：2 次失败后成功 ⇒ 绿；3 次全失败 ⇒ 红；已装 ⇒ 不碰网络；首次成功 ⇒ 只跑 1 次。
       #   · ci-linux-smoke 自检：静默 app / 假 resources / 缺 node / 无 URL / 早退 / 缺 deb ⇒ 必须红；
       #     完整链路 ⇒ 必须绿（用桩二进制 + 桩 xvfb/dbus，不需要真实 WebKitGTK）。
       # 纯 Node、无外部依赖、合计 ~10s，放快层跑，PR 阶段就能挡住"把门禁改成永真"的回归。
-      - name: CI 辅助脚本自检（choco 重试 / linux smoke 判据）
+      # 2026-12-03（W2）：release PR 同步门禁的自测 —— action 输出为空但 open release PR 存在时必须选中
+      # （旧实现会 skip，v0.29.3 tag 的 Cargo.lock 因此停在 0.29.2）；未同步树 ⇒ 门禁必须红、sync 后 ⇒ 绿；
+      # 并用真实 workflow 变异证明 build.yml（原始树门禁 / release needs linux-smoke）与 release-please 接线不会回退。
+      - name: CI 辅助脚本自检（choco 重试 / linux smoke 判据 / release PR 同步）
         if: steps.changed.outputs.board_only != 'true'
         run: |
           node scripts/ci-choco-install.mjs --self-test
           bash scripts/ci-apt.sh --self-test
           node scripts/test-ci-linux-smoke.mjs
+          node scripts/test-release-pr-sync.mjs
       - name: 文档同步（改了壳/manager 行为文件 ⇒ 同 PR 必须改 README，除非打 docs-not-needed 标签）
         if: steps.changed.outputs.board_only != 'true'
         run: |
@@ -304,7 +305,9 @@ jobs:
   # build needed.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    # 2026-12-03（W2）：linux-smoke 是阻断式门禁，但 release 的 needs 里没有它 ⇒ smoke 红仍会出包。
+    # 显式加入依赖（linux-smoke 自身 needs linux，不 skip / 不 continue-on-error）。
+    needs: [windows, linux, linux-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
