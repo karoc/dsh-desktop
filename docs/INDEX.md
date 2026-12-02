@@ -27,7 +27,18 @@
 | 决策理由（为什么这么做、放弃了什么） | [`../.agents/notes/implemented/**`](../.agents/notes/implemented) | 每次非平凡改动一篇；按 class 分目录 |
 | 版本变更 | [`../CHANGELOG.md`](../CHANGELOG.md) | release-please 维护 |
 
-## 二、归档（历史，不再更新；结论仍然有效或已被明确取代）
+## 二、计划与审计（活文档）
+
+| 文件 | 主题 | 状态 |
+|---|---|---|
+| [plans/2026-12-03-long-term-stability.md](plans/2026-12-03-long-term-stability.md) | 长期稳定版 0.29.4 计划（0.2.17/release/WebView2/soak/回滚） | r5 PASS，待实施 |
+| [audits/2026-12-03-long-term-stability.md](audits/2026-12-03-long-term-stability.md) | 首轮独立审计 | FAIL（9 must-fix） |
+| [audits/2026-12-03-long-term-stability-r2.md](audits/2026-12-03-long-term-stability-r2.md) | 第二轮独立审计 | FAIL（9 must-fix） |
+| [audits/2026-12-03-long-term-stability-r3.md](audits/2026-12-03-long-term-stability-r3.md) | 第三轮独立审计 | FAIL（2 must-fix） |
+| [audits/2026-12-03-long-term-stability-r4.md](audits/2026-12-03-long-term-stability-r4.md) | 第四轮独立审计 | FAIL（3 must-fix） |
+| [audits/2026-12-03-long-term-stability-r5.md](audits/2026-12-03-long-term-stability-r5.md) | 第五轮独立审计 | PASS（0 must-fix） |
+
+## 三、归档（历史，不再更新；结论仍然有效或已被明确取代）
 
 | 文件 | 主题 | 结局 |
 |---|---|---|
