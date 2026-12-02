@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.29.4](https://github.com/karoc/dsh-desktop/compare/v0.29.3...v0.29.4) (2026-12-02)
+
+
+### Bug Fixes
+
+* **release:** 原始树门禁 + release PR 同 run 同步 Cargo.lock（0.29.4 W2） ([#350](https://github.com/karoc/dsh-desktop/issues/350)) ([a0d7342](https://github.com/karoc/dsh-desktop/commit/a0d7342a15dbcd92ef436dc3210a1d48edfad473))
+
 ## [0.29.3](https://github.com/karoc/dsh-desktop/compare/v0.29.2...v0.29.3) (2026-12-02)
 
 
