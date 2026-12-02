@@ -1,7 +1,5 @@
 # Smoothly Kanban
 
-English | [简体中文](README.zh.md)
-
 [![license MIT](https://img.shields.io/npm/l/dsh-kanban.svg)](LICENSE)
 
 Smoothly Kanban（**思磨力看板**）is an **external** DeepSeek Harness plugin: a cross-session, cross-branch, persistent **plan / todo kanban board**.
@@ -11,7 +9,7 @@ When you chat with an agent (in dsh, Codex, Claude Code, …) you produce lots o
 `dsh-kanban` sinks plans and todos into a **`KANBAN.json` file at the workspace root** (git-trackable, human-editable, survives sessions) and gives you two ways to maintain it:
 
 - **Model entry**: 4 model-facing tools (`board_list` / `board_add` / `board_update` / `board_remove`) so the model records plan steps and todos while talking.
-- **Web entry**: a 「思磨力看板」 entry in the dsh Web GUI sidebar's **global panels** section that renders a **three-column board page** (To do / In progress / Done) in the centre column, with search + status/tag filtering, view, status move (incl. mark done), add, and delete.
+- **Web entry**: a 「思磨力看板」 entry in the dsh Web GUI sidebar's **global panels** section that renders a **three-column board page** (To do / In progress / Done) in the centre column, with search + status/tag filtering, view/edit, status move (incl. mark done), archive reading/editing, add, and delete.
 
 The same `KANBAN.json` is shared by the model tools and the Web page, so **what the model writes, the page shows; what you check off on the page, the model reads next time.**
 
@@ -201,7 +199,9 @@ shipped, not part of the user-facing `test` chain).
   (including the description) opens a detail Modal where the full content is
   laid out in labeled sections (icon + label + newline-preserving body), plus
   status, tags, source session and created/updated times — a comfortable
-  reading view;
+  reading view; the same dialog has an **Edit** mode for title, description,
+  what/why/rejected, status and tags, with draft-safe polling and focus return;
+  the header's **Archive** button opens the archived-card repair surface;
 - An add form at the bottom: title + the three what/why/rejected inputs laid
   out in one row of three columns;
 - **Silent auto-refresh**: while open, the page polls every 15s and diffs by a
@@ -212,7 +212,14 @@ shipped, not part of the user-facing `test` chain).
 - The page reads/writes the same `KANBAN.json` through the host-registered
   `/kanban/api` and `/kanban/counts` webServer routes (GET read, POST
   add/update/remove) — independent of built-in dsh RPC, so official upgrades
-  don't touch it.
+  don't touch it;
+- The host also exposes the **archive** (done cards moved to
+  `.agents/notes/archive.json`): `GET /kanban/archive?cwd=` returns
+  `{ path, archived, count }`, and `POST /kanban/archive` updates one archived
+  card's title/description/what/why/rejected/tags. `status`, `id` and
+  `createdAt` are immutable; the write uses the same `KANBAN.json.lock` and
+  atomic rename as the live board, and a broken archive fails loud instead of
+  being overwritten. Cards are never deleted or moved by an archive edit.
 
 ### Data file
 
@@ -298,7 +305,7 @@ package.json            # dsh.bundle (patch) + dsh.client (web) + exports["./cli
 tsdown.config.ts        # self-contained build: node half + module-table client bundle
 src/board-core.ts       # KANBAN.json domain: read/write, validation, card CRUD,
                         #   missingCardFields completeness rule (shared)
-src/index.ts            # host half: 4 model tools + /kanban/api webServer route
+src/index.ts            # host half: 4 model tools + /kanban/* webServer routes
 src/client/index.ts     # client apply: global panel (sidebar glyph + 'main' occupant)
 src/client/BoardPage.tsx       # three-column board component (+ missing-field hints)
 src/client/board-view.ts       # pure ordering / search / filter / done-window rules (unit-tested)
