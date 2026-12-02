@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.29.5](https://github.com/karoc/dsh-desktop/compare/v0.29.4...v0.29.5) (2026-12-02)
+
+
+### Chores
+
+* **dev:** compile-time webview-debug CDP port + release rejection gate ([1013a27](https://github.com/karoc/dsh-desktop/commit/1013a2739752b476b8c2733d7e5058d63ba76e3d))
+
 ## [0.29.4](https://github.com/karoc/dsh-desktop/compare/v0.29.3...v0.29.4) (2026-12-02)
 
 
