@@ -39,6 +39,7 @@ import {
   appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync,
   readFileSync, readSync, renameSync, statSync, writeFileSync,
 } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -189,21 +190,35 @@ function secureDir(dir) {
   const marker = join(dir, '.acl-ok')
   if (existsSync(marker)) return
   // One-time owner-only ACL; afterwards every file the probe creates inherits it.
-  try {
-    execFileSync('icacls', [dir, '/inheritance:r', '/grant:r', `${windowsIdentity()}:(OI)(CI)F`], {
-      encoding: 'utf8', timeout: 20_000, windowsHide: true,
-    })
-  } catch {
-    throw new Error('icacls failed to restrict the soak data dir')
-  }
+  setOwnerOnlyAcl(dir, { directory: true })
   writeFileSync(marker, 'owner-only\n', { mode: 0o600 })
   try { chmodSync(marker, 0o600) } catch { /* Windows chmod only toggles read-only */ }
 }
 
+// Owner-only ACL. `/inheritance:r` alone keeps *explicit* ACEs (CodexSandboxUsers and
+// an unresolved sandbox SID were observed on the first soak machine), so first `/reset`
+// (drop every explicit ACE, re-inherit parent defaults), then disable inheritance and
+// grant only the current user. `/T` is deliberately NOT used: it emptied child DACLs
+// on this machine. Children created later inherit the directory grant.
 function windowsIdentity() {
   if (process.env.USERDOMAIN && process.env.USERNAME) return `${process.env.USERDOMAIN}\\${process.env.USERNAME}`
   if (process.env.USERNAME) return process.env.USERNAME
   throw new Error('cannot determine Windows identity for ACL')
+}
+
+function setOwnerOnlyAcl(target, { directory }) {
+  const identity = windowsIdentity()
+  const commands = [
+    ['icacls', String(target), '/reset'],
+    ['icacls', String(target), '/inheritance:r', '/grant:r', directory ? `${identity}:(OI)(CI)F` : `${identity}:F`],
+  ]
+  for (const argv of commands) {
+    try {
+      execFileSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: 20_000, windowsHide: true })
+    } catch {
+      throw new Error('owner-only ACL failed')
+    }
+  }
 }
 
 // Scope/restarts contain workspace paths and are required to be 0600 (W4.5). They are
@@ -216,13 +231,7 @@ function secureExistingFile(file) {
     if (!soak.modeIsSecure(mode)) throw new Error(`${file} is not 0600`)
     return
   }
-  try {
-    execFileSync('icacls', [file, '/inheritance:r', '/grant:r', `${windowsIdentity()}:F`], {
-      encoding: 'utf8', timeout: 20_000, windowsHide: true,
-    })
-  } catch {
-    throw new Error('icacls failed to restrict a soak file')
-  }
+  setOwnerOnlyAcl(file, { directory: false })
 }
 
 function writeSecureFile(file, content) {
@@ -313,7 +322,11 @@ function listReportEntries(runtimeDir) {
         const name = current.relative === '' ? entry.name : `${current.relative}/${entry.name}`
         let mtimeMs = 0
         try { mtimeMs = statSync(join(current.absolute, entry.name)).mtimeMs } catch { mtimeMs = 0 }
-        entries.push({ name, kind: entry.isDirectory() ? 'dir' : entry.isFile() ? 'file' : 'other', mtimeMs })
+        // Persist a short hash, never the report name: plenty of report paths contain
+        // long opaque segments that the redactor would rewrite, which would make every
+        // report look new on the next run (observed on the first real Windows run).
+        const id = createHash('sha256').update(name).digest('hex').slice(0, 16)
+        entries.push({ id, kind: entry.isDirectory() ? 'dir' : entry.isFile() ? 'file' : 'other', mtimeMs })
         if (entry.isDirectory()) stack.push({ absolute: join(current.absolute, entry.name), relative: name })
       }
     }
@@ -388,7 +401,7 @@ async function collectWindowsSnapshot({ runtimeDir, shellExe }) {
     "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8",
     "$ErrorActionPreference='Stop'",
     '$ws=@{}',
-    'Get-Process -ErrorAction SilentlyContinue | ForEach-Object { try { $ws[[int]$_.Id]=[int64]$_.WorkingSet64 } catch {} }',
+    'Get-Process -ErrorAction SilentlyContinue | ForEach-Object { try { $ws[([int]$_.Id)]=[int64]$_.WorkingSet64 } catch {} }',
     "$boot=''",
     "try { $boot=[string](Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters' -Name BootId -ErrorAction Stop).BootId } catch {}",
     "$lastBoot=''",
@@ -397,7 +410,7 @@ async function collectWindowsSnapshot({ runtimeDir, shellExe }) {
     "$logon=''",
     "try { $logon=((whoami.exe /logonid) -split ':' | Select-Object -Last 1).Trim() } catch {}",
     `$wanted=@('node.exe','msedgewebview2.exe','${quoted(shellExe)}')`,
-    `$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $wanted -contains $_.Name -or $_.Name -in @('dsh-desktop-dev.exe','dsh-desktop.exe') } | ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; ppid=[int]$_.ParentProcessId; name=[string]$_.Name; cmd=[string]$_.CommandLine; start=[string]$_.CreationDate; ws=[int64]($ws[[int]]$_.ProcessId) } }`,
+    `$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $wanted -contains $_.Name -or $_.Name -in @('dsh-desktop-dev.exe','dsh-desktop.exe') } | ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; ppid=[int]$_.ParentProcessId; name=[string]$_.Name; cmd=[string]$_.CommandLine; start=[string]$_.CreationDate; ws=[int64]($ws[([int]$_.ProcessId)]) } }`,
     "$identity=$(if ($logon) { $logon } else { $sessionId })",
     '[pscustomobject]@{ bootId=$boot; lastBoot=$lastBoot; loginSession=$identity; processes=@($procs) } | ConvertTo-Json -Compress -Depth 5',
   ].join('; ')
@@ -798,7 +811,7 @@ async function runOnce(options) {
       ts: iso(nowMs),
       result: 'probe-error',
       error: 'process-snapshot',
-      detail: soak.redactSecrets(String(err?.message ?? err)).slice(0, 200),
+      detail: soak.redactSecrets(`${String(err?.stderr ?? '')}\n${String(err?.message ?? err)}`.trim()).slice(0, 500),
       simulated,
     }
     if (state) {
@@ -913,17 +926,17 @@ async function runOnce(options) {
 
   const reports = listReportEntries(runtimeDir)
   if (!reports.ok) probeErrors.push('reports-unreadable')
-  let newReportNames = []
+  let newReportEntries = []
   if (reports.ok) {
     const baseline = new Set(state.reports.baseline ?? [])
     const baselineInitialized = state.window.startMs !== null
       && Number.isFinite(state.reports.baselineAtMs)
       && state.reports.baselineAtMs >= state.window.startMs
     if (!windowPending && !windowStartedNow && baselineInitialized) {
-      newReportNames = reports.entries.map((entry) => entry.name).filter((name) => !baseline.has(name))
-      if (newReportNames.length > 0) addToken(runAlerts, 'new-report-entry', newReportNames.length)
+      newReportEntries = reports.entries.filter((entry) => !baseline.has(entry.id))
+      if (newReportEntries.length > 0) addToken(runAlerts, 'new-report-entry', newReportEntries.length)
     }
-    state.reports.baseline = reports.entries.map((entry) => entry.name).slice(0, 500)
+    state.reports.baseline = reports.entries.map((entry) => entry.id).slice(0, 500)
     state.reports.baselineAtMs = windowPending || windowStartedNow ? nowMs : (state.reports.baselineAtMs ?? nowMs)
   }
 
@@ -1243,8 +1256,9 @@ async function runOnce(options) {
       missing: [...logResult.missing],
     },
     reports: {
-      newEntries: newReportNames.length,
-      names: newReportNames.slice(0, 10),
+      newEntries: newReportEntries.length,
+      newDirs: newReportEntries.filter((entry) => entry.kind === 'dir').length,
+      newFiles: newReportEntries.filter((entry) => entry.kind === 'file').length,
       baselineEntries: (state.reports.baseline ?? []).length,
     },
     usage: usage

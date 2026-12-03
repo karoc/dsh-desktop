@@ -83,7 +83,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\soak\register-task.p
 - `excludeSessionIds` / `excludeSessionPrefixes` / `excludeTitlePrefixes` 用来排除 agent/Lead/test 自造活动。
 - `userConfirmed` 必须是布尔；`false` 时使用量无效（结论最多 IDLE）。
 - **未知 workspace 有窗口内活动 ⇒ usage 无效 ⇒ 不能 PASS**；只对未知 workspace fail-closed，allowlist 内的任意用户 session 都算用户会话（除非命中排除项）。
-- 文件在读取时会被强制为 0600；损坏/相对路径/空 allowlist 直接 exit 2。
+- 文件在读取时会被强制为 0600（Windows：先 `icacls /reset` 去掉历史显式 ACE，再 `/inheritance:r /grant:r <current user>`，仅当前用户，不继承父目录；已验证会清掉 CodexSandboxUsers/未解析沙箱 SID）；损坏/相对路径/空 allowlist 直接 exit 2。
 
 ## 6. soak-restarts.json
 

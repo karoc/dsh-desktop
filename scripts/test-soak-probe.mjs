@@ -735,6 +735,7 @@ function auditProbeSources({ probeSource, parseSource }) {
   need(/method:\s*'GET'/.test(probeSource), 'liveness request must be an explicit GET')
   need(/NODE_OPTIONS/.test(parseSource) && /--report-on-fatalerror/.test(parseSource), 'NODE_OPTIONS exclusion must be in the pure parser')
   need(/0o600/.test(probeSource), 'probe must write 0600 files')
+  need(/'\/reset'/.test(probeSource) && /'\/inheritance:r'/.test(probeSource), 'Windows ACL must reset and replace the DACL (owner-only)')
   need(/'reports'|runtime\/reports/.test(probeSource), 'probe must inspect runtime/reports')
   need(/msedgewebview2\.exe/.test(probeSource), 'process collection must include WebView2')
   need(/server-manager/.test(parseSource), 'manager matching must be in the pure parser')
@@ -755,11 +756,12 @@ check('源码审计负向对照：POST、/alive、/shell/quit、fs 导入、0o64
     ['fs import', realParseSource + "\nimport { readFileSync } from 'node:fs'\n"],
     ['0o644', realProbeSource.replaceAll('0o600', '0o644')],
     ['no NODE_OPTIONS', realParseSource.replaceAll('--report-on-fatalerror', '--report-something')],
+    ['inheritance-only ACL', realProbeSource.replace("'/reset'", "'/setowner'")],
   ]
   for (const [label, mutated] of mutations) {
     const failuresForMutation = auditProbeSources({
-      probeSource: label === 'fs import' || label === 'no NODE_OPTIONS' ? realProbeSource : mutated,
-      parseSource: label === 'fs import' || label === 'no NODE_OPTIONS' ? mutated : realParseSource,
+      probeSource: ['fs import', 'no NODE_OPTIONS'].includes(label) ? realProbeSource : mutated,
+      parseSource: ['fs import', 'no NODE_OPTIONS'].includes(label) ? mutated : realParseSource,
     })
     assert.ok(failuresForMutation.length > 0, `mutation ${label} must be caught`)
   }
@@ -1058,7 +1060,8 @@ check('集成：已有 reports 目录中的新文件也计入失败（递归）'
   const run = runProbe(fx, START + 5 * MINUTE)
   assert.equal(run.status, 1)
   assert.equal(run.record.reports.newEntries, 1)
-  assert.deepEqual(run.record.reports.names, ['manager-crash-1/evidence.txt'])
+  assert.equal(run.record.reports.newFiles, 1)
+  assert.equal('names' in run.record.reports, false, 'report names must not be persisted')
 })
 check('集成：归档卡也计入使用量；归档文件坏 ⇒ usage 无效', () => {
   const all = usageBoard().cards
