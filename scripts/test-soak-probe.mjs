@@ -688,10 +688,10 @@ check('summary：窗口未开始 ⇒ started=false（不伪造开始时间）', 
   assert.equal(summary.window.startedAt, null)
   assert.match(soak.renderSummaryMarkdown(summary), /awaiting the dev app/)
 })
-check('self-stop 命令：先 disable 再 end（只 End 会被 5min 重复再次拉起）；非法任务名拒绝', () => {
+check('self-stop 命令：只 disable（/End 会杀掉正在写 summary 的本次探针，且会被 5min 重复拉起）', () => {
   const commands = soak.formatSelfStopCommands('DSH-Desktop-Soak')
   assert.deepEqual(commands.disable, ['schtasks', '/Change', '/TN', 'DSH-Desktop-Soak', '/DISABLE'])
-  assert.deepEqual(commands.end, ['schtasks', '/End', '/TN', 'DSH-Desktop-Soak'])
+  assert.equal('end' in commands, false)
   assert.throws(() => soak.formatSelfStopCommands('x; rm -rf /'), /invalid/)
   assert.throws(() => soak.formatSelfStopCommands(''), /invalid/)
 })

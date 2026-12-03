@@ -1093,11 +1093,12 @@ export function renderSummaryMarkdown(summary) {
 }
 
 /**
- * Format the self-stop commands as argv (execFile, never a shell string).
- * Disabling the task is the actual stop: `schtasks /End` only kills the current run and
- * the 5-minute repetition would fire again. The task is left registered (evidence).
+ * Format the self-stop command as argv (execFile, never a shell string).
+ * Disabling the task is the actual stop: `schtasks /End` would kill the currently
+ * executing probe (possibly before the summary is written) and the 5-minute repetition
+ * would start it again anyway. The task is left registered (evidence).
  * @param {string} taskName - Windows Task Scheduler task name.
- * @returns {{disable: string[], end: string[]}}
+ * @returns {{disable: string[]}}
  */
 export function formatSelfStopCommands(taskName) {
   if (typeof taskName !== 'string' || !/^[A-Za-z0-9 ._-]{1,120}$/.test(taskName)) {
@@ -1105,7 +1106,6 @@ export function formatSelfStopCommands(taskName) {
   }
   return {
     disable: ['schtasks', '/Change', '/TN', taskName, '/DISABLE'],
-    end: ['schtasks', '/End', '/TN', taskName],
   }
 }
 

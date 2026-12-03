@@ -789,6 +789,20 @@ async function runOnce(options) {
   }
   const scope = scopeRead.scope
   if (state?.completedAtMs && !options.final) {
+    // A previous completion may have failed to disable the task; retry here instead of
+    // re-running the probe every 5 minutes until the 240h task duration ends.
+    if (state.selfStop?.status === 'failed' && options.selfStop && options.taskName && !options.dryRun && !simulated) {
+      const commands = soak.formatSelfStopCommands(options.taskName)
+      try {
+        await runCommand(commands.disable)
+        state.selfStop = { status: 'disabled', taskName: options.taskName, retried: true }
+        writeJsonSecure(statePath, state)
+        const summaryRead = readJsonFile(summaryJsonPath)
+        if (summaryRead.exists && summaryRead.value && typeof summaryRead.value === 'object') {
+          writeJsonSecure(summaryJsonPath, { ...summaryRead.value, selfStop: state.selfStop })
+        }
+      } catch { /* keep 'failed'; the next run retries */ }
+    }
     return {
       exitCode: 0,
       record: {
@@ -1126,14 +1140,7 @@ async function runOnce(options) {
         } catch {
           selfStop = { status: 'failed', taskName: options.taskName, step: 'disable' }
         }
-        if (!selfStop) {
-          let ended = false
-          try {
-            await runCommand(commands.end)
-            ended = true
-          } catch { ended = false }
-          selfStop = { status: 'disabled', taskName: options.taskName, ended }
-        }
+        if (!selfStop) selfStop = { status: 'disabled', taskName: options.taskName }
       }
     } else {
       selfStop = { status: 'not-due' }
