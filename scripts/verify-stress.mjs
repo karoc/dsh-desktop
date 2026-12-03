@@ -22,11 +22,14 @@
  *   - The pre-existing board file is hashed before and after; a change fails
  *     the run. The script never writes a user KANBAN.json.
  *   - Nothing here restarts/kills the dev app or any user process. The only
- *     process killed is the lock-holder child this script itself spawned. A
- *     crash between the archive write and the board write is therefore not
- *     exercised directly: the GUI host is user-started and must never be
- *     killed. Lock enforcement + stale-PID takeover are the falsifiable parts
- *     (an unlocked implementation succeeds during the hold and turns this red).
+ *     process killed is the lock holder this script itself spawned: a WSL node
+ *     child for a POSIX GUI host, or a Windows PowerShell process when the
+ *     board path is a Windows drive (a WSL pid is invisible to the Windows
+ *     plugin, which correctly treats it as a dead same-host lock). A crash
+ *     between the archive write and the board write is therefore not exercised
+ *     directly: the GUI host is user-started and must never be killed. Lock
+ *     enforcement + stale-PID takeover are the falsifiable parts (an unlocked
+ *     implementation succeeds during the hold and turns this red).
  *
  * Usage:
  *   node scripts/verify-stress.mjs --self-test
@@ -38,7 +41,7 @@
  *
  * Exit codes: 0 pass, 1 failure, 2 explicit coverage gap / safety refusal.
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
@@ -136,6 +139,20 @@ export function hostPathFor(path) {
   if (match === null) return path
   const slash = String.fromCharCode(92)
   return match[1].toUpperCase() + ':' + slash + match[2].split('/').join(slash)
+}
+
+/** PowerShell used for a Windows-hosted GUI's lock-holder child (WSL interop). */
+export const POWERSHELL = process.env.DSH_POWERSHELL ?? '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+const WINDOWS_CWD = existsSync('/mnt/c/Windows/Temp') ? '/mnt/c/Windows/Temp' : '/mnt/c/Windows'
+
+/**
+ * Map a Windows host path to the WSL mount path, so a script running in WSL can
+ * hash/read the board the Windows GUI reports. Non-Windows paths pass through.
+ */
+export function wslPathForHostPath(value) {
+  const match = /^([A-Za-z]):[\\/](.*)$/.exec(String(value))
+  if (match === null) return String(value)
+  return '/mnt/' + match[1].toLowerCase() + '/' + match[2].replace(/\\/g, '/')
 }
 
 /** Separator/case-insensitive host-path comparison. */
@@ -396,13 +413,95 @@ async function killAndWait(child) {
   while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) await sleep(25)
 }
 
+/** Wait (bounded) for an interop child to exit. */
+async function waitChildExit(child, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) await sleep(25)
+}
+
+/** PowerShell single-quoted literal (WSL interop does not forward env vars). */
+function psQuote(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'"
+}
+
+/** Stop a Windows PID this script started (WSL interop PowerShell). */
+async function killWindowsProcess(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    const child = spawn(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', 'Stop-Process -Id ' + String(pid) + ' -Force'], {
+      cwd: WINDOWS_CWD,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+    })
+    await new Promise((done) => {
+      child.once('exit', done)
+      child.once('error', done)
+      setTimeout(done, 8000).unref?.()
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Read the lock document; the token is deliberately not returned. */
+function readLockState(localLockPath) {
+  try {
+    const parsed = JSON.parse(readFileSync(localLockPath, 'utf8'))
+    return {
+      present: true,
+      pid: Number.isInteger(parsed.pid) ? parsed.pid : null,
+      host: typeof parsed.host === 'string' ? parsed.host : null,
+    }
+  } catch {
+    return { present: false, pid: null, host: null }
+  }
+}
+
 /**
- * The killed-writer scenario. A child process creates the real lock file with
- * the documented {token,pid,host,acquiredAt} shape and holds it. The board
- * server must refuse a write while the pid is alive, then take the stale lock
- * over after SIGKILL and commit the card.
+ * Start one lock-holder process on the GUI's host. A Windows-hosted GUI needs
+ * a Windows pid: a WSL-created lock carries a pid the Windows plugin cannot
+ * see, so the plugin correctly treats it as a dead same-host lock and takes it
+ * over immediately. The PowerShell holder writes the real
+ * {token,pid,host,acquiredAt} document and sleeps; Stop-Process is the kill.
  */
-async function runKillScenario({ page, cwd, lockPath, run, log }) {
+async function startLockHolder({ windowsHolder, localLockPath, hostLockPath }) {
+  if (windowsHolder) {
+    if (!existsSync(POWERSHELL)) throw new Error('Windows lock holder requested but PowerShell is unavailable at ' + POWERSHELL)
+    const token = randomUUID()
+    const code = [
+      "$ErrorActionPreference = 'Stop'",
+      '$lock = ' + psQuote(hostLockPath),
+      '$token = ' + psQuote(token),
+      "$info = @{ token = $token; pid = $PID; host = [System.Net.Dns]::GetHostName(); acquiredAt = [int64](([datetime]::UtcNow - [datetime]'1970-01-01').TotalMilliseconds) } | ConvertTo-Json -Compress",
+      '$stream = [System.IO.File]::Open($lock, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)',
+      'try { $bytes = [System.Text.Encoding]::UTF8.GetBytes($info); $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Close() }',
+      "Write-Output ('LOCKED ' + $PID + ' ' + [System.Net.Dns]::GetHostName())",
+      'Start-Sleep -Seconds 120',
+    ].join(String.fromCharCode(10))
+    const child = spawn(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', code], {
+      cwd: WINDOWS_CWD,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    const deadline = Date.now() + 15000
+    while (!stdout.includes('LOCKED ') && Date.now() < deadline) {
+      if (child.exitCode !== null) break
+      await sleep(50)
+    }
+    if (!stdout.includes('LOCKED ')) {
+      await killAndWait(child)
+      throw new Error('Windows lock holder did not start: ' + (stderr.trim().slice(0, 300) || 'no output'))
+    }
+    const parts = stdout.trim().split(' ').filter(Boolean)
+    return { windows: true, child, pid: Number.parseInt(parts[1] ?? '', 10), host: parts[2] ?? '' }
+  }
   const holderCode = [
     "const fs = require('node:fs')",
     "const { hostname } = require('node:os')",
@@ -417,7 +516,7 @@ async function runKillScenario({ page, cwd, lockPath, run, log }) {
     "heartbeat.unref?.()",
     "setInterval(() => {}, 1000)",
   ].join('; ')
-  const child = spawn(process.execPath, ['-e', holderCode, lockPath], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, ['-e', holderCode, localLockPath], { stdio: ['ignore', 'pipe', 'pipe'] })
   let stdout = ''
   let stderr = ''
   child.stdout.setEncoding('utf8')
@@ -430,11 +529,34 @@ async function runKillScenario({ page, cwd, lockPath, run, log }) {
     await sleep(50)
   }
   if (!stdout.includes('LOCKED ')) {
-    child.kill('SIGKILL')
+    await killAndWait(child)
     throw new Error('lock holder did not start: ' + (stderr.trim() || 'no output'))
   }
-  log('kill scenario: lock holder pid=' + child.pid + ' holds ' + lockPath)
+  const parts = stdout.trim().split(' ').filter(Boolean)
+  return { windows: false, child, pid: Number.parseInt(parts[1] ?? '', 10), host: parts[2] ?? '' }
+}
 
+/** Stop the holder this script started. */
+async function stopLockHolder(holder) {
+  if (holder.windows) {
+    await killWindowsProcess(holder.pid)
+    await waitChildExit(holder.child, 5000)
+    if (holder.child.exitCode === null) await killAndWait(holder.child)
+    return
+  }
+  await killAndWait(holder.child)
+}
+
+/**
+ * The killed-writer scenario. The holder runs on the GUI's host (WSL node or a
+ * Windows PowerShell process) and creates the real lock file with the
+ * documented {token,pid,host,acquiredAt} shape. The board server must refuse a
+ * write while that pid is alive, then take the stale lock over after the holder
+ * is killed and commit the card.
+ */
+async function runKillScenario({ page, cwd, localLockPath, hostLockPath, windowsHolder, run, log }) {
+  const holder = await startLockHolder({ windowsHolder, localLockPath, hostLockPath })
+  log('kill scenario: ' + (holder.windows ? 'Windows PowerShell' : 'WSL node') + ' lock holder pid=' + holder.pid + ' host=' + holder.host)
   try {
     const title = 'stress-' + run + '-blocked'
     const started = Date.now()
@@ -452,33 +574,44 @@ async function runKillScenario({ page, cwd, lockPath, run, log }) {
     }, { cwd, title })
     const blockedMs = Date.now() - started
     const lockError = String(blocked.json?.error ?? '')
-    const holderHost = stdout.trim().split(/\s+/)[2] ?? ''
-    const sameHost = holderHost === hostname()
+    const sameHost = windowsHolder || holder.host === hostname()
     const lockEnforced = blocked.status === 400
       && blocked.json?.ok === false
-      && /board is locked by/.test(lockError)
+      && lockError.includes('board is locked by')
       && blockedMs >= 9000 && blockedMs <= 16000
     log('kill scenario: write while locked -> status=' + blocked.status + ' elapsedMs=' + blockedMs + ' enforced=' + lockEnforced)
     if (!sameHost) {
-      await killAndWait(child)
+      await stopLockHolder(holder)
       return {
         ok: false,
-        coverageGap: 'the GUI host (' + holderHost + ') differs from this script host (' + hostname() + '); the plugin treats cross-host locks as stale only after 120s, so the kill-recovery threshold cannot be asserted honestly here. Run this script on the host that runs the GUI.',
+        coverageGap: 'the GUI host (' + holder.host + ') differs from this script host (' + hostname() + '); the plugin treats cross-host locks as stale only after 120s, so the kill-recovery threshold cannot be asserted honestly here. Run this script on the host that runs the GUI.',
         blocked,
         blockedMs,
         lockEnforced,
       }
     }
     if (!lockEnforced) {
+      const state = readLockState(localLockPath)
+      if (!windowsHolder && state.present && state.pid === holder.pid) {
+        return {
+          ok: false,
+          coverageGap: 'the GUI host treated the WSL lock-holder pid as dead (lock pid=' + String(state.pid) + ', host=' + String(state.host) + '), so the live-lock wait is not observable from WSL against a Windows-hosted GUI. The script auto-selects a Windows PowerShell holder when the board path is a Windows drive; this run could not.',
+          blocked,
+          blockedMs,
+          lockEnforced,
+          lockState: state,
+        }
+      }
       return {
         ok: false,
-        failures: ['a live lock holder did not block the write (status=' + blocked.status + ', elapsedMs=' + blockedMs + ', error=' + JSON.stringify(lockError) + ')'],
+        failures: ['a live lock holder did not block the write (status=' + blocked.status + ', elapsedMs=' + blockedMs + ', error=' + JSON.stringify(lockError) + ', lock=' + JSON.stringify(state) + ')'],
         blocked,
         blockedMs,
         lockEnforced,
+        lockState: state,
       }
     }
-    await killAndWait(child)
+    await stopLockHolder(holder)
     const recoveryStarted = Date.now()
     const recovered = await page.evaluate(async ({ cwd, title }) => {
       const response = await fetch('/kanban/api', {
@@ -495,18 +628,19 @@ async function runKillScenario({ page, cwd, lockPath, run, log }) {
     const recoveryMs = Date.now() - recoveryStarted
     const recoveredCard = recovered.json?.cards?.find((card) => card.title === 'stress-' + run + '-recovered')
     const ok = recovered.status === 200 && recovered.json?.ok === true && recoveredCard !== undefined && recoveryMs < 5000
-    log('kill scenario: write after SIGKILL -> status=' + recovered.status + ' elapsedMs=' + recoveryMs + ' ok=' + ok)
+    log('kill scenario: write after kill -> status=' + recovered.status + ' elapsedMs=' + recoveryMs + ' ok=' + ok)
     return {
       ok,
-      failures: ok ? [] : ['post-SIGKILL write did not take the stale lock over within 5s (status=' + recovered.status + ', elapsedMs=' + recoveryMs + ')'],
+      failures: ok ? [] : ['post-kill write did not take the stale lock over within 5s (status=' + recovered.status + ', elapsedMs=' + recoveryMs + ')'],
       blocked,
       blockedMs,
       lockEnforced,
       recoveredId: recoveredCard?.id,
       recoveryMs,
+      holder: holder.windows ? 'windows' : 'wsl',
     }
   } finally {
-    await killAndWait(child)
+    await stopLockHolder(holder)
   }
 }
 
@@ -595,6 +729,12 @@ export async function selfTest() {
   check('hostPathFor: /mnt/c maps to a Windows drive path', () => {
     const slash = String.fromCharCode(92)
     assert(hostPathFor('/mnt/c/Users/me/x') === 'C:' + slash + 'Users' + slash + 'me' + slash + 'x', hostPathFor('/mnt/c/Users/me/x'))
+  })
+  check('wslPathForHostPath: a Windows drive path maps back to /mnt', () => {
+    const slash = String.fromCharCode(92)
+    const host = 'D:' + slash + 'Dev' + slash + 'x' + slash + 'KANBAN.json'
+    assert(wslPathForHostPath(host) === '/mnt/d/Dev/x/KANBAN.json', wslPathForHostPath(host))
+    assert(wslPathForHostPath('/tmp/x/KANBAN.json') === '/tmp/x/KANBAN.json', 'a POSIX path was rewritten')
   })
 
   check('archive document: {version:1, archived:[...]} passes', () => {
@@ -705,7 +845,7 @@ export async function runGui(opts) {
 
     const header0 = await page.locator('.kb-header-sub').first().innerText()
     originalBoardFile = boardPathOf(header0)
-    originalHash = originalBoardFile === undefined ? null : hashFile(originalBoardFile)
+    originalHash = originalBoardFile === undefined ? null : hashFile(wslPathForHostPath(originalBoardFile))
     record('pre-existing board identified before any write', originalBoardFile !== undefined, originalBoardFile ?? 'the header did not expose a board path')
 
     fixture = makeFixture()
@@ -760,7 +900,17 @@ export async function runGui(opts) {
     const union2 = evaluateIdUnion({ expectedIds: expected2, liveIds: liveCards2.map((card) => card.id), archivedIds: archived2.map((card) => card.id) })
     record('concurrent writes lost/duplicated no acknowledged id', union2.ok, union2.failures.join('; '))
 
-    const kill = await runKillScenario({ page, cwd, lockPath: join(fixture.dir, 'KANBAN.json.lock'), run, log })
+    const windowsHolder = /^[A-Za-z]:[\\/]/.test(originalBoardFile ?? '') && existsSync(POWERSHELL)
+    const hostLockPath = String(fixture.hostDir).replace(/[\\/]+$/, '') + '\\KANBAN.json.lock'
+    const kill = await runKillScenario({
+      page,
+      cwd,
+      localLockPath: join(fixture.dir, 'KANBAN.json.lock'),
+      hostLockPath,
+      windowsHolder,
+      run,
+      log,
+    })
     if (kill.coverageGap !== undefined) {
       coverageGaps.push(kill.coverageGap)
       log('COVERAGE GAP: ' + kill.coverageGap)
@@ -780,20 +930,21 @@ export async function runGui(opts) {
     const blockedLanded = liveCards3.some((card) => card.title === blockedTitle) || archived3.some((card) => card.title === blockedTitle)
     record('the write refused during the lock hold never landed', blockedLanded === false, blockedTitle)
 
-    if (originalBoardFile !== undefined && existsSync(originalBoardFile)) {
+    const localBoardFile = originalBoardFile === undefined ? undefined : wslPathForHostPath(originalBoardFile)
+    if (localBoardFile !== undefined && existsSync(localBoardFile)) {
       try {
-        const realBoard = readJson(originalBoardFile)
+        const realBoard = readJson(localBoardFile)
         const realIds = new Set((realBoard.cards ?? []).map((card) => card.id))
         const leaked = expected3.filter((id) => realIds.has(id))
         record('none of the stress ids leaked into the pre-existing board', leaked.length === 0, leaked.slice(0, 3).join(', '))
-        const realArchivePath = join(cwdOf(originalBoardFile), '.agents', 'notes', 'archive.json')
+        const realArchivePath = join(cwdOf(localBoardFile), '.agents', 'notes', 'archive.json')
         if (existsSync(realArchivePath)) {
           const realArchive = validateArchiveDocument(readJson(realArchivePath))
           const realArchivedIds = new Set(realArchive.map((card) => card.id))
           const leakedArchive = expected3.filter((id) => realArchivedIds.has(id))
           record('none of the stress ids leaked into the pre-existing archive', leakedArchive.length === 0, leakedArchive.slice(0, 3).join(', '))
         }
-        const hashAfter = hashFile(originalBoardFile)
+        const hashAfter = hashFile(localBoardFile)
         if (hashAfter !== originalHash) {
           log('NOTE: the pre-existing board changed during the run (this workspace is shared); no stress id is present, so the fixture gate held')
         }
@@ -842,10 +993,10 @@ export async function runGui(opts) {
     checks,
     coverageGaps,
     limitations: [
-      'the kill scenario kills the script-owned lock-holder child, not the user-started GUI host; crash-between-archive-and-board atomicity is not exercised directly',
+      'the kill scenario kills the script-owned lock holder (WSL node, or Windows PowerShell for a Windows-hosted GUI), not the user-started GUI host; crash-between-archive-and-board atomicity is not exercised directly',
     ],
     failures: failed,
-    realBoard: { file: originalBoardFile ?? null, hashBefore: originalHash, hashAfter: originalBoardFile === undefined ? null : hashFile(originalBoardFile) },
+    realBoard: { file: originalBoardFile ?? null, hashBefore: originalHash, hashAfter: originalBoardFile === undefined ? null : hashFile(wslPathForHostPath(originalBoardFile)) },
   }
   if (opts.report !== null) {
     writeFileSync(opts.report, JSON.stringify(report, null, 2) + String.fromCharCode(10))

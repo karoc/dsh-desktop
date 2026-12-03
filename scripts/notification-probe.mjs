@@ -11,7 +11,9 @@
  * It is deliberately a SKELETON: whether Windows UI Automation can locate and
  * invoke a toast is unverified (plan assumption ledger: 「不可验证」). Therefore:
  *   - `--uia` attempts UIA and fails LOUDLY with exit 2 when the toast/button
- *     cannot be located — it never reports a click it did not perform;
+ *     cannot be located — it never reports a click it did not perform. From
+ *     WSL it uses the Windows PowerShell interop when that binary is present
+ *     (WSLENV is not relied on: values are passed as quoted PowerShell args);
  *   - `--watch-log` is the cross-platform manual fallback: the user clicks the
  *     toast once, the shell writes `toast in-process activated` /
  *     `activated(...)` into <app data>/dsh-desktop-session.log, and this probe
@@ -43,6 +45,13 @@ import { pathToFileURL } from 'node:url'
 
 export const DEFAULT_MAX_LATENCY_MS = 5000
 export const ACTIVATION_MODES = ['in-process', 'embedding', 'plain-launch', 'unknown']
+/** PowerShell used when the UIA attempt runs from WSL against the Windows host. */
+export const POWERSHELL = process.env.DSH_POWERSHELL ?? '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+
+/** PowerShell single-quoted literal (WSL interop does not forward env vars). */
+export function psQuote(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'"
+}
 
 /** Parse an epoch-ms number/string or an ISO timestamp; null when invalid. */
 export function parseTime(value) {
@@ -382,8 +391,9 @@ export async function selfTest() {
 
 /** Run the PowerShell UIA clicker. Unverified on Windows 11; fails loud. */
 async function runUia(opts) {
-  if (process.platform !== 'win32') {
-    console.log('COVERAGE GAP: --uia requires Windows UI Automation; this host is ' + process.platform + '.')
+  const viaInterop = process.platform !== 'win32' && existsSync(POWERSHELL)
+  if (process.platform !== 'win32' && !viaInterop) {
+    console.log('COVERAGE GAP: --uia requires Windows UI Automation and no PowerShell interop is available on this host (' + process.platform + ').')
     printManualFallback()
     return 2
   }
@@ -396,7 +406,7 @@ async function runUia(opts) {
     "$ErrorActionPreference = 'Stop'",
     'Add-Type -AssemblyName UIAutomationClient',
     'Add-Type -AssemblyName UIAutomationTypes',
-    '$title = $env:DSH_PROBE_TITLE',
+    '$title = ' + psQuote(title),
     '$root = [System.Windows.Automation.AutomationElement]::RootElement',
     '$windowCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)',
     '$windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $windowCond)',
@@ -417,9 +427,10 @@ async function runUia(opts) {
     '}',
     '@{ found = $found; clicked = $clicked } | ConvertTo-Json -Compress',
   ].join(String.fromCharCode(10))
+  const powershell = viaInterop ? POWERSHELL : 'powershell.exe'
   const result = await new Promise((resolvePromise) => {
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
-      env: { ...process.env, DSH_PROBE_TITLE: title },
+    const child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+      cwd: viaInterop ? '/mnt/c/Windows/Temp' : undefined,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
@@ -548,8 +559,12 @@ async function runNotify(opts) {
   const probeId = 'probe-' + String(now)
   const response = await fetch('http://127.0.0.1:' + String(port) + '/notify', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ title: 'dsh notification probe', body: probeId, sessionId: probeId }),
+    // The shell bridge admits non-GET requests only with the shell header
+    // (lib.rs bridge_request_decision: Host / Origin / X-DSH-Shell).
+    headers: { 'content-type': 'application/json', 'x-dsh-shell': '1' },
+    // No sessionId on purpose: a probe must not overwrite LAST_SESSION or stage
+    // a FOCUS_OPEN target for a session that does not exist.
+    body: JSON.stringify({ title: 'dsh notification probe', body: probeId }),
   })
   if (!response.ok) {
     console.error('FAIL: /notify returned HTTP ' + response.status)
