@@ -1,0 +1,22 @@
+{
+  "bootId": "fixture-boot-1",
+  "loginSession": "1",
+  "processes": [
+    {
+      "pid": 100,
+      "ppid": 1,
+      "name": "dsh-desktop-dev.exe",
+      "cmd": "\"C:\\app\\dsh-desktop-dev.exe\"",
+      "start": "x",
+      "ws": 125829120
+    },
+    {
+      "pid": 400,
+      "ppid": 100,
+      "name": "msedgewebview2.exe",
+      "cmd": "--type=renderer",
+      "start": "x",
+      "ws": 314572800
+    }
+  ]
+}

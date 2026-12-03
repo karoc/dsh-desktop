@@ -1,0 +1,2 @@
+[1796256000] restart requested by tray path=tray:restart
+[1796256001] manager exit: gen=3 pid=4242 code=Some(0) detectedBy=stdout-eof evidence=None

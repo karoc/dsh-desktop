@@ -1,0 +1,1 @@
+[1796256000] manager exit: gen=3 pid=4242 code=Some(1) detectedBy=stdout-eof evidence=Some("C:\\reports\\manager-crash-1-gen3")

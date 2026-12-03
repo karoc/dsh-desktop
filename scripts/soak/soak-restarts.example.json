@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "restarts": [
+    {
+      "from": "2026-12-05T09:10:00+08:00",
+      "to": "2026-12-05T09:40:00+08:00",
+      "reason": "user reboot / relaunch dev app"
+    }
+  ]
+}
