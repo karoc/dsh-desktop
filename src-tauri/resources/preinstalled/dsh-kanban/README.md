@@ -199,9 +199,12 @@ shipped, not part of the user-facing `test` chain).
   (including the description) opens a detail Modal where the full content is
   laid out in labeled sections (icon + label + newline-preserving body), plus
   status, tags, source session and created/updated times — a comfortable
-  reading view; the same dialog has an **Edit** mode for title, description,
-  what/why/rejected, status and tags, with draft-safe polling and focus return;
-  the header's **Archive** button opens the archived-card repair surface;
+   reading view; the same dialog has an **Edit** mode for title, description,
+   what/why/rejected, status and tags, with draft-safe polling and focus return;
+   a status change moves the card to its new column **without closing the
+   dialog** (focus returns to Edit); the header's **Archive** button opens the
+   archived-card repair surface, whose empty state is announced once (one
+   mounted live region, not a second "no archived cards" region);
 - An add form at the bottom: title + the three what/why/rejected inputs laid
   out in one row of three columns;
 - **Silent auto-refresh**: while open, the page polls every 15s and diffs by a
@@ -352,16 +355,19 @@ pnpm bundle    # emits lib/index.js + lib/client.js
 ## Verification
 
 ```sh
-pnpm test       # tsc --noEmit typecheck + 56 unit tests (board domain 26, workspace pick 13,
-                #   note naming 4, board view 13) + token-drift gate (with negative control)
+pnpm test       # tsc --noEmit typecheck + 117 unit tests (board domain 43, workspace pick 13,
+                #   note naming 4, board view 13, card edit 16, archive UI 25, edit fixture 3)
+                #   + token-drift gate (with negative control)
                 #   + panel-wiring gate + host tool smoke
                 #   + skill runtime registration vs a real registry
-                #   + 25 negative guarantee rows + 7 negative controls + the release gate
+                #   + 38 negative guarantee rows + 15 negative controls + the release gate
 pnpm typecheck  # typecheck only (tsc --noEmit)
 pnpm verify     # 4 board tools registered + board_add persisted end-to-end
 pnpm accept     # GUI acceptance against a running dsh web (http://127.0.0.1:3080):
                 #   sidebar global-panel row → board rendered in the centre column
                 #   (opaque, row marked selected) → add / move / delete
+pnpm verify:edit-ui  # detail/editor acceptance against a running dsh web, in a
+                #   throwaway fixture workspace (never the real KANBAN.json)
 node scripts/capture-board-page.mjs  # refresh the README figure from the live GUI
                 #   (captures the board panel only — never the session sidebar)
 ```
@@ -371,7 +377,9 @@ cookie ("dsh web authentication required"); the live-GUI scripts authenticate
 themselves through the `/?token=` handshake. Point them at the token `dsh web`
 printed on launch via `DSH_WEB_TOKEN`, or pass the full launch URL (including
 `?token=...`) as `DSH_GUI_URL`; on instances where auth is off they run
-unchanged.
+unchanged. DSH 0.2.x answers the unauthenticated index with the anonymous
+Remote login page and HTTP 401 instead of that sentence, so the shared helper
+also gates on the 401 status.
 
 Since DSH 0.1.3-alpha.1 the composer input is a contenteditable div (0.1.2 used
 `<textarea>`); the live-GUI scripts match both (`textarea, [contenteditable="true"]`),

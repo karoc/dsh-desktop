@@ -486,6 +486,7 @@ window.__ModuleLoader__.load({
 			const [archiveView, setArchiveView] = (0, react.useState)(void 0);
 			const [archiveLoading, setArchiveLoading] = (0, react.useState)(false);
 			const [archiveError, setArchiveError] = (0, react.useState)(void 0);
+			const [detail, setDetail] = (0, react.useState)(void 0);
 			const [notice, setNotice] = (0, react.useState)(void 0);
 			const [workspacePickerOpen, setWorkspacePickerOpen] = (0, react.useState)(false);
 			const [query, setQuery] = (0, react.useState)("");
@@ -548,6 +549,7 @@ window.__ModuleLoader__.load({
 				setArchiveView(void 0);
 				setArchiveError(void 0);
 				setArchiveLoading(false);
+				setDetail(void 0);
 				refresh();
 			}, [refresh]);
 			(0, react.useEffect)(() => {
@@ -636,6 +638,17 @@ window.__ModuleLoader__.load({
 					};
 				}
 			}, [api, cwd]);
+			/** Open one live card's detail; the page owns the single dialog. */
+			const openDetail = (0, react.useCallback)((card) => {
+				setDetail({
+					id: card.id,
+					editing: false
+				});
+			}, []);
+			/** Close the live detail dialog (the dialog itself owns draft confirmation). */
+			const closeDetail = (0, react.useCallback)(() => {
+				setDetail(void 0);
+			}, []);
 			/**
 			* Load the current workspace's archive through GET /kanban/archive.
 			*
@@ -766,6 +779,7 @@ window.__ModuleLoader__.load({
 				filters,
 				donePages
 			]);
+			const liveDetailCard = detail === void 0 ? void 0 : cards.find((card) => card.id === detail.id);
 			(0, react.useEffect)(() => {
 				setDonePages(1);
 			}, [
@@ -942,8 +956,7 @@ window.__ModuleLoader__.load({
 												onOpenSession: openSession,
 												onTagClick: toggleTag,
 												activeTag: tagFilter,
-												onSave: saveCardEdit,
-												onEditingChange: handleEditingChange
+												onOpenDetail: openDetail
 											}, `${selectedWorkspace.workspaceId}:${card.id}`))
 										}),
 										status === "done" && view.totals.done > 20 && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
@@ -963,6 +976,16 @@ window.__ModuleLoader__.load({
 										})
 									]
 								}, status))
+							}),
+							liveDetailCard !== void 0 && detail !== void 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CardDetail, {
+								card: liveDetailCard,
+								t,
+								open: true,
+								initialEditing: detail.editing,
+								onClose: closeDetail,
+								onOpenSession: openSession,
+								onSave: saveCardEdit,
+								onEditingChange: handleEditingChange
 							}),
 							cards.length === 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("p", {
 								className: "kb-empty",
@@ -1460,22 +1483,18 @@ window.__ModuleLoader__.load({
 								role: "status",
 								"aria-live": "polite",
 								"aria-atomic": "true",
-								children: t("archiveShowing", {
+								children: view.count === 0 ? t("archiveEmpty") : t("archiveShowing", {
 									page: String(result.page),
 									pages: String(result.pageCount),
 									n: String(result.total)
 								})
 							}),
 							view.count === 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("p", {
-								className: "kb-empty",
-								role: "status",
-								"aria-live": "polite",
+								className: "kb-empty kb-archive-empty",
 								children: t("archiveEmpty")
 							}),
 							view.count > 0 && result.total === 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("p", {
-								className: "kb-empty",
-								role: "status",
-								"aria-live": "polite",
+								className: "kb-empty kb-archive-nomatch",
 								children: t("archiveNoMatches")
 							}),
 							result.items.length > 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("ul", {
@@ -1575,10 +1594,9 @@ window.__ModuleLoader__.load({
 		* the three what/why/rejected fields form the clickable region that opens the
 		* detail dialog; the action row is deliberately outside it. */
 		const Card = (0, react.memo)(function Card(props) {
-			const { card, t, onMove, onRemove, onOpenSession, onTagClick, activeTag, onSave, onEditingChange } = props;
+			const { card, t, onMove, onRemove, onOpenSession, onTagClick, activeTag, onOpenDetail } = props;
 			const [statusOpen, setStatusOpen] = (0, react.useState)(false);
 			const [confirmDelete, setConfirmDelete] = (0, react.useState)(false);
-			const [detailOpen, setDetailOpen] = (0, react.useState)(false);
 			const statusItems = STATUSES.map((status) => ({
 				id: status,
 				label: statusLabel(status, t)
@@ -1589,7 +1607,9 @@ window.__ModuleLoader__.load({
 				[t("fieldRejected"), card.rejected]
 			];
 			const missing = missingCardFields(card);
-			const openDetail = (0, react.useCallback)(() => setDetailOpen(true), []);
+			const openDetail = (0, react.useCallback)(() => {
+				onOpenDetail(card);
+			}, [onOpenDetail, card]);
 			return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("article", {
 				className: "kb-card",
 				"data-card-id": card.id,
@@ -1720,15 +1740,6 @@ window.__ModuleLoader__.load({
 							},
 							children: t("deleteConfirmAction")
 						})] })
-					}),
-					/* @__PURE__ */ (0, react_jsx_runtime.jsx)(CardDetail, {
-						card,
-						t,
-						open: detailOpen,
-						onClose: () => setDetailOpen(false),
-						onOpenSession,
-						onSave,
-						onEditingChange
 					})
 				]
 			});
