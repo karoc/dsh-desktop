@@ -18,6 +18,12 @@ User actions are limited to things only the user can do:
 
 Everything reversible — branch/tag checkout, tests, build, gate, pack, artifact hash, dist-tags, preflight — belongs to the agent. If the agent cannot run it, the handoff is **unverified** and must be labeled as such; never say "try it".
 
+### Dev vs production
+
+- **Dev identity is agent-operable**: `dsh.smoothly.desktop.dev` / `dsh-desktop-dev` is the validation environment. Per `dsh-desktop-shell-dev` §4.4, the agent installs, starts, stops, and debugs it; the user's standing authorization covers this. Before stopping anything, verify the exact PID/exe path is `dsh-desktop-dev`; stop only that PID, never a window-title filter. After install, verify the installed exe version/hash and that the production PID (`dsh-desktop`, `dsh.smoothly.desktop`) is unchanged.
+- **Production identity is user-only**: `dsh.smoothly.desktop` / `dsh-desktop` is never installed, stopped, restarted, or upgraded without explicit user approval. A dev authorization does not imply production authorization.
+- The user action for a dev install is **none**; for production it is exit/install/approval. Do not confuse the two identities.
+
 Real incident this skill exists for: agent verified only that `v0.2.17` was pushed, not that the working tree was at the tag. The user got `npm run publish:release`, which ran the full test suite and only then failed on `HEAD != tag` + stale build output. The correct handoff was a verified tarball; the user should have only supplied OTP.
 
 ## Procedure
