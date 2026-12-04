@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.29.8](https://github.com/karoc/dsh-desktop/compare/v0.29.7...v0.29.8) (2026-12-04)
+
+
+### Bug Fixes
+
+* **shell:** 桥不可用（BRIDGE_PORT=0）时以原生托盘恢复导航兜底终态 ([2e1ea5b](https://github.com/karoc/dsh-desktop/commit/2e1ea5bf7c96fddfc7738d71cb4c1370120a4c7a))
+
 ## [0.29.7](https://github.com/karoc/dsh-desktop/compare/v0.29.6...v0.29.7) (2026-12-04)
 
 
