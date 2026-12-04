@@ -517,5 +517,49 @@ if (/不是密钥问题|密钥没有问题/.test(misleadingAuthHint('API 密钥�
   throw new Error('措辞不得断言"不是密钥问题"（壳分不清真实鉴权失败与上游抖动）')
 }
 
+// ── 12. 导航兜底有界终态（F1，条件性 P1）──────────────────────────────────
+// /alive 的唯一生产者是注入的客户端插件：插件被地板守卫隔离或环回桥绑定失败时，
+// 页面可能照常可用但永远没有就绪信号。旧实现每 30s 整页重载、永不终止（持续
+// 销毁用户页面状态且没有终止解释）。这里锁死修复的三个接线点：
+//   ① 自动重载有硬上限，达到上限先置终态、不再 navigate；
+//   ② 终态写 last_error（chrome 故障条幅）并暴露 navFallback.terminal + 手动重试；
+//   ③ 新 live URL / /alive / 手动重试都会清零终态（正常冷启动与重启恢复不受影响）。
+assert.ok(/struct NavFallbackState/.test(libRs), 'lib.rs carries the bounded nav-fallback state machine');
+assert.ok(/enum NavFallbackStep/.test(libRs), 'lib.rs carries the tick decision enum');
+assert.ok(
+  /if self\.attempts >= NAV_FALLBACK_MAX_ATTEMPTS \{\s*\n\s*self\.terminal = true;/.test(libRs),
+  'the attempt cap is checked BEFORE navigating and flips the terminal flag',
+);
+assert.ok(/fn retry\(&mut self\)/.test(libRs) && libRs.includes('state.observe_live(&live)'),
+  'new live URL and manual retry both reset the state');
+assert.ok(/fn set_nav_fallback_error\(/.test(libRs), 'terminal state writes the visible last_error banner');
+assert.ok(libRs.includes('nav-fallback: terminal after'), 'terminal transition is logged (session.log evidence)');
+assert.ok(/fn retry_nav_fallback\(/.test(libRs) && libRs.includes('retry_nav_fallback,'),
+  'manual retry is an IPC command registered in invoke_handler');
+assert.ok(libRs.includes('"/shell/nav-fallback-retry"'), 'bridge serves the manual retry endpoint');
+assert.ok(
+  chromeSrc.includes("'nav-retry': { ipc: 'retry_nav_fallback', bridge: '/shell/nav-fallback-retry' }"),
+  'chrome wires the banner retry action to the dedicated endpoint',
+);
+assert.ok(chromeSrc.includes('navFallback') && chromeSrc.includes('errNavRetryBtn'),
+  'chrome shows the retry button only for the nav-fallback terminal state');
+assert.ok(chromeSrc.includes('(hasErr || navTerminal)'),
+  'the terminal banner stays visible even if lastError was cleared by a new URL event');
+assert.ok(libRs.includes('"navFallback": {') && libRs.includes('"terminal": nav_terminal'),
+  'shell-status exposes navFallback.terminal to the banner');
+// token 脱敏：live URL 的 query 带启动 token。README 承诺 token 不落日志；旧实现的
+// nav-fallback / nav-guard / page-load 三条日志都会写入完整 URL（F14）。
+assert.ok(/fn redacted_nav_target/.test(libRs), 'nav logs go through the redaction helper');
+for (const [needle, label] of [
+  ['redacted_nav_target(&live)', 'nav-fallback log'],
+  ['redacted_nav_target(&target)', 'nav-guard log'],
+  ['redacted_nav_target(&loaded)', 'main page-load log'],
+]) {
+  assert.ok(libRs.includes(needle), label + ' uses the redacted target');
+}
+for (const leaked of ['nav-fallback: navigate -> {live}', 'nav-guard: navigate -> {target}', 'main page load: {loaded}']) {
+  assert.ok(!libRs.includes(leaked), 'no shell log may interpolate the token-bearing URL: ' + leaked);
+}
+
 console.log('PASS — shell chrome contract (menus, actions, bridge, IPC)')
 process.exit(0)

@@ -14,6 +14,8 @@
 //   ⑧ 去掉 tag-dispatch 逐族资产的尾锚（.deb.sig 被当成安装包）/ 去掉 dispatch 的 --repo
 //      ⇒ test-tag-dispatch-scan / -workflow 必须红（2026-12-02：这两条判据是 PR1 的核心；
 //      除了套件内部的变异自证，这里验证真实文件被改坏时整条 npm test 真会红）
+//   ⑨ 删掉导航兜底的自动重载上限 / 把导航日志改回插值原始 URL ⇒ test-shell-chrome 必须红
+//      （源码审计 F1：/alive 缺失时不再无限 30s 重载；启动 token 不落日志）
 //
 // 约定（2026-10-31 起）：新增/修改一个"守行为"的门禁，就同时给这里加一条注入对照；确实不能加（如纯静态
 // 文档门禁），在 PR 里写明理由。没有这一条，门禁本身的可失败性就没人验证。
@@ -31,7 +33,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const sh = (args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trim()
 // 对照只会改这些路径；脏树检查必须**只**看它们。记录层（KANBAN.json / .agents）几乎永远是脏的，
 // 若把它算进来，本机会永远 SKIP（2026-10-31 实测：提交后仍因看板改动跳过）—— 那等于本地从没跑过对照。
-const MUTATION_PATHS = ['scripts', 'src-tauri/resources', 'package.json', '.github/workflows']
+const MUTATION_PATHS = ['scripts', 'src-tauri/resources', 'src-tauri/src', 'package.json', '.github/workflows']
 const node = (script) => {
   try {
     execFileSync(process.execPath, [join(ROOT, script)], { cwd: ROOT, stdio: 'pipe' })
@@ -141,6 +143,25 @@ const controls = [
     target: '.github/workflows/e2e-create-release.yml',
     mutate: (s) => s.replace('permissions:\n  contents: write', 'permissions:\n  contents: read'),
     suite: 'scripts/test-e2e-tag-dispatch.mjs',
+  },
+  {
+    // 2026-12-04 源码审计 F1（条件性 P1）：/alive 缺失时旧实现每 30s 无限整页重载。
+    // 删掉重载上限 ⇒ 有界终态契约（test-shell-chrome 第 12 节）必须立刻红。
+    name: '导航兜底删掉自动重载上限 ⇒ 有界终态契约必须红',
+    target: 'src-tauri/src/lib.rs',
+    mutate: (s) => s.replace(
+      'if self.attempts >= NAV_FALLBACK_MAX_ATTEMPTS {',
+      'if false { // mutation-control: 去掉有界终态',
+    ),
+    suite: 'scripts/test-shell-chrome.mjs',
+  },
+  {
+    // F14：live URL 的 query 带启动 token。把导航日志改回直接插值原始变量
+    // （= 旧实现形态）⇒ 脱敏契约必须红。
+    name: '导航日志改回直接插值原始 URL ⇒ token 脱敏契约必须红',
+    target: 'src-tauri/src/lib.rs',
+    mutate: (s) => s.replaceAll('redacted_nav_target(&live)', 'live'),
+    suite: 'scripts/test-shell-chrome.mjs',
   },
 ]
 
