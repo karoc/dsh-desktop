@@ -226,6 +226,9 @@
     // 服务异常退出后，条幅上的「打开证据目录」按钮（Rust 侧定位最近一次取证）。
     'open-evidence': { ipc: 'open_evidence_dir', bridge: '/shell/open-evidence' },
     'shell-status': { ipc: 'get_shell_status', bridge: '/shell/status', method: 'GET' },
+    // 导航兜底终态（F1）：不重启服务，只清零自动重载计数/终态；下一 tick 兜底
+    // 线程会立即重载一次。服务本身不可用时仍走「重启服务」。
+    'nav-retry': { ipc: 'retry_nav_fallback', bridge: '/shell/nav-fallback-retry' },
     quit: { ipc: 'quit_app', bridge: '/shell/quit', confirm: true },
     // 窗口控制（本地页走 IPC 命令 window_control；远程页走桥端点）。
     minimize: { ipc: 'window_control', args: { action: 'minimize' }, bridge: '/window/minimize' },
@@ -928,6 +931,12 @@
   errBanner.hidden = true;
   const errText = document.createElement('span');
   errText.className = 'err-text';
+  // F1：导航兜底终态（连续自动重载仍无就绪信号）的专用出口。只在
+  // shell-status.navFallback.terminal === true 时显示；不重启服务。
+  const errNavRetryBtn = document.createElement('button');
+  errNavRetryBtn.textContent = '重试加载';
+  errNavRetryBtn.title = '重新尝试加载当前服务地址（不会重启服务）';
+  errNavRetryBtn.hidden = true;
   const errRetryBtn = document.createElement('button');
   errRetryBtn.textContent = '重启服务';
   const errEvidenceBtn = document.createElement('button');
@@ -937,7 +946,7 @@
   errDataBtn.textContent = '打开数据目录';
   const errDismissBtn = document.createElement('button');
   errDismissBtn.textContent = '✕';
-  errBanner.append(errText, errRetryBtn, errEvidenceBtn, errDataBtn, errDismissBtn);
+  errBanner.append(errText, errNavRetryBtn, errRetryBtn, errEvidenceBtn, errDataBtn, errDismissBtn);
   root.appendChild(errBanner);
   let errDismissed = false;
   function updateErrorBanner() {
@@ -946,15 +955,27 @@
       const hasErr = !!r.lastError;
       const exit = r.lastManagerExit || null;
       const evidenceDir = exit && exit.evidenceDir ? String(exit.evidenceDir) : '';
+      const navTerminal = !!(r.navFallback && r.navFallback.terminal);
+      const navAttempts = r.navFallback && Number.isFinite(r.navFallback.attempts)
+        ? r.navFallback.attempts
+        : 0;
+      errNavRetryBtn.hidden = !navTerminal;
       errEvidenceBtn.hidden = !evidenceDir;
-      errBanner.hidden = !(hasErr && !errDismissed);
-      if (hasErr && !errDismissed) {
-        errText.textContent = '⚠ ' + r.lastError;
-        errText.title = r.lastError + (evidenceDir ? `\n证据目录：${evidenceDir}` : '');
+      // 导航兜底终态即使 lastError 被新一轮 server-url 清掉，也必须继续可见：
+      // 否则用户会看到页面不再重载、却没有任何原因说明。
+      const show = (hasErr || navTerminal) && !errDismissed;
+      errBanner.hidden = !show;
+      if (show) {
+        const reason = hasErr
+          ? r.lastError
+          : `页面已停止自动重载：连续 ${navAttempts} 次后仍未收到页面就绪信号（可点「重试加载」）。`;
+        errText.textContent = '⚠ ' + reason;
+        errText.title = reason + (evidenceDir ? `\n证据目录：${evidenceDir}` : '');
       }
     });
   }
   errRetryBtn.addEventListener('click', () => call('restart'));
+  errNavRetryBtn.addEventListener('click', () => call('nav-retry'));
   errEvidenceBtn.addEventListener('click', () => call('open-evidence'));
   errDataBtn.addEventListener('click', () => call('open-data'));
   errDismissBtn.addEventListener('click', () => { errDismissed = true; errBanner.hidden = true; });

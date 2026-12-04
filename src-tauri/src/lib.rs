@@ -395,6 +395,94 @@ static NAV_GUARD_LAST: Mutex<Option<(String, std::time::Instant, u32)>> = Mutex:
 /// 只有这个能证明 webview 渲染完成；URL 层/on_page_load 都可能"空转"。
 /// 每次 server-url 事件（新 dsh web 地址）时 reset，由导航兜底驱动重试。
 static CLIENT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 导航兜底的**有界**状态机（源码审计 F1，条件性 P1）：/alive 是页面真正可用的
+/// 唯一证据，而它的唯一生产者是壳注入的客户端插件。插件被地板守卫隔离 / 环回桥
+/// 绑定失败时，页面可能照常可用但永远收不到就绪信号 —— 旧实现每 30s 整页重载、
+/// 永不终止，持续销毁用户页面状态。现在自动重载次数有硬上限：到上限进入终态，
+/// 停止自动导航，并把原因写进 last_error（chrome 故障条幅）+ 留「重试加载」出口。
+/// 新 live URL（服务重启）、/alive 到达、手动重试都会清零终态，正常冷启动/恢复
+/// 不受影响。测试见 nav_fallback_tests。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct NavFallbackState {
+    /// 已执行的自动整页重载次数（只有真正 navigate 才计数）。
+    attempts: u32,
+    /// 是否已进入终态（停止自动重载，等待手动重试 / 新 URL / 就绪信号）。
+    terminal: bool,
+    /// 本轮观测到的 live URL；变化 = 新一轮（新端口），清零计数与终态。
+    live: Option<String>,
+}
+
+/// 导航兜底一次轮询 tick 的决策（纯函数，可单测）。
+#[derive(Debug, PartialEq, Eq)]
+enum NavFallbackStep {
+    /// 页面已回 /alive：状态清零，本 tick 不动作。
+    Ready,
+    /// 没有 live URL / 退避窗口未到：等待。
+    Wait,
+    /// 导航到 live（调用方执行 navigate 并记录时刻）。
+    Navigate,
+    /// 刚刚进入终态（调用方写一次性横幅/日志/事件）。
+    GiveUp,
+    /// 已在终态：除非 /alive、新 URL 或手动重试，不再自动导航。
+    Terminal,
+}
+
+impl NavFallbackState {
+    /// 观测当前 live URL；地址变化（server-url 带来新端口）⇒ 新一轮，清零。
+    /// 返回是否发生变化（调用方据此清掉上一轮的终态横幅）。
+    fn observe_live(&mut self, live: &str) -> bool {
+        if self.live.as_deref() == Some(live) {
+            return false;
+        }
+        self.live = Some(live.to_string());
+        self.reset();
+        true
+    }
+
+    /// 手动重试（chrome 条幅 / 桥 / IPC）⇒ 清零终态与计数，下一次 tick 立即重载。
+    fn retry(&mut self) {
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.attempts = 0;
+        self.terminal = false;
+    }
+
+    /// 一次轮询 tick。since_last_secs = 距上次实际 navigate 的秒数。
+    ///
+    /// 顺序很重要：就绪信号 > 终态 > 退避 > 上限 > 导航。上限判断放在导航之前 ——
+    /// 达到上限的那一次**不再**执行 navigate（否则等于多发一次），并只宣布一次终态。
+    fn tick(&mut self, client_ready: bool, since_last_secs: u64) -> NavFallbackStep {
+        if client_ready {
+            self.reset();
+            return NavFallbackStep::Ready;
+        }
+        if self.terminal {
+            return NavFallbackStep::Terminal;
+        }
+        if since_last_secs < nav_fallback_interval_secs(self.attempts) {
+            return NavFallbackStep::Wait;
+        }
+        if self.attempts >= NAV_FALLBACK_MAX_ATTEMPTS {
+            self.terminal = true;
+            return NavFallbackStep::GiveUp;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        NavFallbackStep::Navigate
+    }
+}
+
+/// 导航兜底的进程级共享状态：fallback 线程写，shell_status_json / 手动重试读。
+/// 用 Mutex 而不是多个原子量，保证 attempts 与 terminal 总是一致快照。
+static NAV_FALLBACK: Mutex<NavFallbackState> = Mutex::new(NavFallbackState {
+    attempts: 0,
+    terminal: false,
+    live: None,
+});
+/// 导航兜底终态写进 last_error 的**原文**。清除时只在当前 last_error 仍等于它时
+/// 清空，避免把 manager 退出 / 挂起 dump 等其它故障摘要误删。
+static NAV_FALLBACK_ERROR: Mutex<Option<String>> = Mutex::new(None);
 /// 启动期孤儿清理（cleanup_stale_service_tree）是否已完成。它在后台线程
 /// 跑 PowerShell 全进程扫描（冷启动实测 5-6 秒），必须在 setup 主线程之外
 /// 执行，否则阻塞 WebView2 首帧 → 启动页前黑屏。boot 线程与 restart_server
@@ -1992,7 +2080,27 @@ mod nav_guard_tests {
 
 #[cfg(test)]
 mod nav_fallback_tests {
-    use super::{nav_fallback_interval_secs, NAV_FALLBACK_MAX_ATTEMPTS};
+    use super::{
+        nav_fallback_interval_secs, nav_fallback_terminal_message, redacted_nav_target,
+        NavFallbackState, NavFallbackStep, NAV_FALLBACK_MAX_ATTEMPTS,
+    };
+
+    const LIVE: &str = "http://127.0.0.1:3080/?token=SECRET-TOKEN-A";
+    const NEW_LIVE: &str = "http://127.0.0.1:3090/?token=SECRET-TOKEN-B";
+
+    fn fresh() -> NavFallbackState {
+        let mut state = NavFallbackState::default();
+        assert!(state.observe_live(LIVE), "首次观测 = 变化");
+        state
+    }
+
+    /// 模拟"服务永远不发 /alive"：每次 tick 都假定退避窗口已过。
+    fn drive_to_terminal(state: &mut NavFallbackState) {
+        for _ in 0..NAV_FALLBACK_MAX_ATTEMPTS {
+            assert_eq!(state.tick(false, 30), NavFallbackStep::Navigate);
+        }
+        assert_eq!(state.tick(false, 30), NavFallbackStep::GiveUp);
+    }
 
     #[test]
     fn backoff_keeps_fast_retries_first_then_caps() {
@@ -2006,6 +2114,84 @@ mod nav_fallback_tests {
         assert_eq!(nav_fallback_interval_secs(6), 30);
         assert_eq!(nav_fallback_interval_secs(NAV_FALLBACK_MAX_ATTEMPTS), 30);
         assert_eq!(nav_fallback_interval_secs(u32::MAX), 30, "no overflow at the cap");
+    }
+
+    /// F1 的核心负向对照：没有 /alive 时自动重载必须在硬上限处停下，而不是无限
+    /// 每 30s 重载。循环固定跑 100 tick（不是 while true）：若上限判断被删掉，
+    /// navigations 会等于 100、give_ups 为 0，本测试变红而不会挂死。
+    #[test]
+    fn automatic_reloads_stop_at_the_cap_and_enter_terminal_state() {
+        let mut state = fresh();
+        let (mut navigations, mut give_ups, mut terminal_ticks) = (0u32, 0u32, 0u32);
+        for _ in 0..100 {
+            match state.tick(false, 30) {
+                NavFallbackStep::Navigate => navigations += 1,
+                NavFallbackStep::GiveUp => give_ups += 1,
+                NavFallbackStep::Terminal => terminal_ticks += 1,
+                NavFallbackStep::Ready | NavFallbackStep::Wait => {}
+            }
+        }
+        assert_eq!(navigations, NAV_FALLBACK_MAX_ATTEMPTS, "自动重载恰好到上限，不能多也不能少");
+        assert_eq!(give_ups, 1, "终态只宣布一次（横幅/日志/事件各一次）");
+        assert_eq!(terminal_ticks, 100 - NAV_FALLBACK_MAX_ATTEMPTS - 1, "终态后每个 tick 都是 no-op");
+        assert!(state.terminal, "终态必须被记住");
+        assert_eq!(state.attempts, NAV_FALLBACK_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn terminal_state_never_navigates_again_until_manual_retry() {
+        let mut state = fresh();
+        drive_to_terminal(&mut state);
+        for _ in 0..10 {
+            assert_eq!(state.tick(false, 300), NavFallbackStep::Terminal, "终态后不得再自动整页重载");
+        }
+        state.retry();
+        assert_eq!(state.tick(false, 300), NavFallbackStep::Navigate, "手动重试后下一次 tick 必须允许重载");
+    }
+
+    /// 三种恢复路径都必须清零终态（否则用户会被永久困在终态）：
+    /// ① chrome「重试加载」/桥 ② 服务重启后的新 live URL ③ 迟到的 /alive。
+    #[test]
+    fn recovery_paths_reset_terminal_and_attempts() {
+        for recovery in ["retry", "new-live", "client-ready"] {
+            let mut state = fresh();
+            drive_to_terminal(&mut state);
+            match recovery {
+                "retry" => state.retry(),
+                "new-live" => assert!(state.observe_live(NEW_LIVE), "新 URL 必须被识别为变化"),
+                "client-ready" => assert_eq!(state.tick(true, 0), NavFallbackStep::Ready),
+                _ => unreachable!(),
+            }
+            assert!(!state.terminal, "{recovery}: 终态必须被清零");
+            assert_eq!(state.attempts, 0, "{recovery}: 计数必须清零");
+            assert_eq!(state.tick(false, 30), NavFallbackStep::Navigate, "{recovery}: 必须重新允许自动重载");
+        }
+    }
+
+    #[test]
+    fn backoff_window_is_still_respected() {
+        let mut state = fresh();
+        assert_eq!(state.tick(false, 2), NavFallbackStep::Wait, "3s 窗口内不得重载");
+        assert_eq!(state.tick(false, 3), NavFallbackStep::Navigate);
+        assert_eq!(state.tick(false, 2), NavFallbackStep::Wait, "第 2 次仍是 3s 档");
+        assert_eq!(state.tick(false, 3), NavFallbackStep::Navigate, "3s 后允许第 2 次重载");
+    }
+
+    /// F14：live URL 的 query 带启动 token，导航日志只允许 origin。
+    #[test]
+    fn token_in_live_url_never_reaches_nav_logs() {
+        let target = redacted_nav_target(LIVE);
+        assert_eq!(target, "http://127.0.0.1:3080");
+        assert!(!target.contains("SECRET-TOKEN-A"), "token 不得出现在导航日志目标里");
+        assert!(!target.contains('?'), "query 整体不得出现在日志目标里");
+    }
+
+    #[test]
+    fn terminal_message_is_actionable_and_does_not_leak_url() {
+        let msg = nav_fallback_terminal_message(NAV_FALLBACK_MAX_ATTEMPTS);
+        assert!(msg.contains("停止自动重载"), "文案必须说明已停止自动重载：{msg}");
+        assert!(msg.contains("重试加载"), "文案必须给出可执行动作：{msg}");
+        assert!(!msg.contains("http://") && !msg.contains("token"), "文案不得携带 URL/token：{msg}");
     }
 }
 
@@ -3513,6 +3699,11 @@ fn handle_bridge_conn(stream: &mut TcpStream, app: &AppHandle) {
             let state = app.state::<ServerState>();
             ("200 OK", shell_status_json(app, &state).to_string())
         }
+        // F1 终态的手动重试出口（chrome 故障条幅「重试加载」）。不是危险动作：
+        // 只清零自动重载计数/终态，不重启服务、不杀进程。
+        ("POST", "/shell/nav-fallback-retry") => {
+            ("200 OK", retry_nav_fallback_impl(app, "chrome").to_string())
+        }
         ("GET", "/shell/legacy") => {
             ("200 OK", legacy_check_json(app).to_string())
         }
@@ -3770,6 +3961,14 @@ fn start_server(app: &AppHandle) -> Result<(), String> {
                             // 新地址到来：页面可用信号重置，导航兜底会持续驱动
                             // 到新页面的 /alive 出现（旧 alive 不代表新页面就绪）。
                             CLIENT_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+                            // 新地址 = 新的一轮：清零导航兜底的计数/终态。上一轮终态
+                            // 写的 lastError 已在上面清空，这里同步清掉"原文"记录，
+                            // 避免以后误清其它故障摘要。
+                            {
+                                let mut nav = NAV_FALLBACK.lock().unwrap();
+                                nav.observe_live(url);
+                            }
+                            *NAV_FALLBACK_ERROR.lock().unwrap() = None;
                             // Reconnect: the launcher page's JS listener is gone
                             // once the webview is on the dsh page, so a dsh /
                             // manager restart (new random port) must be driven by
@@ -3998,9 +4197,55 @@ fn nav_fallback_interval_secs(attempts: u32) -> u64 {
     }
 }
 
-/// 超过该次数后只写一条"放弃快速重试"的日志（仍按封顶间隔继续重试，页面
-/// 一旦恢复可用仍能自愈）。
+/// 自动整页重载的**硬上限**（F1）。达到该次数仍没有 /alive ⇒ 进入终态：停止
+/// 自动导航（不再每 30s 清空用户页面状态），写可见横幅并等待手动重试。
+/// 正常冷启动/服务重启不受影响：新 live URL、/alive、手动重试都会清零计数。
 const NAV_FALLBACK_MAX_ATTEMPTS: u32 = 8;
+
+/// 终态横幅文案（纯函数，便于断言用户看到的是可执行动作而非技术术语）。
+fn nav_fallback_terminal_message(attempts: u32) -> String {
+    format!(
+        "页面已停止自动重载：连续 {attempts} 次重载后仍未收到页面就绪信号（客户端插件可能被隔离，或环回桥不可用）。点「重试加载」重新尝试。"
+    )
+}
+
+/// 终态落横幅：写 last_error（chrome 的故障条幅读它）+ 记录原文以便精确清除。
+fn set_nav_fallback_error(app: &AppHandle, attempts: u32) {
+    let msg = nav_fallback_terminal_message(attempts);
+    *app.state::<ServerState>().last_error.lock().unwrap() = Some(msg.clone());
+    *NAV_FALLBACK_ERROR.lock().unwrap() = Some(msg);
+}
+
+/// 清掉**仅由导航兜底终态**写下的 last_error；其它故障摘要原样保留。
+fn clear_nav_fallback_error(app: &AppHandle) {
+    let ours = NAV_FALLBACK_ERROR.lock().unwrap().take();
+    let Some(ours) = ours else { return };
+    let state = app.state::<ServerState>();
+    let mut current = state.last_error.lock().unwrap();
+    if current.as_deref() == Some(ours.as_str()) {
+        *current = None;
+    }
+}
+
+/// 手动重试导航兜底（F1 终态的唯一恢复出口）：清零计数/终态、清掉自己写的横幅。
+/// 导航仍只由兜底线程驱动（下一 tick ≤1.5s 内立即重载），避免双重重载。
+fn retry_nav_fallback_impl(app: &AppHandle, source: &str) -> serde_json::Value {
+    let (attempts, terminal) = {
+        let mut state = NAV_FALLBACK.lock().unwrap();
+        state.retry();
+        (state.attempts, state.terminal)
+    };
+    clear_nav_fallback_error(app);
+    let data = app_data_dir(app);
+    log_line(&data, &format!("nav-fallback: manual retry requested by {source}"));
+    serde_json::json!({ "ok": true, "attempts": attempts, "terminal": terminal })
+}
+
+/// 导航相关日志里的目标一律只写 origin：live URL 的 query 带启动 token，
+/// **绝不落日志**（README 的负向保证；F14）。
+fn redacted_nav_target(url: &str) -> String {
+    url_origin(url)
+}
 
 /// on_page_load 导航守卫的判定结果。
 #[derive(Debug, PartialEq, Eq)]
@@ -4669,6 +4914,11 @@ fn ack_dump_done(app: &AppHandle) {
 /// 存活 + 最近一次退出的退出码与证据目录。
 fn shell_status_json(app: &AppHandle, state: &ServerState) -> serde_json::Value {
     let last_error = state.last_error.lock().unwrap().clone();
+    // 导航兜底的有界终态（F1）：chrome 条幅据此显示「重试加载」按钮。
+    let (nav_attempts, nav_terminal) = {
+        let nav = NAV_FALLBACK.lock().unwrap();
+        (nav.attempts, nav.terminal)
+    };
     let alive = manager_alive(state);
     let (phase, pid, last_exit) = {
         let guard = state.guard.lock().unwrap();
@@ -4676,6 +4926,10 @@ fn shell_status_json(app: &AppHandle, state: &ServerState) -> serde_json::Value 
     };
     serde_json::json!({
         "lastError": last_error,
+        "navFallback": {
+            "attempts": nav_attempts,
+            "terminal": nav_terminal,
+        },
         // hasServer 保留给既有调用方；语义已修正为"真的还活着"（bug ①）。
         "hasServer": alive,
         "managerAlive": alive,
@@ -5363,6 +5617,13 @@ fn get_shell_status(app: AppHandle, state: State<'_, ServerState>) -> serde_json
     shell_status_json(&app, &state)
 }
 
+/// 手动重试导航兜底（F1）：清零自动重载计数/终态，清掉自己写的故障横幅。
+/// chrome 从 dsh 远程页走环回桥（/shell/nav-fallback-retry），本地启动页走本命令。
+#[tauri::command]
+fn retry_nav_fallback(app: AppHandle) -> serde_json::Value {
+    retry_nav_fallback_impl(&app, "launcher")
+}
+
 /// 安全网：把 web profile 的 bundle 列表回退到 dsh 自带的模板两层，并备份原 manifest。
 ///
 /// 0.1.6-alpha.2 起插件管理交给 dsh 的 Web 侧边栏 Plugins 页，壳内不再有插件管理
@@ -5619,7 +5880,8 @@ pub fn run() {
                     .path()
                     .app_data_dir()
                     .unwrap_or_else(|_| std::path::PathBuf::from("."));
-                log_line(&data, &format!("main page load: {loaded}"));
+                // 只记 origin：页面 URL 的 query 带启动 token，绝不落日志（F14）。
+                log_line(&data, &format!("main page load: {}", redacted_nav_target(&loaded)));
                 inject_shell_chrome(webview.app_handle());
             }
             if let Some(w) = webview.app_handle().get_webview_window("main") {
@@ -5671,7 +5933,10 @@ pub fn run() {
                             .unwrap_or_else(|_| std::path::PathBuf::from("."));
                         log_line(
                             &data,
-                            &format!("nav-guard: navigate -> {target} (attempt {attempts})"),
+                            &format!(
+                                "nav-guard: navigate -> {} (attempt {attempts})",
+                                redacted_nav_target(&target)
+                            ),
                         );
                         if let Ok(u) = tauri::Url::parse(&target) {
                             let _ = w.navigate(u);
@@ -5729,44 +5994,71 @@ pub fn run() {
                     let mut last_nav = std::time::Instant::now()
                         .checked_sub(std::time::Duration::from_secs(60))
                         .unwrap_or(std::time::Instant::now());
-                    // 有界退避：任何"页面起不来"的原因都不该变成 3s 无限重载
-                    // （2026-09-20 cookie-431 事故实测 535 次 nav-fallback，
-                    // 页面永远停在错误页且持续刷网络/CPU）。
-                    let mut attempts: u32 = 0;
-                    let mut gave_up_logged = false;
+                    // 有界终态（F1）：任何"页面起不来"的原因都不该变成每 30s 无限
+                    // 整页重载（2026-09-20 cookie-431 事故实测 535 次 nav-fallback，
+                    // 页面永远停在错误页且持续刷网络/CPU）。上限见
+                    // NAV_FALLBACK_MAX_ATTEMPTS；终态后只留手动重试出口。
                     loop {
                         std::thread::sleep(std::time::Duration::from_millis(1500));
                         let live = LIVE_DSH_URL.lock().unwrap().clone();
                         let Some(live) = live else { continue };
-                        // 以"页面真正可用"（桥收到 /alive）为准：已 alive → 成功，撒手。
-                        // on_page_load/URL 层都可能"空转"（navigate 生效但 WebView 未
-                        // 渲染），只有 client JS 回连才证明渲染完成。
-                        if CLIENT_READY.load(std::sync::atomic::Ordering::SeqCst) {
-                            // 页面已就绪：重置退避，下次故障重新从 3s 起步。
-                            attempts = 0;
-                            gave_up_logged = false;
-                            continue;
-                        }
                         let Some(w) = nav_app.get_webview_window("main") else { continue };
-                        let interval = nav_fallback_interval_secs(attempts);
-                        if last_nav.elapsed().as_secs() < interval {
-                            continue;
+                        // 新的 live URL = 服务重启后的新一轮：清零上一轮的终态/计数；
+                        // 旧 URL → 新 URL 时给 server-url 分支刚做的那次导航留退避窗口。
+                        // 首次拿到 URL 不延迟（冷启动首次 navigate 丢失正是兜底要救的）。
+                        let (live_changed, previous_live) = {
+                            let mut state = NAV_FALLBACK.lock().unwrap();
+                            let previous = state.live.clone();
+                            (state.observe_live(&live), previous)
+                        };
+                        if live_changed {
+                            clear_nav_fallback_error(&nav_app);
+                            if previous_live.is_some() {
+                                last_nav = std::time::Instant::now();
+                            }
                         }
-                        if attempts >= NAV_FALLBACK_MAX_ATTEMPTS && !gave_up_logged {
-                            gave_up_logged = true;
-                            log_line(
-                                &nav_data_dir,
-                                &format!(
-                                    "nav-fallback: giving up fast retries after {attempts} attempts (still retrying every {interval}s)"
-                                ),
-                            );
-                        }
-                        if let Ok(u) = tauri::Url::parse(&live) {
-                            let _ = w.navigate(u);
-                            last_nav = std::time::Instant::now();
-                            attempts = attempts.saturating_add(1);
-                            // 诊断：导航兜底每次实际 navigate 都留痕（session.log）
-                            log_line(&nav_data_dir, &format!("nav-fallback: navigate -> {live}"));
+                        // 以"页面真正可用"（桥收到 /alive）为准：on_page_load/URL 层
+                        // 都可能"空转"（navigate 生效但 WebView 未渲染），只有 client
+                        // JS 回连才证明渲染完成。终态判定与退避全在 NavFallbackState。
+                        let step = {
+                            let ready = CLIENT_READY.load(std::sync::atomic::Ordering::SeqCst);
+                            let mut state = NAV_FALLBACK.lock().unwrap();
+                            state.tick(ready, last_nav.elapsed().as_secs())
+                        };
+                        match step {
+                            NavFallbackStep::Ready => clear_nav_fallback_error(&nav_app),
+                            NavFallbackStep::Wait | NavFallbackStep::Terminal => {}
+                            NavFallbackStep::Navigate => {
+                                if let Ok(u) = tauri::Url::parse(&live) {
+                                    let _ = w.navigate(u);
+                                    last_nav = std::time::Instant::now();
+                                    // 诊断：每次实际 navigate 留痕；只记 origin，token 不落日志。
+                                    log_line(
+                                        &nav_data_dir,
+                                        &format!(
+                                            "nav-fallback: navigate -> {}",
+                                            redacted_nav_target(&live)
+                                        ),
+                                    );
+                                }
+                            }
+                            NavFallbackStep::GiveUp => {
+                                let attempts = NAV_FALLBACK.lock().unwrap().attempts;
+                                set_nav_fallback_error(&nav_app, attempts);
+                                log_line(
+                                    &nav_data_dir,
+                                    &format!(
+                                        "nav-fallback: terminal after {attempts} automatic reloads without client-ready; awaiting manual retry"
+                                    ),
+                                );
+                                let _ = nav_app.emit(
+                                    "nav-fallback-given-up",
+                                    serde_json::json!({
+                                        "attempts": attempts,
+                                        "target": redacted_nav_target(&live),
+                                    }),
+                                );
+                            }
                         }
                     }
                 });
@@ -6111,6 +6403,7 @@ pub fn run() {
             toggle_titlebar_contract,
             open_settings,
             get_shell_status,
+            retry_nav_fallback,
             disable_third_party_plugins,
             check_legacy_install,
             cleanup_legacy_install,
