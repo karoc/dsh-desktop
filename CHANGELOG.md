@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.29.7](https://github.com/karoc/dsh-desktop/compare/v0.29.6...v0.29.7) (2026-12-04)
+
+
+### Bug Fixes
+
+* **shell:** 导航兜底在有界次数后进入终态（F1） ([221793d](https://github.com/karoc/dsh-desktop/commit/221793d4273b1b2ccf2acdd934d86a5d90fdb81a))
+
 ## [0.29.6](https://github.com/karoc/dsh-desktop/compare/v0.29.5...v0.29.6) (2026-12-03)
 
 
