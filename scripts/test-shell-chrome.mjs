@@ -561,5 +561,46 @@ for (const leaked of ['nav-fallback: navigate -> {live}', 'nav-guard: navigate -
   assert.ok(!libRs.includes(leaked), 'no shell log may interpolate the token-bearing URL: ' + leaked);
 }
 
+// ── 12b. 桥不可用时的原生恢复入口（F1 复核 R1-9，2026-12-05）─────────────
+// 终态条幅/「重试加载」都由 `GET /shell/status` 驱动；`BRIDGE_PORT=0`（bind 失败）
+// 时 chrome 连状态都拿不到 ⇒ 原生托盘必须是真实的恢复入口。且不能只 reload：
+// 不先清零终态的话兜底线程仍停在 Terminal，页面只刷一次又静默。
+const refreshFnStart = libRs.indexOf('fn refresh_main_page(');
+assert.ok(refreshFnStart > 0 && /fn refresh_main_page\(app: &AppHandle, source: &str\)/.test(libRs),
+  'a shared manual-refresh helper exists');
+const refreshFn = libRs.slice(refreshFnStart, libRs.indexOf('\n}', refreshFnStart));
+assert.ok(refreshFn.includes('retry_nav_fallback_impl(app, source);'),
+  'manual refresh clears the nav-fallback terminal state');
+assert.ok(refreshFn.indexOf('retry_nav_fallback_impl(app, source);') < refreshFn.indexOf('w.reload()'),
+  'the reset happens BEFORE the reload');
+assert.ok(refreshFn.includes('MANUAL_REFRESH_GENERATION.fetch_add'),
+  'manual refresh advances the generation so the fallback does not double-reload');
+assert.ok(libRs.includes('"refresh" => refresh_main_page(app, "tray")'),
+  'tray 「刷新页面」 goes through the reset-before-reload path (no bridge needed)');
+assert.ok(!/"refresh" => \{\s*\n\s*if let Some\(w\) = app\.get_webview_window\("main"\)/.test(libRs),
+  'tray refresh must not reload without clearing the terminal state');
+assert.ok(libRs.includes('MenuItem::with_id(app, "retry-load", "重试加载", true, None::<&str>)?'),
+  'the tray exposes a native 「重试加载」 item');
+assert.ok(libRs.includes('&show, &refresh, &retry_load, &restart'),
+  'the native 「重试加载」 item is actually attached to the tray menu');
+const retryHandlerStart = libRs.indexOf('"retry-load" => {');
+assert.ok(retryHandlerStart > 0, 'the native 「重试加载」 item has a handler');
+const retryHandler = libRs.slice(retryHandlerStart, retryHandlerStart + 400);
+assert.ok(retryHandler.includes('retry_nav_fallback_impl(app, "tray")'),
+  'the native retry clears the terminal state exactly like the banner button');
+assert.ok(libRs.includes('refresh_main_page(app, "bridge")'),
+  'the bridge /refresh path uses the same reset-before-reload helper');
+assert.ok(libRs.includes('refresh_main_page(&app, "launcher")'),
+  'the IPC refresh_page command uses the same reset-before-reload helper');
+// 桥不可用 ⇒ 原生可见通知；桥可用 ⇒ 条幅已披露，不重复弹。
+assert.ok(/fn nav_fallback_terminal_notice\(bridge_available: bool, attempts: u32\) -> Option<String>/.test(libRs),
+  'a pure native-notice decision exists for the bridge-down terminal state');
+assert.ok(libRs.includes('if bridge_available {\n        return None;\n    }'),
+  'the native notice is suppressed when the chrome banner can reach the bridge');
+assert.ok(libRs.includes('nav_fallback_terminal_notice(bridge_available(), attempts)'),
+  'the terminal transition consults the bridge availability');
+assert.ok(libRs.includes('nav-fallback: bridge unavailable; sending native terminal notice'),
+  'the native notice path is logged for evidence');
+
 console.log('PASS — shell chrome contract (menus, actions, bridge, IPC)')
 process.exit(0)

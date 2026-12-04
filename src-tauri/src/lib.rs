@@ -483,6 +483,11 @@ static NAV_FALLBACK: Mutex<NavFallbackState> = Mutex::new(NavFallbackState {
 /// 导航兜底终态写进 last_error 的**原文**。清除时只在当前 last_error 仍等于它时
 /// 清空，避免把 manager 退出 / 挂起 dump 等其它故障摘要误删。
 static NAV_FALLBACK_ERROR: Mutex<Option<String>> = Mutex::new(None);
+/// 手动整页重载的代际计数（只在 `refresh_main_page` 里递增）。兜底线程据此
+/// 把退避基准对齐到最近一次手动刷新，避免"用户刚点刷新、1.5s 后兜底又
+/// navigate 一次"的双重重载。
+static MANUAL_REFRESH_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// 启动期孤儿清理（cleanup_stale_service_tree）是否已完成。它在后台线程
 /// 跑 PowerShell 全进程扫描（冷启动实测 5-6 秒），必须在 setup 主线程之外
 /// 执行，否则阻塞 WebView2 首帧 → 启动页前黑屏。boot 线程与 restart_server
@@ -2081,8 +2086,8 @@ mod nav_guard_tests {
 #[cfg(test)]
 mod nav_fallback_tests {
     use super::{
-        nav_fallback_interval_secs, nav_fallback_terminal_message, redacted_nav_target,
-        NavFallbackState, NavFallbackStep, NAV_FALLBACK_MAX_ATTEMPTS,
+        nav_fallback_interval_secs, nav_fallback_terminal_message, nav_fallback_terminal_notice,
+        redacted_nav_target, NavFallbackState, NavFallbackStep, NAV_FALLBACK_MAX_ATTEMPTS,
     };
 
     const LIVE: &str = "http://127.0.0.1:3080/?token=SECRET-TOKEN-A";
@@ -2191,7 +2196,30 @@ mod nav_fallback_tests {
         let msg = nav_fallback_terminal_message(NAV_FALLBACK_MAX_ATTEMPTS);
         assert!(msg.contains("停止自动重载"), "文案必须说明已停止自动重载：{msg}");
         assert!(msg.contains("重试加载"), "文案必须给出可执行动作：{msg}");
+        assert!(msg.contains("托盘"), "文案必须给出桥不可用时的原生恢复入口：{msg}");
         assert!(!msg.contains("http://") && !msg.contains("token"), "文案不得携带 URL/token：{msg}");
+    }
+
+    /// R1-9（桥不可用恢复）：终态条幅/「重试加载」都经环回桥，BRIDGE_PORT=0 时
+    /// chrome 连 navFallback 都拿不到 ⇒ 必须有一条不依赖桥的原生可见通知。
+    /// 桥可用时条幅已经披露，不重复弹通知。
+    #[test]
+    fn bridge_down_terminal_gets_a_native_notice() {
+        assert!(
+            nav_fallback_terminal_notice(true, NAV_FALLBACK_MAX_ATTEMPTS).is_none(),
+            "桥可用时由 chrome 条幅披露，不重复弹通知"
+        );
+        let notice = nav_fallback_terminal_notice(false, NAV_FALLBACK_MAX_ATTEMPTS)
+            .expect("桥不可用时必须给出原生可见通知");
+        assert!(notice.contains("停止自动重载"), "通知必须说明已停止：{notice}");
+        assert!(
+            notice.contains("托盘") && notice.contains("重试加载") && notice.contains("刷新页面"),
+            "通知必须给出无桥也能执行的动作：{notice}"
+        );
+        assert!(
+            !notice.contains("http://") && !notice.contains("token"),
+            "通知不得携带 URL/token：{notice}"
+        );
     }
 }
 
@@ -3524,9 +3552,9 @@ fn handle_bridge_conn(stream: &mut TcpStream, app: &AppHandle) {
             ("200 OK", String::new())
         }
         ("POST", "/refresh") => {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.reload();
-            }
+            // chrome 菜单的「刷新页面」也是手动恢复入口：与托盘/条幅一样先清零
+            // 导航兜底终态再 reload（桥可用时该路径可触达，语义必须一致）。
+            refresh_main_page(app, "bridge");
             ("200 OK", String::new())
         }
         ("POST", "/restart") => {
@@ -4205,7 +4233,7 @@ const NAV_FALLBACK_MAX_ATTEMPTS: u32 = 8;
 /// 终态横幅文案（纯函数，便于断言用户看到的是可执行动作而非技术术语）。
 fn nav_fallback_terminal_message(attempts: u32) -> String {
     format!(
-        "页面已停止自动重载：连续 {attempts} 次重载后仍未收到页面就绪信号（客户端插件可能被隔离，或环回桥不可用）。点「重试加载」重新尝试。"
+        "页面已停止自动重载：连续 {attempts} 次重载后仍未收到页面就绪信号（客户端插件可能被隔离，或环回桥不可用）。点条幅的「重试加载」重新尝试；桥不可用时用托盘菜单的「重试加载」/「刷新页面」。"
     )
 }
 
@@ -4239,6 +4267,40 @@ fn retry_nav_fallback_impl(app: &AppHandle, source: &str) -> serde_json::Value {
     let data = app_data_dir(app);
     log_line(&data, &format!("nav-fallback: manual retry requested by {source}"));
     serde_json::json!({ "ok": true, "attempts": attempts, "terminal": terminal })
+}
+
+/// 环回桥是否真的在监听。`BRIDGE_PORT` 只在 `start_bridge` bind 成功后写入；
+/// bind 失败时保持 0（chrome 侧 `__DSH_BRIDGE_PORT__=0` ⇒ 一切桥动作不可用）。
+fn bridge_available() -> bool {
+    BRIDGE_PORT.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// 桥不可用时终态的**原生**可见通知（F1 复核 R1-9）。
+///
+/// 终态横幅与「重试加载」按钮都由 `GET /shell/status` 驱动；桥 bind 失败时
+/// chrome 连状态都拿不到，用户只会看到"页面不再刷新"。桥可用时横幅已披露，
+/// 不再重复弹通知；桥不可用时用系统通知给出原因与原生恢复入口。
+fn nav_fallback_terminal_notice(bridge_available: bool, attempts: u32) -> Option<String> {
+    if bridge_available {
+        return None;
+    }
+    Some(format!(
+        "连续 {attempts} 次重载后仍未收到页面就绪信号，已停止自动重载。点托盘菜单的「重试加载」（或「刷新页面」）重新尝试；服务本身不可用请点「重启」。"
+    ))
+}
+
+/// 手动整页重载的唯一入口（托盘「刷新页面」、chrome 菜单、启动页 IPC）。
+///
+/// 为什么不是直接 `w.reload()`：终态后兜底线程只在手动重试 / 新 live URL /
+/// 迟到 /alive 时解锁；桥 bind 失败时 chrome 的条幅与「重试加载」根本不可达，
+/// 托盘「刷新页面」就是用户唯一能按到的恢复入口。所以它必须与条幅重试同义：
+/// 先清零终态/计数/故障横幅，再 reload，让兜底线程按新一轮重新给页面机会。
+fn refresh_main_page(app: &AppHandle, source: &str) {
+    let _ = retry_nav_fallback_impl(app, source);
+    MANUAL_REFRESH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.reload();
+    }
 }
 
 /// 导航相关日志里的目标一律只写 origin：live URL 的 query 带启动 token，
@@ -5484,11 +5546,10 @@ fn update_now(state: State<'_, ServerState>, version: Option<String>) -> Result<
 }
 
 /// Reload the WebView (picks up edited client bundles — served no-cache).
+/// 手动刷新同时清零导航兜底终态；桥不可用时这是 IPC（启动页）侧唯一入口。
 #[tauri::command]
 fn refresh_page(app: AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.reload();
-    }
+    refresh_main_page(&app, "launcher");
     Ok(())
 }
 
@@ -5994,12 +6055,23 @@ pub fn run() {
                     let mut last_nav = std::time::Instant::now()
                         .checked_sub(std::time::Duration::from_secs(60))
                         .unwrap_or(std::time::Instant::now());
+                    let mut seen_manual_refresh = MANUAL_REFRESH_GENERATION
+                        .load(std::sync::atomic::Ordering::SeqCst);
                     // 有界终态（F1）：任何"页面起不来"的原因都不该变成每 30s 无限
                     // 整页重载（2026-09-20 cookie-431 事故实测 535 次 nav-fallback，
                     // 页面永远停在错误页且持续刷网络/CPU）。上限见
                     // NAV_FALLBACK_MAX_ATTEMPTS；终态后只留手动重试出口。
                     loop {
                         std::thread::sleep(std::time::Duration::from_millis(1500));
+                        // 手动刷新（托盘 / chrome 菜单 / 启动页）已经把兜底清零；
+                        // 这里再把退避基准对齐到刷新时刻，避免用户刚 reload 又
+                        // 立刻被兜底 navigate 一次（双重整页重载）。
+                        let manual_refresh = MANUAL_REFRESH_GENERATION
+                            .load(std::sync::atomic::Ordering::SeqCst);
+                        if manual_refresh != seen_manual_refresh {
+                            seen_manual_refresh = manual_refresh;
+                            last_nav = std::time::Instant::now();
+                        }
                         let live = LIVE_DSH_URL.lock().unwrap().clone();
                         let Some(live) = live else { continue };
                         let Some(w) = nav_app.get_webview_window("main") else { continue };
@@ -6051,6 +6123,22 @@ pub fn run() {
                                         "nav-fallback: terminal after {attempts} automatic reloads without client-ready; awaiting manual retry"
                                     ),
                                 );
+                                // 桥不可用时 chrome 条幅/重试不可达（R1-9）：补一条
+                                // 原生系统通知，否则用户只看到页面静默停住。
+                                if let Some(notice) =
+                                    nav_fallback_terminal_notice(bridge_available(), attempts)
+                                {
+                                    log_line(
+                                        &nav_data_dir,
+                                        "nav-fallback: bridge unavailable; sending native terminal notice",
+                                    );
+                                    show_toast(
+                                        &nav_app,
+                                        "页面已停止自动重载".into(),
+                                        notice,
+                                        None,
+                                    );
+                                }
                                 let _ = nav_app.emit(
                                     "nav-fallback-given-up",
                                     serde_json::json!({
@@ -6116,6 +6204,9 @@ pub fn run() {
             // ── tray menu ────────────────────────────────────────────────
             let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
             let refresh = MenuItem::with_id(app, "refresh", "刷新页面", true, None::<&str>)?;
+            // 桥不可用（BRIDGE_PORT=0）时 chrome 的终态条幅/「重试加载」不可达，
+            // 托盘是唯一可达的原生入口（F1 复核 R1-9）；刷新与重试都会先清零终态。
+            let retry_load = MenuItem::with_id(app, "retry-load", "重试加载", true, None::<&str>)?;
             let restart = MenuItem::with_id(app, "restart", "重启", true, None::<&str>)?;
             let proxy_settings = MenuItem::with_id(app, "proxy-settings", "代理设置…", true, None::<&str>)?;
             let check_update = MenuItem::with_id(app, "check-update", "检查更新…", true, None::<&str>)?;
@@ -6125,7 +6216,7 @@ pub fn run() {
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[&show, &refresh, &restart, &proxy_settings, &check_update, &dev, &gpu, &data, &quit],
+                &[&show, &refresh, &retry_load, &restart, &proxy_settings, &check_update, &dev, &gpu, &data, &quit],
             )?;
             // Keep the check-update item handle: its text flips to "有更新 vX…"
             // when the manager reports an available update. Same for the dev
@@ -6159,10 +6250,11 @@ pub fn run() {
                     "show" => {
                         activate_window(app);
                     }
-                    "refresh" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.reload();
-                        }
+                    "refresh" => refresh_main_page(app, "tray"),
+                    "retry-load" => {
+                        // 与 chrome 条幅的「重试加载」同义：只清零终态/计数/横幅，
+                        // 由兜底线程在下一 tick 重载（不直接 reload，避免双重重载）。
+                        let _ = retry_nav_fallback_impl(app, "tray");
                     }
                     "restart" => {
                         let _ = restart_server_from(app, "tray", "tray:restart");
