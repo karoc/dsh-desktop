@@ -184,7 +184,7 @@ Start-Process "C:\Users\<u>\AppData\Local\DSH Smoothly Desktop\dsh-desktop.exe"
 
 ### 9.8b 431 类故障（"页面能加载但插件全挂"）速查（2026-09-20 实战）
 
-**症状**：壳窗口显示 `Failed to load plugins / web boot: N entries did not activate … import failed`，`session.log` 每 3s 一条 `nav-fallback: navigate`（实测最多 535 次），`client-ready` 永不出现；**或** WebView2 直接显示 `HTTP ERROR 431` 页面。
+**症状**：壳窗口显示 `Failed to load plugins / web boot: N entries did not activate … import failed`，`session.log` 里 `nav-fallback: navigate` 反复出现（旧实现每 3s 一条、实测最多 535 次；F1 修复后最多 8 条即进入终态），`client-ready` 永不出现；**或** WebView2 直接显示 `HTTP ERROR 431` 页面。
 
 **机制**：dsh web 是 Node HTTP 服务，头预算 = 默认 `maxHeaderSize` **16384B 且请求行计入**；越限回 `HTTP/1.1 431 Request Header Fields Too Large`（无 Date/Content-Type/Server）。dsh 的鉴权 cookie 名绑定 authority（`dsh-auth-<hash(host:port)>`）而壳每轮新端口 → Cookie 头单调增长；页面上唯一 >1KB 的 URL（客户端插件批 bundle，≈2.85KB）第一个被打掉，且 `prefetchImmediateTier().catch(()=>{})` 把加载错误吞掉，只报 `import failed`。
 
@@ -204,9 +204,15 @@ Start-Process "C:\Users\<u>\AppData\Local\DSH Smoothly Desktop\dsh-desktop.exe"
 - 前两者在"navigate 空转"（URL 变但 WebView 未渲染）时也成立 → 兜底过早撒手 → 黑屏保持
 - `/alive` 只有页面 JS 真跑起来才发（`plugins/dsh-client-notifications/client.js`）→ 唯一可靠信号
 - 实现：`CLIENT_READY` AtomicBool，`/alive` handler 置 true，`server-url` 事件（新地址）时 reset；
-  兜底线程：LIVE 有值 && !CLIENT_READY → 3s 节流持续 `w.navigate(live)`，直到 alive 出现
+  兜底线程：LIVE 有值 && !CLIENT_READY → 3s/3s/3s/6/12/24/30s 退避，**最多自动 navigate 8 次**；
+  仍无 alive ⇒ 进入终态（停止自动重载），写 `lastError` + 日志
+  `nav-fallback: terminal after N automatic reloads without client-ready; awaiting manual retry`
+- 恢复：chrome 条幅「重试加载」；**环回桥 bind 失败（`BRIDGE_PORT=0`）时**条幅/按钮都经桥、
+  不可达 ⇒ 用**托盘菜单**「重试加载」/「刷新页面」（都会先清零终态；壳另发系统通知说明原因）。
+  新 live URL / 迟到 alive / 手动重试都会清零终态
 - 验证链（session.log）：`nav-fallback: navigate -> <url>` 出现 + 随即 `client-ready` = 成功
 - 若 nav-fallback 零日志：查 LIVE 是否空（report-url 索要）/ CLIENT_READY 是否被误置 / 线程是否启动
+- 旧日志 `nav-fallback: giving up fast retries` **已删除**，看到旧文档引用它说明文档未同步
 
 ### 9.10 宿主机本地构建的坑（多次白折腾，务必遵守）
 

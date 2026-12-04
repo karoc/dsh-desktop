@@ -16,6 +16,9 @@
 //      除了套件内部的变异自证，这里验证真实文件被改坏时整条 npm test 真会红）
 //   ⑨ 删掉导航兜底的自动重载上限 / 把导航日志改回插值原始 URL ⇒ test-shell-chrome 必须红
 //      （源码审计 F1：/alive 缺失时不再无限 30s 重载；启动 token 不落日志）
+//   ⑩ 托盘刷新不再清零导航兜底终态 / 退回直接 reload / 删掉原生「重试加载」托盘项 /
+//      桥不可用时不发原生通知 ⇒ test-shell-chrome 必须红（F1 复核 R1-9：BRIDGE_PORT=0
+//      时 chrome 条幅与重试都经桥、不可达，原生托盘是唯一恢复入口）
 //
 // 约定（2026-10-31 起）：新增/修改一个"守行为"的门禁，就同时给这里加一条注入对照；确实不能加（如纯静态
 // 文档门禁），在 PR 里写明理由。没有这一条，门禁本身的可失败性就没人验证。
@@ -161,6 +164,47 @@ const controls = [
     name: '导航日志改回直接插值原始 URL ⇒ token 脱敏契约必须红',
     target: 'src-tauri/src/lib.rs',
     mutate: (s) => s.replaceAll('redacted_nav_target(&live)', 'live'),
+    suite: 'scripts/test-shell-chrome.mjs',
+  },
+  {
+    // 2026-12-05 F1 复核 R1-9：桥 bind 失败（BRIDGE_PORT=0）时 chrome 条幅/重试
+    // 不可达，托盘「刷新页面」是唯一恢复入口；去掉 reload 前的清零 ⇒ 必须红。
+    name: '托盘刷新不再清零导航兜底终态 ⇒ 桥不可用恢复契约必须红',
+    target: 'src-tauri/src/lib.rs',
+    mutate: (s) => s.replace(
+      'retry_nav_fallback_impl(app, source);',
+      '// mutation-control: 刷新不再清零导航兜底终态',
+    ),
+    suite: 'scripts/test-shell-chrome.mjs',
+  },
+  {
+    // 退回旧实现形态（只 reload，不清零）⇒ 兜底线程仍停在 Terminal，必须红。
+    name: '托盘刷新退回直接 reload ⇒ 桥不可用恢复契约必须红',
+    target: 'src-tauri/src/lib.rs',
+    mutate: (s) => s.replace(
+      '"refresh" => refresh_main_page(app, "tray"),',
+      '"refresh" => { if let Some(w) = app.get_webview_window("main") { let _ = w.reload(); } },',
+    ),
+    suite: 'scripts/test-shell-chrome.mjs',
+  },
+  {
+    // 删掉原生「重试加载」托盘项：桥不可用时没有任何原生重试入口，必须红。
+    name: '删掉原生「重试加载」托盘项 ⇒ 桥不可用恢复契约必须红',
+    target: 'src-tauri/src/lib.rs',
+    mutate: (s) => s.replace(
+      '&[&show, &refresh, &retry_load, &restart,',
+      '&[&show, &refresh, &restart,',
+    ),
+    suite: 'scripts/test-shell-chrome.mjs',
+  },
+  {
+    // 桥不可用时不再发原生通知：用户只看到页面静默停住，必须红。
+    name: '桥不可用时不再发原生终态通知 ⇒ 桥不可用恢复契约必须红',
+    target: 'src-tauri/src/lib.rs',
+    mutate: (s) => s.replace(
+      'if bridge_available {\n        return None;\n    }',
+      'if true { // mutation-control: 永远不发原生通知\n        return None;\n    }',
+    ),
     suite: 'scripts/test-shell-chrome.mjs',
   },
 ]
