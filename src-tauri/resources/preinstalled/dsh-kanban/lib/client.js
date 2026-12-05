@@ -3178,7 +3178,6 @@ body .kb-detail-modal { width: min(560px, 100%); }
   border: 1px solid var(--dsw-alias-border-l3); border-radius: 8px;
   background: var(--dsw-alias-bg-module-platform);
 }
-.kb-edit-error:empty { display: none; }
 .kb-edit-error:focus-visible { outline: 2px solid var(--dsw-alias-border-l3); outline-offset: 2px; }
 .kb-edit-form:focus { outline: none; }
 .kb-detail-close:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -3194,12 +3193,25 @@ body .kb-detail-modal { width: min(560px, 100%); }
   margin: 0; font-size: 12px; line-height: 18px;
   color: var(--dsw-alias-button-primary-fill);
 }
-.kb-edit-saved:empty { display: none; }
-.kb-notice:empty { display: none; }
-/* The auto-archive notice is a permanently mounted polite live region (so an
-   update announces instead of inserting a fresh region); :empty hides the
-   placeholder box while there is nothing to say. */
-.kb-archived:empty { display: none; }
+/* The permanently mounted polite live regions (auto-archive notice, removal
+   notice, save notice, edit error) must stay in the accessibility tree while
+   empty: display:none removes the node, and some screen readers skip the first
+   insertion into a region that was absent. Clip the placeholder to 1px
+   instead — announced on the first text, never a visible box. */
+.kb-archived:empty,
+.kb-notice:empty,
+.kb-edit-saved:empty,
+.kb-edit-error:empty {
+  position: absolute;
+  width: 1px; height: 1px;
+  margin: -1px; padding: 0;
+  border: 0;
+  background: none;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 .kb-spec-label label { font-weight: 600; color: var(--dsw-alias-label-tertiary); }
 /* Archive entry in the board toolbar: pinned to the trailing edge like the
    card action row's controls. */
