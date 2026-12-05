@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.29.9](https://github.com/karoc/dsh-desktop/compare/v0.29.8...v0.29.9) (2026-12-05)
+
+
+### Bug Fixes
+
+* **preinstalled:** sync dsh-kanban 0.2.18 ([745e537](https://github.com/karoc/dsh-desktop/commit/745e537f49605fe1569f36fd2bb60402a20cae2d))
+
 ## [0.29.8](https://github.com/karoc/dsh-desktop/compare/v0.29.7...v0.29.8) (2026-12-04)
 
 
