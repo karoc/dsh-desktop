@@ -88,6 +88,13 @@ jobs:
       # Rust unit tests (lib): migration logic & any pure-path logic.
       - run: cargo test --manifest-path src-tauri/Cargo.toml --lib
         if: steps.changed.outputs.board_only != 'true'
+      # R3 release-negative logic: compile the dev-only feature ON (still Linux,
+      # so the Windows-only activation blocks stay cfg'd out) and run the unit
+      # tests that require --features webview-debug. This is the hard proof
+      # that a feature-enabled build still refuses the production identifier.
+      - name: Rust unit tests with the dev-only webview-debug feature
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --features webview-debug
+        if: steps.changed.outputs.board_only != 'true'
 
   # Fast node gate (no Rust/system deps, ~1 min): all scripts/test-*.mjs
   # behavioral + contract suites (notifications / control plane / console /
@@ -262,6 +269,13 @@ jobs:
       - name: Verify release build rejects WebView2 debug port
         shell: pwsh
         run: node scripts/verify-webview-release.mjs
+
+      # R3: the bridge test hook is a dev-only seam. The shipped release
+      # executable must not contain DSH_SHELL_TEST_DISABLE_BRIDGE at all; scan
+      # the binary (not the NSIS installer) and fail the release gate on a hit.
+      - name: Release binary must not contain the bridge test hook
+        shell: pwsh
+        run: node scripts/test-shell-bridge-testhook.mjs --require-release
 
       # Layout assertion: the packaged installer must actually contain the
       # bundled Node at the exact path the Rust probe expects.

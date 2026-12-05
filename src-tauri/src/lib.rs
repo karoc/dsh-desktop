@@ -2826,6 +2826,48 @@ fn toggle_titlebar_contract_impl(app: &AppHandle) -> Result<serde_json::Value, S
 /// `/notify` (raise a toast) and `/alive` (loading canary). CORS-open, binds
 /// 127.0.0.1:0 only — same attack surface as dsh web itself.
 fn start_bridge(app: AppHandle) {
+    // ── dev-only test hook: simulate an unavailable loopback bridge (F1) ────
+    // `DSH_SHELL_TEST_DISABLE_BRIDGE=1` is honored only by a build with the
+    // dev-only `webview-debug` feature AND a non-production identifier (the
+    // same `webview_debug_allowed` gate as the CDP port). A release compiled
+    // with the feature logs a refusal and keeps the bridge up.
+    #[cfg(all(windows, feature = "webview-debug"))]
+    {
+        let identifier = app.config().identifier.clone();
+        let raw = std::env::var("DSH_SHELL_TEST_DISABLE_BRIDGE").ok();
+        match bridge_test_hook(&identifier, raw.as_deref()) {
+            BridgeTestHook::Disabled => {
+                let data = app
+                    .path()
+                    .app_data_dir()
+                    .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                eprintln!(
+                    "[dsh-desktop] bridge disabled by DSH_SHELL_TEST_DISABLE_BRIDGE=1 (dev test hook, identifier={identifier})"
+                );
+                log_line(
+                    &data,
+                    &format!(
+                        "bridge disabled by DSH_SHELL_TEST_DISABLE_BRIDGE=1 (dev test hook, identifier={identifier})"
+                    ),
+                );
+                return;
+            }
+            BridgeTestHook::Refused => {
+                eprintln!(
+                    "[dsh-desktop] DSH_SHELL_TEST_DISABLE_BRIDGE refused: production identifier {identifier} (bridge stays enabled)"
+                );
+                if let Ok(data) = app.path().app_data_dir() {
+                    log_line(
+                        &data,
+                        &format!(
+                            "DSH_SHELL_TEST_DISABLE_BRIDGE refused: production identifier {identifier} (bridge stays enabled)"
+                        ),
+                    );
+                }
+            }
+            BridgeTestHook::Inactive => {}
+        }
+    }
     std::thread::spawn(move || {
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
             return;
@@ -5756,6 +5798,45 @@ fn webview_debug_allowed(identifier: &str) -> bool {
     cfg!(feature = "webview-debug") && identifier != WEBVIEW_DEBUG_PROD_IDENTIFIER
 }
 
+/// What the dev-only bridge test hook should do for one process start.
+///
+/// The hook is the F1 test seam: with `DSH_SHELL_TEST_DISABLE_BRIDGE=1`,
+/// `start_bridge` logs and returns before binding, so `BRIDGE_PORT` stays 0
+/// and the shell's "bridge unavailable" terminal path can be exercised on a
+/// real dev build. It reuses the CDP port's two locks: the compile-time
+/// `webview-debug` feature and the runtime bundle identity
+/// (`webview_debug_allowed`). A release build that accidentally enables the
+/// feature still refuses the env var for the production identifier.
+#[cfg(any(test, all(windows, feature = "webview-debug")))]
+#[derive(Debug, PartialEq, Eq)]
+enum BridgeTestHook {
+    /// Env var set, dev identity: skip binding the bridge port.
+    Disabled,
+    /// Env var set, production identity: refuse and keep the bridge available.
+    Refused,
+    /// Env var absent, not the literal `1`, or the feature is compiled out.
+    Inactive,
+}
+
+/// Pure decision for the bridge test hook; platform-independent so the ubuntu
+/// CI job can execute it both with and without the feature.
+#[cfg(any(test, all(windows, feature = "webview-debug")))]
+fn bridge_test_hook(identifier: &str, raw: Option<&str>) -> BridgeTestHook {
+    if raw != Some("1") {
+        return BridgeTestHook::Inactive;
+    }
+    // The runtime activation block only exists with the feature; keep the pure
+    // predicate honest when unit-tested without it.
+    if !cfg!(feature = "webview-debug") {
+        return BridgeTestHook::Inactive;
+    }
+    if webview_debug_allowed(identifier) {
+        BridgeTestHook::Disabled
+    } else {
+        BridgeTestHook::Refused
+    }
+}
+
 /// WebView2 browser args for the dev CDP port. Keeps wry's default switches
 /// (mini menu / PDF OOUI / SmartScreen) and the shell's GPU policy:
 /// `--disable-gpu` is appended only when the user turned GPU off.
@@ -6550,5 +6631,51 @@ mod webview_debug_tests {
         // 负向对照的另一半：即使误把 --features webview-debug 传给正式版，
         // 端口也不能开。
         assert!(!webview_debug_allowed(WEBVIEW_DEBUG_PROD_IDENTIFIER));
+    }
+
+    #[test]
+    fn bridge_test_hook_only_accepts_the_literal_value_one() {
+        for raw in [None, Some(""), Some("0"), Some("2"), Some("true"), Some(" 1"), Some("1 ")] {
+            assert_eq!(
+                bridge_test_hook("dsh.smoothly.desktop.dev", raw),
+                BridgeTestHook::Inactive,
+                "raw={raw:?} 不能激活桥测试钩子"
+            );
+        }
+        // 只有精确的 "1" 能走到 feature/identity 判定；默认构建 feature 关闭 ⇒ Inactive。
+        assert_eq!(
+            bridge_test_hook("dsh.smoothly.desktop.dev", Some("1")),
+            if cfg!(feature = "webview-debug") {
+                BridgeTestHook::Disabled
+            } else {
+                BridgeTestHook::Inactive
+            }
+        );
+    }
+
+    #[test]
+    fn bridge_test_hook_never_disables_the_bridge_for_the_production_identifier() {
+        // 两种编译形态都必须成立：默认构建 feature 关闭 ⇒ Inactive；
+        // --features webview-debug ⇒ Refused（桥保持可用）。永远不能是 Disabled。
+        assert_ne!(
+            bridge_test_hook(WEBVIEW_DEBUG_PROD_IDENTIFIER, Some("1")),
+            BridgeTestHook::Disabled
+        );
+    }
+
+    #[cfg(feature = "webview-debug")]
+    #[test]
+    fn release_with_the_feature_still_refuses_the_bridge_test_hook() {
+        // 发布负向的语义层硬对照（CI 的 check 作业会用 --features webview-debug
+        // 跑这条）：误带 feature 的正式版 identifier 必须 Refused，dev identifier
+        // 才允许 Disabled。
+        assert_eq!(
+            bridge_test_hook(WEBVIEW_DEBUG_PROD_IDENTIFIER, Some("1")),
+            BridgeTestHook::Refused
+        );
+        assert_eq!(
+            bridge_test_hook("dsh.smoothly.desktop.dev", Some("1")),
+            BridgeTestHook::Disabled
+        );
     }
 }
