@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.30.2](https://github.com/karoc/dsh-desktop/compare/v0.30.1...v0.30.2) (2026-12-05)
+
+
+### Bug Fixes
+
+* **test:** normalize CRLF in bridge-hook mutation fixtures ([9f0f04a](https://github.com/karoc/dsh-desktop/commit/9f0f04aebcf5e17eb082fd85db7b904828ebe777))
+
 ## [0.30.1](https://github.com/karoc/dsh-desktop/compare/v0.30.0...v0.30.1) (2026-12-05)
 
 
