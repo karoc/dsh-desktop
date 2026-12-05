@@ -1,6 +1,6 @@
 {
   "note": "由 scripts/test-patch-targets.mjs --update-fixture 生成；抬 dsh 地板时刷新",
-  "dshVersion": "0.2.3-alpha.3",
+  "dshVersion": "0.2.3-alpha.4",
   "capturedFrom": "@deepseek-ai/dsh-web-app/cordis.patch.yml",
   "ids": [
     "action-cards",
@@ -90,6 +90,7 @@
     "session",
     "session-checkpoint-policy",
     "session-controller",
+    "session-data-persisted",
     "session-log-deepseek",
     "session-log-download",
     "session-persistence-jsonl",
@@ -161,6 +162,8 @@
     "ui-conversation",
     "ui-cordis",
     "ui-deliverables",
+    "ui-directory-picker-browse",
+    "ui-directory-picker-native",
     "ui-dockkit",
     "ui-file-actions",
     "ui-file-drag",
@@ -175,6 +178,7 @@
     "ui-plan",
     "ui-plugin-manager",
     "ui-primitives",
+    "ui-react",
     "ui-reference",
     "ui-renderer",
     "ui-responsive",
