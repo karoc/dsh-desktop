@@ -19,6 +19,8 @@
 //   ⑩ 托盘刷新不再清零导航兜底终态 / 退回直接 reload / 删掉原生「重试加载」托盘项 /
 //      桥不可用时不发原生通知 ⇒ test-shell-chrome 必须红（F1 复核 R1-9：BRIDGE_PORT=0
 //      时 chrome 条幅与重试都经桥、不可达，原生托盘是唯一恢复入口）
+//   ⑪ 桥测试钩子去掉 dev identity 守卫 ⇒ test-shell-bridge-testhook 必须红
+//      （R3：`webview-debug` + dev identifier 双重锁，正式版误带 feature 也必须拒绝 env）
 //
 // 约定（2026-10-31 起）：新增/修改一个"守行为"的门禁，就同时给这里加一条注入对照；确实不能加（如纯静态
 // 文档门禁），在 PR 里写明理由。没有这一条，门禁本身的可失败性就没人验证。
@@ -196,6 +198,18 @@ const controls = [
       '&[&show, &refresh, &restart,',
     ),
     suite: 'scripts/test-shell-chrome.mjs',
+  },
+  {
+    // 2026-12-05 R3：F1 桥测试钩子的 identifier 锁。去掉 webview_debug_allowed
+    // 守卫 ⇒ 正式版误带 feature 时 DSH_SHELL_TEST_DISABLE_BRIDGE=1 也能关桥；
+    // 源码契约 + 产物扫描门禁必须立刻红。
+    name: '桥测试钩子去掉 dev identity 守卫 ⇒ 桥钩子门禁必须红',
+    target: 'src-tauri/src/lib.rs',
+    mutate: (s) => s.replace(
+      'if webview_debug_allowed(identifier) {\n        BridgeTestHook::Disabled',
+      'if true { // mutation-control: 去掉 dev identity 守卫\n        BridgeTestHook::Disabled',
+    ),
+    suite: 'scripts/test-shell-bridge-testhook.mjs',
   },
   {
     // 桥不可用时不再发原生通知：用户只看到页面静默停住，必须红。
