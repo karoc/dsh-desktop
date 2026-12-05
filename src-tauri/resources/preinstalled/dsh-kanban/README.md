@@ -105,7 +105,7 @@ done; excess done cards (**beyond 100, oldest first**) are **archived** (moved t
 | `note_add` | Write an Agent Note (full replication of the DSH repo discipline) to `.agents/notes/implemented/<class>/<date>-<topic>.md`. |
 | `note_list` | List existing Agent Notes in the current workspace. |
 
-The board is scoped to the **current session's working directory (cwd)**: every session under the same project directory shares one `KANBAN.json` — that's what makes it survive across sessions and branches. Because it is shared, every mutation runs under an advisory `KANBAN.json.lock` (O_EXCL; a 10 s bounded wait that fails loudly instead of overwriting; a same-host lock is only taken over once its recorded pid is gone, and release only removes the lock it owns) on top of the atomic tmp+rename write: two sessions/agents cannot silently overwrite each other's read-modify-write, and a crashed writer cannot wedge the board forever.
+The board is scoped to the **current session's working directory (cwd)**: every session under the same project directory shares one `KANBAN.json` — that's what makes it survive across sessions and branches. Because it is shared, every mutation (live board and archive) runs under an advisory `KANBAN.json.lock` (O_EXCL; a 10 s bounded wait that fails loudly instead of overwriting; a same-host lock is only taken over once its recorded pid is gone; a lock from another host is only taken over after 120 s without a heartbeat; release only removes the lock it owns) on top of the atomic tmp+rename write, and every commit re-reads the lock token immediately before its rename: a writer whose cross-host lease was taken over while it was suspended aborts with a retryable error instead of overwriting the newer document. That recheck is a **fence, not a CAS** — the file lock is advisory, so a takeover that lands between the recheck and the rename still wins; the guarantee is “no known lost-update window after the recheck”, **not** “never overwritten”. Under a live lock two sessions/agents cannot silently overwrite each other's read-modify-write, and a crashed writer cannot wedge the board forever.
 
 The `/kanban/*` HTTP routes are **fenced by the host's own trust check**: on DSH ≤ 0.1.x the plugin asks `Connection.requestRejection` (Host/Origin/browser auth), and on DSH 0.2.x — where that method was removed — the `webServer` enforces each route's `auth: 'required'` policy before dispatch and hands the handler the admitted Peer; a request with neither a fence nor a Peer is refused (401) and **no board read happens**. Untrusted requests get 401/403 before any filesystem work, the `cwd` must be an absolute existing directory (a route never creates one), and POST bodies must be `application/json`. The model tools are unaffected — they run inside the authenticated session.
 
@@ -204,7 +204,9 @@ shipped, not part of the user-facing `test` chain).
    a status change moves the card to its new column **without closing the
    dialog** (focus returns to Edit); the header's **Archive** button opens the
    archived-card repair surface, whose empty state is announced once (one
-   mounted live region, not a second "no archived cards" region);
+   mounted live region, not a second "no archived cards" region); the mounted
+   polite live regions are clipped to 1px while empty — never `display:none` —
+   so they stay in the accessibility tree for their first announcement;
 - An add form at the bottom: title + the three what/why/rejected inputs laid
   out in one row of three columns;
 - **Silent auto-refresh**: while open, the page polls every 15s and diffs by a
@@ -355,12 +357,12 @@ pnpm bundle    # emits lib/index.js + lib/client.js
 ## Verification
 
 ```sh
-pnpm test       # tsc --noEmit typecheck + 117 unit tests (board domain 43, workspace pick 13,
-                #   note naming 4, board view 13, card edit 16, archive UI 25, edit fixture 3)
+pnpm test       # tsc --noEmit typecheck + 120 unit tests (board domain 45, workspace pick 13,
+                #   note naming 4, board view 13, card edit 16, archive UI 26, edit fixture 3)
                 #   + token-drift gate (with negative control)
                 #   + panel-wiring gate + host tool smoke
                 #   + skill runtime registration vs a real registry
-                #   + 38 negative guarantee rows + 15 negative controls + the release gate
+                #   + 41 negative guarantee rows + 18 negative controls + the release gate
 pnpm typecheck  # typecheck only (tsc --noEmit)
 pnpm verify     # 4 board tools registered + board_add persisted end-to-end
 pnpm accept     # GUI acceptance against a running dsh web (http://127.0.0.1:3080):
