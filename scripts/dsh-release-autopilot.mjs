@@ -757,6 +757,11 @@ function git(args, { code = 3, allowFail = false, cwd = ROOT, timeout = 10 * 60 
  * 重试 FETCH_RETRY.attempts 次（2/5/10s 退避、单次 timeout 120s）。重试仍失败时抛 transport=true
  * 的错误：主 catch 据此**不把它计入目标版本失败计数**（只走 A6 退避）—— 网络抖动不能永久隔离版本。
  */
+// ── 测试抽取边界（R5，2026-12-05）───────────────────────────────────────────────
+// `scripts/test-autopilot-release-resume.mjs` 逐字抽取下面这段（不含标记），在 vm 里用**注入的
+// sleep / run** 跑调用点断言：sleep 收到 [2000,5000]、3 次 git 调用、耗尽后 transport=true。
+// 标记缺失/漂移会让该套件显式失败（fail-loud）；函数体与生产调用完全一致，测试不复制实现。
+// R5_FETCH_RETRY_BEGIN
 function fetchWithRetry(args, label, { cwd = ROOT } = {}) {
   const why = (r) => (r.error ? `spawn error: ${r.error}` : `exit=${r.status}${r.signal ? ` signal=${r.signal}` : ''}`)
   const outcome = retryTransport((n) => {
@@ -781,6 +786,7 @@ function fetchWithRetry(args, label, { cwd = ROOT } = {}) {
   err.transport = true
   throw err
 }
+// R5_FETCH_RETRY_END
 const ghRepoArgs = () => (STATE.repo ? ['--repo', STATE.repo] : [])
 const withRepo = (args) => [...args, ...ghRepoArgs()]
 

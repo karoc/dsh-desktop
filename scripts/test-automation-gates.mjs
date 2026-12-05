@@ -29,14 +29,16 @@
 //              —— scan→policy→dispatch 全链必须按语义走；
 //              run 块的三种变异（去 --repo / 去 --ref / 让 dispatch 恒失败）必须让本组变红；
 //              2026-12-02 追加 `scripts/automation-runner.sh` 的 fetch 重试（假 git 三次尝试 / 只有成功
-//              才写 .automation-fetch-at / 最终失败沿用旧 checkout 并照常执行目标命令）。
+//              才写 .automation-fetch-at / 最终失败沿用旧 checkout 并照常执行目标命令）；
+//              2026-12-05（R5）退避断言改为 sleep stub 记录参数（恰好 2/5s），删除 `elapsed >= 6500`
+//              墙钟判据 —— WSL 的 NTP step 会把 7s 真实等待读成 5.4s（卡 a8eb1fee）。
 //
 // 三条纪律：
 //   ① **纯 node、零外部依赖**：不依赖 jq、不依赖本机 npm CLI。npm / gh / curl 一律用**桩**（写在临时
 //      目录，通过 PATH / GH_BIN / FAKE_* 环境变量注入），被测脚本与仓库文件一概不改（只读）。
 //   ② **断言分级**：CORRECT（正确性判据，红即套件红）与 KNOWN_GAP（已知仍不完美，**只打印、不判红**，
 //      避免用"跳过"掩盖假绿；行为一旦变化会以 `GAP?` 提醒把它升级成 CORRECT）。
-//   ③ **变异自证**：15 条"在临时副本（拷工作树 + node_modules 软链）上把判据改坏 ⇒ 本套件必须
+//   ③ **变异自证**：17 条"在临时副本（拷工作树 + node_modules 软链）上把判据改坏 ⇒ 本套件必须
 //      变红"的对照。副本里跑本套件时用 `--only <组> --fast --no-mutation`（否则会递归），
 //      且**绝不触碰仓库文件**。其中 doctor 组（2026-10-24 起，采用清单 A11）把"凭据 canary 写失败
 //      必须让退出码非零"钉成可失败的判据 —— 它自己从不写真实仓库（`dsh-doctor --self-test` 用内置
@@ -1820,10 +1822,15 @@ function groupFlow() {
     check('flow', `负向对照：${label} ⇒ 派发断言变红`, 'false', String(dispatchPass(negScenario(mutated))))
   }
 
-  // ── runner：fetch 传输失败的有界重试（2026-12-02 P1-B）────────────────────
+  // ── runner：fetch 传输失败的有界重试（2026-12-02 P1-B；2026-12-05 R5 改确定性）──────
   // `scripts/automation-runner.sh` 是 timer 的实际入口：旧实现在 fetch 失败时只告警一次就放弃，
-  // 代理/SSH 抖动 = 这一轮及之后若干轮都跑旧代码。现在默认 3 次、2/5/10s（真实等待，本组只跑一次
-  // 默认退避以证明不是 0 延迟连刷；其余用例用 DSH_AUTOMATION_FETCH_BACKOFFS 加速）。
+  // 代理/SSH 抖动 = 这一轮及之后若干轮都跑旧代码。现在默认 3 次、2/5/10s。
+  //
+  // 2026-12-05（卡 a8eb1fee）：旧断言用 `elapsed >= 6500` 量一次**真实等待**的墙钟，本地跑出
+  // elapsed=5418ms 的假红。20 轮注入式复现证明 sleep 每次都是 2s+5s（monotonic 7021–7035ms），
+  // 只有 `Date.now()` 差值在 5604–8830ms 之间跳变 —— 是本机（WSL2，NTP active）时钟被 step，
+  // 不是 sleep 被 `|| true` 吞掉，也不是环境变量泄漏。所以现在用临时 PATH 里的 `sleep` stub
+  // 记录 runner 请求的秒数（不真实等待），断言**恰好 2,5**；墙钟断言删除。
   {
     const RBIN = join(TMP, 'runner-bin')
     mkdirSync(RBIN, { recursive: true })
@@ -1844,12 +1851,24 @@ function groupFlow() {
       '',
     ].join('\n'), 'utf8')
     chmodSync(gitStub, 0o755)
+    // sleep stub：只记录参数并立即返回。runner 的 `sleep "$delay" 2>/dev/null || true` 会解析到它，
+    // 于是「退避秒数」变成可断言的数据（而不是不可靠的墙钟）。
+    const sleepStub = join(RBIN, 'sleep')
+    writeFileSync(sleepStub, [
+      '#!/bin/bash',
+      'printf "%s\n" "$*" >> "$RUNNER_SLEEP_LOG"',
+      'exit 0',
+      '',
+    ].join('\n'), 'utf8')
+    chmodSync(sleepStub, 0o755)
     const runnerRun = (name, { failFetch = 0, env = {} } = {}) => {
       const dir = join(TMP, 'runner', name)
       rmSync(dir, { recursive: true, force: true })
       mkdirSync(join(dir, 'automation', '.git'), { recursive: true })
       const calls = join(dir, 'git.log')
       writeFileSync(calls, '')
+      const sleepLog = join(dir, 'sleep.log')
+      writeFileSync(sleepLog, '')
       const r = cmd('bash', [join(ROOT, 'scripts', 'automation-runner.sh'), 'sh', '-c', 'echo inner-ok'], {
         cwd: dir,
         env: {
@@ -1858,26 +1877,31 @@ function groupFlow() {
           DSH_RUN_WITH_PROXY: '/nonexistent-run-with-proxy',
           DSH_AUTOMATION_FETCH_THROTTLE: '0',
           DSH_AUTOMATION_FETCH_TIMEOUT: '120',
+          // 清空从父环境继承的测试注入：bash 的 ${VAR:-默认} 把空串当「未设置」⇒ 真的走生产默认。
+          // 否则祖先进程设过 DSH_AUTOMATION_FETCH_BACKOFFS=0 0 0 时，本组的退避断言会变成恒真。
+          DSH_AUTOMATION_FETCH_ATTEMPTS: '',
+          DSH_AUTOMATION_FETCH_BACKOFFS: '',
           RUNNER_GIT_LOG: calls,
           RUNNER_GIT_STATE: dir,
           RUNNER_FETCH_FAIL: String(failFetch),
+          RUNNER_SLEEP_LOG: sleepLog,
           ...env,
         },
       })
       const lines = readFileSync(calls, 'utf8').split('\n').filter(Boolean)
+      const sleeps = readFileSync(sleepLog, 'utf8').split('\n').filter(Boolean)
       return {
         ...r,
         fetches: lines.filter((l) => l.includes(' fetch ')).length,
         resets: lines.filter((l) => l.includes(' reset ')).length,
         stamp: existsSync(join(dir, 'automation', '.automation-fetch-at')),
         inner: r.stdout.includes('inner-ok'),
+        sleeps,
       }
     }
-    const startedAt = Date.now()
     const dead = runnerRun('fetch-dead', { failFetch: 3 })
-    const elapsed = Date.now() - startedAt
-    check('flow', 'runner：fetch 连续失败 ⇒ 3 次尝试（默认 2/5s 退避，真实等待 ≥6.5s）', '3|true',
-      `${dead.fetches}|${elapsed >= 6500}`, { detail: `elapsed=${elapsed}ms` })
+    check('flow', 'runner：fetch 连续失败 ⇒ 3 次尝试（有界重试，不是无限重试）', '3', String(dead.fetches))
+    check('flow', 'runner：默认退避恰好 2/5s（sleep stub 记录参数，不再用墙钟证明「真的等了」）', '2,5', dead.sleeps.join(','))
     check('flow', 'runner：fetch 全败 ⇒ **不写** fetch stamp（没 fetch 到不能记成已 fetch 到）', 'false', String(dead.stamp))
     check('flow', 'runner：fetch 全败 ⇒ 仍 reset 到已知 origin/main 并执行目标命令（沿用旧 checkout，不阻塞）', '1|true|true',
       `${dead.resets}|${dead.inner}|${/连续 3 次失败/.test(dead.stderr)}`)
@@ -2025,6 +2049,24 @@ const MUTATIONS = [
     from: 'const target = clean // 还原目标',
     to: "const target = stripProbe(setField(original, 'last-ok', NOW_ISO)) // MUTATION",
     expect: '失败运行不推进 last-ok',
+  },
+  {
+    group: 'flow',
+    // 2026-12-05（R5）：墙钟断言删除后，退避数值改由 sleep stub 的**参数**钉住。
+    // 把默认退避改成 0 ⇒ stub 记录的秒数不再是 2,5，断言必须红（防「0 延迟连刷」回归）。
+    name: 'runner 默认退避改成 0 0 0（0 延迟连刷）',
+    file: 'scripts/automation-runner.sh',
+    from: 'FETCH_BACKOFFS="${DSH_AUTOMATION_FETCH_BACKOFFS:-2 5 10}"',
+    to: 'FETCH_BACKOFFS="${DSH_AUTOMATION_FETCH_BACKOFFS:-0 0 0}"',
+    expect: 'runner：默认退避恰好 2/5s',
+  },
+  {
+    group: 'flow',
+    name: 'runner 默认只尝试 1 次（fetch 抖动直接放弃、不再重试）',
+    file: 'scripts/automation-runner.sh',
+    from: 'FETCH_ATTEMPTS="${DSH_AUTOMATION_FETCH_ATTEMPTS:-3}"',
+    to: 'FETCH_ATTEMPTS="${DSH_AUTOMATION_FETCH_ATTEMPTS:-1}"',
+    expect: 'runner：fetch 连续失败 ⇒ 3 次尝试',
   },
 ]
 
