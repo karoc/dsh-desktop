@@ -35,7 +35,10 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const read = (relative) => readFileSync(join(ROOT, relative), 'utf8')
+// Normalize CRLF: the Windows release job checks out with autocrlf, while the
+// mutation fixtures match source snippets with LF newlines. Without this,
+// two negative controls silently fail with "mutation fixture must change libRs".
+const read = (relative) => readFileSync(join(ROOT, relative), 'utf8').replace(/\r\n/g, '\n')
 
 export const MARKER = 'DSH_SHELL_TEST_DISABLE_BRIDGE'
 export const RELEASE_EXE_BASENAME = 'dsh-desktop.exe'
