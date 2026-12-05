@@ -119,6 +119,17 @@ npm run verify:webview-release    # Windows release 门禁：devMode=true 启动
                                   # （CI 由 build.yml 的 windows job 调用，脚本自身也带 --self-test）
 ```
 
+F1「桥不可用」验收另有一个 dev-only 测试钩子：`npm run bundle:dev:webview-debug` 的构建在
+`DSH_SHELL_TEST_DISABLE_BRIDGE=1` 时让 `start_bridge` 记日志并直接返回（`BRIDGE_PORT=0`，页面走
+桥不可用的终态横幅 / 原生托盘恢复路径）。它和 CDP 端口共用同一把锁：编译期 `webview-debug` +
+运行时非正式 identifier；正式版即使误带 feature，也会拒绝该 env 并保持桥可用。
+`scripts/test-shell-bridge-testhook.mjs` 同时守源码契约与发布产物：release 的 `dsh-desktop.exe`
+必须 0 次出现该字符串，dev feature 构建是正向对照、必须出现；CI windows job 在打包后以
+`--require-release` 跑产物扫描，check job 另跑 `cargo test --lib --features webview-debug`，
+证明 feature-on 时正式 identifier 仍在语义层拒绝。打完 dev feature 包后本机可跑
+`node scripts/test-shell-bridge-testhook.mjs --require-release --require-dev` 强制两条产物断言
+（缺产物即红，不再是 SKIP）。
+
 `src-tauri/tauri.dev.conf.json` 只覆盖两个顶层字段（深合并到 tauri.conf.json，其余
 配置原样继承）：`productName: "DSH Smoothly Desktop Dev"`、`identifier: "dsh.smoothly.desktop.dev"`。
 由此带来的隔离：
@@ -148,7 +159,7 @@ node_modules 符号链接树、写迁移标记、绝不上移覆盖已有新数�
 ## 本地验证（Linux 可跑的部分）
 
 ```bash
-npm test                 # 全量 43 套（41 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / 升级标记 /
+npm test                 # 全量 44 套（42 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / 升级标记 /
                          #   通知插件 / 控制面 / 代理 / 代理e2e / 启动页设置 / 壳顶栏契约 / 壳不吞页面原生行为
                          #   （拖放与外链，见下）/ 壳引导桩（纯 Node，无浏览器）/ 启动器扫动 / 请求头预算 /
                          #   半截安装自愈 / 副本一致性 / 版本比较 parity /
@@ -162,6 +173,10 @@ npm test                 # 全量 43 套（41 条 node 直接可跑 + 1 条 npm 
                          #   **WebView2 调试端口门禁**（scripts/test-webview-debug.mjs：webview-debug feature 仅 dev 构建、
                          #   release bundle 不得启用、lib.rs 激活路径必须在编译期 cfg 后且不看 devMode、固定端口/GPU 策略、
                          #   Edg/ + 壳内标记 vs 外部 Chrome/Edge 的负向对照 —— 并含 4 个源码变异自证）
+                         #   **桥测试钩子门禁**（scripts/test-shell-bridge-testhook.mjs：webview-debug + dev identifier
+                         #   双重锁、refuse 正式 identifier env、release 产物不含 DSH_SHELL_TEST_DISABLE_BRIDGE、
+                         #   dsh-desktop.exe 扫描 + installer 名拒绝 + dev 正向对照 —— 并含 9 个源码变异与 6 个
+                         #   产物/扫描对照）
                          #   **gh 凭据纪律**（scripts/test-gh-bin-discipline.mjs：裸 gh 缺省扫描 + 消费者兜底 + unit 模板）
                          #   **PAT 过期元数据**（scripts/test-token-meta.mjs：五级分级/退出码、缺失与损坏 ⇒ 未知且
                          #   exit 0、meta 不含 token + 600、每日门控、跃迁式通知的 gh 桩，**含 3 条变异自证**）
@@ -480,15 +495,16 @@ Electron 壳一致。切换后**必须刷新页面**（注入前缀只在页面�
 
 - **分支/合并**：功能走短分支 + PR，**squash merge** 进 main（一提交一功能）；main 有分支保护（需 PR + CI 快层通过）。
 - **提交规范**：Conventional Commits（`feat/fix/docs/ci/refactor/test/chore` + 中文描述），规范直接驱动版本发布。详见 `CONTRIBUTING.md`。
-- **CI 分层**：PR 只跑快层（check：`cargo check` + `clippy -D warnings` + `cargo test --lib`；test：`npm test` 全量，~5min）；main push / `v*` tag 跑全量（windows NSIS 打包 + 布局断言 + runtime smoke、linux 打包、linux-smoke canary）。Ubuntu 系统依赖统一走 `scripts/ci-apt.sh`（apt `.deb` 缓存 + 有界重试；缓存 key 含 Ubuntu 版本与脚本哈希），慢源不再把 PR 卡在 `check=pending`。
+- **CI 分层**：PR 只跑快层（check：`cargo check` + `clippy -D warnings` + `cargo test --lib` + `cargo test --lib --features webview-debug`；test：`npm test` 全量，~5min）；main push / `v*` tag 跑全量（windows NSIS 打包 + 布局断言 + runtime smoke、linux 打包、linux-smoke canary）。Ubuntu 系统依赖统一走 `scripts/ci-apt.sh`（apt `.deb` 缓存 + 有界重试；缓存 key 含 Ubuntu 版本与脚本哈希），慢源不再把 PR 卡在 `check=pending`。
 - **发布**：release-please 自动 bump 三处版本（Cargo.toml / tauri.conf.json / package.json）→ CHANGELOG.md → release PR → admin 合并 → 打 tag + 建 Release → **在 tag 上派发一次 `build.yml` 才有安装包**（见下）。
 
 ## 发布（release-please 自动出包 + GitHub Release）
 
 Windows 安装包由 GitHub Actions（`.github/workflows/build.yml`）在 `windows-latest` 上自动构建：
-每次 push 到 main 或打 `v*` tag 都会产出 setup.exe 并上传为 artifact，并跑两道门禁：
+每次 push 到 main 或打 `v*` tag 都会产出 setup.exe 并上传为 artifact，并跑三道门禁：
 - **7z 布局断言**：安装包内必须含内置 Node 运行时；
 - **Runtime smoke**（`scripts/smoke-windows.mjs`）：在空 runtime 上用 pnpm 冷安装真实 dsh，断言 dsh web 报出 URL——拦住"安装挂起 / launch failed: not installed / 启用插件后黑屏"这类回归。
+- **Release 产物不含 dev 测试钩子**（`scripts/test-shell-bridge-testhook.mjs --require-release`）：对 `dsh-desktop.exe` 做字符串扫描，`DSH_SHELL_TEST_DISABLE_BRIDGE` 必须 0 次出现。
 
 **发布流程（release-please 接管，无需手动改版本/打 tag）**：
 
@@ -547,7 +563,7 @@ MIT
   全量门禁（**跑链前先 sync 派生的 `Cargo.lock`**，与 CI 的 `test` 作业一致）。**任一步失败立即停**；
   `--runtime` 缺省时会尝试 dev 实例的固定 runtime 路径，**路径不存在且未显式给出 ⇒ 直接 exit 2**（不发车）。
   第 7 步（全量门禁）按 `package.json` 的 `test` 链**逐条直接跑 `node`**（不经 npm，与 `npm test` 是同一条链），
-  当前这条链 41 条里 39 条是 `node …` ⇒ 本机 39/39 真跑；剩下 1 条是 `npm run test:cargo-lock-sync`，另 1 条是条件式
+  当前这条链 42 条里 40 条是 `node …` ⇒ 本机 40/40 真跑；剩下 1 条是 `npm run test:cargo-lock-sync`，另 1 条是条件式
   （`[ -f scripts/test-version-compare-parity.mjs ] && …`，parity 套件尚未提供时只跳过自己）——
   这两条都不匹配 `^node`，因此本机会把它们**跳过并逐条列出**（CI 上由 `npm test` 真跑）。
   将来链上若出现别的非 node 条目（如 cargo），处理方式相同：默认容忍这种覆盖缺口，
