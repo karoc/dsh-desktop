@@ -1,0 +1,15 @@
+{
+  "lastError": "plugin tree failed: token=SYNTHETIC_SOAK_TOKEN_9f3a2b7c",
+  "hasServer": true,
+  "managerAlive": true,
+  "managerPid": 4242,
+  "managerPhase": "running",
+  "lastManagerExit": {
+    "generation": 2,
+    "pid": 1111,
+    "code": 1,
+    "hex": "0x1",
+    "at": 1796256000,
+    "detectedBy": "stdout-eof"
+  }
+}

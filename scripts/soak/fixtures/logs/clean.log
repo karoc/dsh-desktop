@@ -1,0 +1,6 @@
+2026-12-03T00:00:00.000Z dsh web ready http://127.0.0.1:5000
+2026-12-03T00:00:10.000Z watchdog: dsh web answered in 12ms
+[1796256010] client-ready (http): session=abc
+[1796256020] client/log boot mounted [session=abc] {stages: [inject,mounted,ready]}
+2026-12-03T00:01:00.000Z manager: plugin tree loaded (12 bundles)
+2026-12-03T00:02:00.000Z watchdog: dsh web miss 1/5 (startup, 0.0s without an answer)

@@ -1,0 +1,62 @@
+{
+  "bootId": "fixture-boot-1",
+  "loginSession": "1",
+  "processes": [
+    {
+      "pid": 100,
+      "ppid": 1,
+      "name": "dsh-desktop-dev.exe",
+      "cmd": "\"C:\\app\\dsh-desktop-dev.exe\"",
+      "start": "2026-12-03T00:00:00Z",
+      "ws": 125829120
+    },
+    {
+      "pid": 200,
+      "ppid": 100,
+      "name": "node.exe",
+      "cmd": "\"C:\\app\\node.exe\" \"C:\\app\\resources\\manager\\server-manager.mjs\" --runtime-dir \"C:\\Users\\x\\AppData\\Roaming\\dsh.smoothly.desktop.dev\\runtime\" --bridge-port 54321 --patch x",
+      "start": "2026-12-03T00:00:01Z",
+      "ws": 94371840
+    },
+    {
+      "pid": 300,
+      "ppid": 200,
+      "name": "node.exe",
+      "cmd": "\"C:\\app\\node.exe\" dsh web --port 5000",
+      "start": "2026-12-03T00:00:02Z",
+      "ws": 251658240
+    },
+    {
+      "pid": 400,
+      "ppid": 100,
+      "name": "msedgewebview2.exe",
+      "cmd": "\"C:\\app\\msedgewebview2.exe\" --type=renderer --port=x",
+      "start": "2026-12-03T00:00:03Z",
+      "ws": 314572800
+    },
+    {
+      "pid": 401,
+      "ppid": 400,
+      "name": "msedgewebview2.exe",
+      "cmd": "\"C:\\app\\msedgewebview2.exe\" --type=gpu-process",
+      "start": "2026-12-03T00:00:03Z",
+      "ws": 62914560
+    },
+    {
+      "pid": 900,
+      "ppid": 1,
+      "name": "dsh-desktop.exe",
+      "cmd": "\"C:\\prod\\dsh-desktop.exe\"",
+      "start": "2026-12-03T00:00:00Z",
+      "ws": 1
+    },
+    {
+      "pid": 901,
+      "ppid": 900,
+      "name": "node.exe",
+      "cmd": "\"C:\\prod\\node.exe\" \"server-manager.mjs\" --runtime-dir \"C:\\Users\\x\\AppData\\Roaming\\dsh.smoothly.desktop\\runtime\" --bridge-port 6000",
+      "start": "x",
+      "ws": 1
+    }
+  ]
+}

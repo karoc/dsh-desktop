@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "workspaces": [
+    "D:\\Dev\\dsh-desktop",
+    "D:\\work\\notes"
+  ],
+  "fixtureRoots": [
+    "C:\\Users\\<user>\\AppData\\Local\\Temp\\dsh-soak-fixtures"
+  ],
+  "excludeSessionIds": [
+    "00000000-0000-0000-0000-000000000000"
+  ],
+  "excludeSessionPrefixes": [
+    "agent-",
+    "lead-",
+    "test-"
+  ],
+  "excludeTitlePrefixes": [
+    "[test]",
+    "soak-test:"
+  ],
+  "userConfirmed": true
+}
