@@ -22,12 +22,17 @@
 //    12. 子进程失败是多行 ssh 错误 ⇒ 文案含**首行**（旧实现只留末 3 行）、完整 stderr 落盘到
 //        `<state-dir>/<tool>.detail.log` 并把路径打印出来
 //   传输 / 幂等（2026-12-02）：
-//    13. git fetch 抖动 ⇒ 3 次重试后放弃，且不把版本计入失败计数（git 桩，exit 3）
+//    13. git fetch 抖动 ⇒ 3 次重试后放弃（2s/5s 退避由重试日志钉住，不再用墙钟），且不把版本
+//        计入失败计数（git 桩，exit 3）
 //    14. 非传输类 git 失败 ⇒ 仍计入失败计数（负向对照，证明判据没退化成「什么都不计」）
 //    15. gh 读调用 proxyconnect 两次后成功 ⇒ 第 3 次清空四个 proxy 变量直连（stub 记录每次 proxy env）
 //    16. 合并响应丢失（服务端已 MERGED，客户端只收到 proxyconnect）⇒ pr view 对账后按成功收尾，不重复 merge
 //    17. 派发响应丢失（runCount 已 +1）⇒ buildRunCount>0 视为已派发，不重复 dispatch
 //    18. 非传输错误（HTTP 404）⇒ 绝不重试（merge 只调用 1 次、零退避）
+//   调用点 / 墙钟（2026-12-05 R5）：
+//    13b. 逐字抽取 fetchWithRetry 在 vm 里跑：注入 sleep 收到 [2000,5000]、3 次 git 调用、耗尽后
+//         transport=true；三个变异（sleep no-op / backoffs 全 0 / attempts=1）必须让断言不成立。
+//    13 删除了 elapsed>=6500 墙钟断言（卡 a8eb1fee：WSL NTP 时钟 step 把 7s 读成 5.4s → 假红）。
 //
 // 退出码：0 = 全部断言通过；1 = 有断言失败。
 // 只读仓库文件；所有桩、状态、日志都写在临时目录（`--keep` 保留现场）。
@@ -37,6 +42,9 @@ import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rea
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
+// fetchWithRetry 的调用点测试要注入**与生产同一份**配置/重试实现（不复制常量）。
+import { FETCH_RETRY, retryTransport } from './lib/transport-retry.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(ROOT, 'scripts', 'dsh-release-autopilot.mjs')
@@ -428,14 +436,12 @@ console.log(`test-autopilot-release-resume：仓库 ${ROOT}\n临时目录 ${TMP}
   const runtime = join(dir, 'runtime', 'node_modules', '@deepseek-ai', 'dsh')
   mkdirSync(runtime, { recursive: true })
   writeFileSync(join(runtime, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: ALPHA.target }))
-  const started = Date.now()
   const c = runCase('case13', {
     watch: ALPHA,
     scenario: releasePr({ pr: null }),
     extraArgs: ['--issue', '123', '--runtime', join(dir, 'runtime')],
     env: { GIT_BIN: gitStub, GIT_STUB_LOG: join(dir, 'fetch.log') },
   })
-  const elapsed = Date.now() - started
   const fetchLog = existsSync(join(dir, 'fetch.log'))
     ? readFileSync(join(dir, 'fetch.log'), 'utf8').trim().split('\n').filter(Boolean)
     : []
@@ -447,10 +453,116 @@ console.log(`test-autopilot-release-resume：仓库 ${ROOT}\n临时目录 ${TMP}
   eq('JSON error.transport = true', true, c.result?.error?.transport)
   check('目标失败计数文件没有被写（传输失败不计数）',
     !existsSync(join(dir, 'state', 'state', 'dsh-release-autopilot-attempts.json')))
-  check('真实退避发生了（2s+5s，不是 0 延迟连刷 3 次）', elapsed >= 6500, 'elapsed=' + elapsed + 'ms')
+  check('退避数值来自 FETCH_RETRY（2s、5s 各打印一次；墙钟断言已删除）',
+    /2s 后重试/.test(c.output) && /5s 后重试/.test(c.output), c.output.slice(-1200))
   const detail = join(dir, 'state', 'git.detail.log')
   check('git fetch 完整输出落 <state-dir>/git.detail.log',
     existsSync(detail) && /Connection closed by UNKNOWN port 65535/.test(readFileSync(detail, 'utf8')), detail)
+}
+
+// 13b. fetchWithRetry **调用点**：注入 sleep 断言精确退避（2026-12-05 R5）
+// ---------------------------------------------------------------------------
+// 为什么不是只测 retryTransport：纯函数单测不覆盖 autopilot 的调用点（attempts/backoffs/sleep
+// 接线、transport 错误、detail 落盘）。autopilot 是「import 即执行整条 flow」的脚本，不能 import；
+// 这里逐字抽取**生产函数**（源码里的 R5_FETCH_RETRY_BEGIN/END 标记）在 vm 里跑，并注入记录毫秒数
+// 的 sleep。标记缺失/漂移 ⇒ 本套件显式失败（fail-loud），不会静默跳过。
+{
+  console.log('\n[13b] fetchWithRetry 调用点：注入 sleep 收到 [2000,5000]、3 次 git 调用、transport=true')
+  const src = readFileSync(SCRIPT, 'utf8')
+  const BEGIN = '// R5_FETCH_RETRY_BEGIN'
+  const END = '// R5_FETCH_RETRY_END'
+  const b = src.indexOf(BEGIN)
+  const e = src.indexOf(END)
+  check('源码里有调用点抽取标记（R5_FETCH_RETRY_BEGIN/END）', b >= 0 && e > b)
+  const fnText = b >= 0 && e > b ? src.slice(b + BEGIN.length, e).trim() : ''
+
+  class FakeAutopilotError extends Error {
+    constructor(exitCode, message, { waiting = false, transport = false } = {}) {
+      super(message)
+      this.exitCode = exitCode
+      this.waiting = waiting
+      this.transport = transport
+    }
+  }
+  const failResult = () => ({
+    status: 128, signal: null, error: null, stdout: '',
+    stderr: 'Connection closed by UNKNOWN port 65535\nfatal: Could not read from remote repository.',
+    cmd: 'git fetch autopilot main',
+  })
+  const okResult = () => ({ status: 0, signal: null, error: null, stdout: '', stderr: '', cmd: 'git fetch autopilot main' })
+  // 每次新建一个 sandbox：sleep 记录、git 调用、日志、detail 调用都清零。
+  const harness = (source, results) => {
+    const sleeps = []
+    const runCalls = []
+    const logs = []
+    const details = []
+    const queue = [...results]
+    const sandbox = {
+      FETCH_RETRY,
+      retryTransport,
+      GIT: 'git',
+      ROOT: '/fixture/repo',
+      AutopilotError: FakeAutopilotError,
+      sleepSync: (ms) => sleeps.push(ms),
+      run: (cmd, args, opts) => {
+        runCalls.push({ cmd, args, opts })
+        return queue.length > 0 ? queue.shift() : failResult()
+      },
+      log: (...parts) => logs.push(parts.join(' ')),
+      tail: (text) => String(text ?? '').trim().split('\n')[0],
+      persistDetail: (tool, r) => { details.push({ tool, stderr: r?.stderr ?? '' }); return '/fixture/state/git.detail.log' },
+      detailToolName: () => 'git',
+    }
+    const fn = runInNewContext(`${source}\n;fetchWithRetry`, sandbox)
+    return { fn, sleeps, runCalls, logs, details }
+  }
+  const args = ['-C', '/fixture/clone', 'fetch', '--no-tags', 'autopilot', 'main']
+  check('抽取到的 fetchWithRetry 是完整函数体（含 retryTransport 调用）',
+    /function fetchWithRetry\(/.test(fnText) && fnText.includes('retryTransport('), fnText.slice(0, 120))
+  const runDead = (source) => {
+    const h = harness(source, [failResult(), failResult(), failResult()])
+    let err = null
+    try { h.fn(args, 'git fetch autopilot main') } catch (caught) { err = caught }
+    return { ...h, err }
+  }
+  const dead = runDead(fnText)
+  eq('调用点：git fetch 尝试 3 次（bounded retry，不是无限重试）', 3, dead.runCalls.length)
+  eq('调用点：注入的 sleep 收到精确退避 [2000,5000]ms', [2000, 5000], dead.sleeps)
+  check('调用点：每次 git 调用都带原参数（--no-tags autopilot main）',
+    dead.runCalls.every((c) => c.cmd === 'git' && c.args.join(' ') === args.join(' ')), JSON.stringify(dead.runCalls[0]))
+  check('调用点：最终错误 transport=true、exitCode=3', dead.err?.transport === true && dead.err?.exitCode === 3, String(dead.err?.message))
+  check('调用点：错误文案含「重试 3 次仍失败」+ stderr 首行 + detail 路径',
+    /重试 3 次仍失败/.test(dead.err?.message ?? '') && /Connection closed by UNKNOWN port 65535/.test(dead.err?.message ?? '') && /git\.detail\.log/.test(dead.err?.message ?? ''), dead.err?.message)
+  check('调用点：detail 落盘收到完整 stderr（不是摘要）',
+    dead.details.length === 1 && dead.details[0].tool === 'git' && /Could not read from remote repository/.test(dead.details[0].stderr), JSON.stringify(dead.details))
+  check('调用点：重试日志逐次打印（1/3 带 2s；2/3 带 5s）',
+    dead.logs.some((l) => l.includes('第 1/3 次失败') && l.includes('2s 后重试'))
+      && dead.logs.some((l) => l.includes('第 2/3 次失败') && l.includes('5s 后重试')), dead.logs.join(' | '))
+  const secondOk = (() => {
+    const h = harness(fnText, [failResult(), okResult()])
+    let returned = null
+    try { returned = h.fn(args, 'git fetch autopilot main') } catch (caught) { returned = caught }
+    return { ...h, returned }
+  })()
+  eq('调用点：第 2 次成功 ⇒ sleep 只收到 [2000]', [2000], secondOk.sleeps)
+  check('调用点：成功时返回原始子进程结果', secondOk.returned?.status === 0 && secondOk.runCalls.length === 2)
+  check('调用点：成功日志说明第 2 次恢复、不计目标失败',
+    secondOk.logs.some((l) => /第 2 次成功/.test(l) && /不计目标失败/.test(l)), secondOk.logs.join(' | '))
+
+  // ── 变异自证（R5）：把接线改坏 ⇒ 上面的断言必须不成立 ─────────────────────────
+  // 直接改**抽取到的源码文本**（等价于改生产函数），不写仓库文件、不依赖墙钟。
+  const mutations = [
+    ['sleep 注入改成 no-op', 'sleep: sleepSync,', 'sleep: () => {},', (h) => h.sleeps.length !== 2],
+    ['退避数组改成全 0（0 延迟连刷）', 'backoffsMs: FETCH_RETRY.backoffsMs,', 'backoffsMs: [0, 0, 0],', (h) => JSON.stringify(h.sleeps) !== '[2000,5000]'],
+    ['尝试次数改成 1（抖动直接失败）', 'attempts: FETCH_RETRY.attempts,', 'attempts: 1,', (h) => h.runCalls.length !== 3],
+  ]
+  for (const [label, from, to, wouldRed] of mutations) {
+    check(`变异：${label}（注入点仍与源码耦合）`, fnText.includes(from))
+    const mutated = fnText.replace(from, to)
+    const out = mutated === fnText ? null : runDead(mutated)
+    check(`变异：${label} ⇒ 调用点断言会红`, out !== null && wouldRed(out),
+      out ? `sleeps=${JSON.stringify(out.sleeps)} runCalls=${out.runCalls.length}` : '注入点未命中源码')
+  }
 }
 
 // 14. 负向对照：非传输类 git 失败仍然计入目标失败计数
