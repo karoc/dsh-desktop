@@ -200,15 +200,23 @@ function readBoardSync(cwd) {
 * board and the archive: both are read-modify-write files under the workspace,
 * and a torn write would lose the other writer's change.
 */
-async function writeJsonAtomic(path, value) {
+async function writeJsonAtomic(path, value, fence) {
 	await mkdir(dirname(path), { recursive: true });
 	const tmp = `${path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
 	await writeFile(tmp, JSON.stringify(value, null, 2) + "\n", "utf8");
-	await renameWithRetry(tmp, path);
+	try {
+		fence?.();
+		await renameWithRetry(tmp, path);
+	} catch (error) {
+		try {
+			await unlink(tmp);
+		} catch {}
+		throw error;
+	}
 }
 /** Atomically write the board document (tmp + rename). */
 async function writeBoard(cwd, board) {
-	await writeJsonAtomic(boardPath(cwd), board);
+	await writeJsonAtomic(boardPath(cwd), board, () => fenceBoardLock(cwd));
 }
 /**
 * Rename with bounded retry for Windows: the board page polls KANBAN.json and
@@ -254,7 +262,7 @@ async function archiveExcessDone(cwd, board) {
 	await writeJsonAtomic(path, {
 		version: 1,
 		archived: existing
-	});
+	}, () => fenceBoardLock(cwd));
 	return {
 		count: appended.length,
 		path
@@ -391,7 +399,7 @@ async function updateArchivedCard(cwd, id, input) {
 		}
 		if (input.tags !== void 0) card.tags = normalizeTags(input.tags);
 		card.updatedAt = Date.now();
-		await writeJsonAtomic(archivePath(cwd), archive);
+		await writeJsonAtomic(archivePath(cwd), archive, () => fenceBoardLock(cwd));
 		return {
 			view: archiveViewOf(cwd, archive),
 			card
@@ -564,6 +572,40 @@ function releaseBoardLock(lock, token) {
 	try {
 		unlinkSync(lock);
 	} catch {}
+}
+/**
+* Raised when this writer's lock was taken over before its commit.
+*
+* Cross-host takeover can only judge staleness by mtime, so a writer suspended
+* longer than {@link BOARD_LOCK_REMOTE_STALE_MS} (VM pause, SIGSTOP, event-loop
+* stall, forward clock jump) can wake up after another writer legitimately
+* acquired the lock. Without a fence its stale snapshot would be renamed over
+* the newer commit (lost update). Callers see this error instead; nothing was
+* written and the operation can be retried.
+*/
+var BoardLockStolenError = class extends Error {
+	constructor(cwd) {
+		super(`kanban: the board lock for ${boardPath(cwd)} was taken over before this write committed; refusing to overwrite a newer board — retry the operation`);
+		this.name = "BoardLockStolenError";
+	}
+};
+/**
+* Fence one commit on the lock this process acquired: re-read the lock file
+* immediately before the rename and throw {@link BoardLockStolenError} when it
+* no longer carries this writer's token. A write made without a lock held
+* (direct {@link archiveExcessDone} use) is not fenced.
+*
+* This cannot make an advisory file lock atomic — a takeover that lands
+* between the read below and the rename still wins — but it closes the missed
+* wake-up window that would otherwise let a suspended writer overwrite a newer
+* commit. The lock token doubles as the fencing token; no new file format is
+* needed.
+*/
+function fenceBoardLock(cwd) {
+	const lock = boardLockPath(cwd);
+	const token = heldBoardLocks.get(lock);
+	if (token === void 0) return;
+	if (readBoardLockInfo(lock)?.token !== token) throw new BoardLockStolenError(cwd);
 }
 /**
 * Run one board mutation under the advisory lock.
