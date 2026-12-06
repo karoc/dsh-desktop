@@ -4,7 +4,7 @@
 //   src-tauri/resources/patch/*       -> already in place
 //   plugins/dsh-client-notifications  -> resources/plugin/@dsh-desktop/client-notifications
 //   plugins/preinstalled/<pkg>        -> resources/preinstalled/<pkg> (preinstalled bundles)
-import { cpSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { cpSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -65,5 +65,25 @@ mkdirSync(preinstalledDest, { recursive: true })
 for (const name of ['dsh-model-reasoning', 'dsh-kanban', 'dsh-turn-navigator', 'dsh-smoothly-opencode-session']) {
   cpSync(join(root, 'plugins', 'preinstalled', name), join(preinstalledDest, name), { recursive: true, force: true })
 }
+
+// Support diagnostics（P1 应用内支持）：bundled Node 跑的 CLI 必须随安装包分发。
+// 目录形状有语义：CLI 从自身位置推导 REPO_ROOT = resolve(dirname(script), '..')，
+// 所以脚本放在 resources/diagnostics/scripts/ 下、同目录再生成一份只含版本号的
+// package.json ⇒ REPO_ROOT = resources/diagnostics，versions.json 的 shell.version
+// 才不是 null（否则打包版诊断包会丢掉壳版本，支持侧无法归因）。
+// 注意：这个 package.json 是构建产物（beforeBuildCommand 会重跑本脚本），提交副本
+// 只影响本地 dev；脚本源码副本则必须与 scripts/export-diagnostics.mjs 字节一致，
+// 由 scripts/test-support-ui.mjs 断言（未接入 npm test 前的漂移门禁）。
+const diagnosticsSrc = join(root, 'scripts', 'export-diagnostics.mjs')
+const diagnosticsDir = join(res, 'diagnostics')
+const diagnosticsDest = join(diagnosticsDir, 'scripts', 'export-diagnostics.mjs')
+mkdirSync(dirname(diagnosticsDest), { recursive: true })
+cpSync(diagnosticsSrc, diagnosticsDest, { force: true })
+const shellVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version
+writeFileSync(
+  join(diagnosticsDir, 'package.json'),
+  JSON.stringify({ name: 'dsh-desktop-diagnostics-resource', private: true, version: shellVersion }, null, 2) + '\n',
+)
+console.log('diagnostics synced: resources/diagnostics/scripts/export-diagnostics.mjs')
 
 console.log('resources synced')

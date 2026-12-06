@@ -51,7 +51,8 @@
       "resources/manager",
       "resources/patch",
       "resources/plugin",
-      "resources/preinstalled"
+      "resources/preinstalled",
+      "resources/diagnostics"
     ],
     "category": "DeveloperTool",
     "shortDescription": "DeepSeek Harness desktop shell",

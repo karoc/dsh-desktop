@@ -3668,6 +3668,13 @@ fn handle_bridge_conn(stream: &mut TcpStream, app: &AppHandle) {
             open_settings_window(app);
             ("200 OK", serde_json::json!({ "ok": true }).to_string())
         }
+        // 支持入口（报告问题…）：远程 dsh 页没有本地 IPC，只能经桥请求"打开支持窗"。
+        // 桥**只**开放打开窗口；预览/导出是支持窗里的本地 IPC 命令，不注册桥路由 ——
+        // 导出同意必须来自本地窗口里用户的一次勾选，而不是远程页可编程的请求。
+        ("POST", "/shell/open-support") => {
+            open_support_window(app);
+            ("200 OK", serde_json::json!({ "ok": true }).to_string())
+        }
         // 安全网（dsh 起不来时的自救）：回退到 dsh 自带的两层 bundle。
         ("POST", "/shell/disable-third-party-plugins") => {
             match disable_third_party_plugins(app.clone()) {
@@ -5424,6 +5431,291 @@ fn open_settings_window(app: &AppHandle) {
         .build();
 }
 
+// ── support diagnostics（报告问题…）：「预览 → 显式同意 → 只写本地」，永不上传 ──
+// [support-diagnostics:begin] scripts/test-support-ui.mjs 的契约切片锚点（勿删）。
+//
+// 入口链路：壳菜单「报告问题…」→ chrome 动作 support（本地页走 IPC open_support；
+// 远程 dsh 页走环回桥 /shell/open-support）→ 壳拥有的本地支持窗 support.html。
+// 窗口里只有两条命令：
+//   1. diagnostics_preview —— 用**打包的 Node** 跑 resources/diagnostics 下的
+//      export-diagnostics.mjs --json（**不带 --consent**）：只列条目/统计，不创建文件；
+//   2. diagnostics_export —— 只有页面显式传 consent=true 时才带 --consent 生成 zip，
+//      输出路径由 Rust 固定在 <app data>/support-bundles 下（页面无权指定路径）。
+// 隐私不变量：
+//   - 缺少显式同意 ⇒ 不启动 Node、不创建目录、不写文件（负向对照见契约测试）；
+//   - 本段没有任何网络 API（不上传、无上传端点）；远程页也没有导出路由 ——
+//     「同意」必须来自本地窗口里用户的一次勾选，而不是远程页可编程的请求。
+const SUPPORT_BUNDLE_DIR: &str = "support-bundles";
+const SUPPORT_BUNDLE_PREFIX: &str = "dsh-support-";
+const SUPPORT_ERROR_EXCERPT_CHARS: usize = 400;
+
+/// Open (or focus) the standalone support window. Same window pattern as the
+/// proxy settings window: a shell-owned local page, reachable from the chrome
+/// menu on both the local launcher and the remote dsh page (via the bridge).
+fn open_support_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("support") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let _ = tauri::WebviewWindowBuilder::new(app, "support", tauri::WebviewUrl::App("support.html".into()))
+        .title(format!("{} — 报告问题", app.package_info().name))
+        .inner_size(780.0, 860.0)
+        .min_inner_size(560.0, 600.0)
+        .resizable(true)
+        .center()
+        .build();
+}
+
+/// Fixed output directory for support bundles: <app data>/support-bundles.
+/// Created lazily — **preview never calls this**, so preview writes nothing.
+fn support_bundles_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let data = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("app data dir: {e}"))?;
+    let dir = data.join(SUPPORT_BUNDLE_DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir support bundles: {e}"))?;
+    Ok(dir)
+}
+
+/// Pure: UTC timestamp in the CLI's filename shape (YYYYMMDD-HHmmss).
+/// Kept dependency-free (no chrono in this crate) and unit-testable on any host.
+fn support_utc_stamp(now: std::time::SystemTime) -> String {
+    let secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Howard Hinnant's `civil_from_days` (public domain): days since 1970-01-01 →
+/// (year, month, day) in the proleptic Gregorian calendar.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Bundle filename under the fixed directory. The CLI refuses to overwrite
+/// (O_EXCL), so a same-second second export gets a bounded numeric suffix.
+fn support_bundle_path(dir: &std::path::Path) -> std::path::PathBuf {
+    let stamp = support_utc_stamp(std::time::SystemTime::now());
+    for n in 1..=50u32 {
+        let name = if n == 1 {
+            format!("{SUPPORT_BUNDLE_PREFIX}{stamp}.zip")
+        } else {
+            format!("{SUPPORT_BUNDLE_PREFIX}{stamp}-{n}.zip")
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!(
+        "{SUPPORT_BUNDLE_PREFIX}{stamp}-{}.zip",
+        std::process::id()
+    ))
+}
+
+/// Single-line, bounded diagnostic-command error excerpt. The CLI's stderr is
+/// already free of secret plaintext (leak gate prints rule names only); this is
+/// purely about not piping unbounded text into the UI/log.
+fn support_error_excerpt(text: &str) -> String {
+    let flat = text.replace(['\r', '\n'], " ");
+    let trimmed = flat.trim();
+    let count = trimmed.chars().count();
+    if count > SUPPORT_ERROR_EXCERPT_CHARS {
+        let head: String = trimmed.chars().take(SUPPORT_ERROR_EXCERPT_CHARS).collect();
+        format!("{head}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Run the bundled diagnostics CLI. `consent == false` is the preview path:
+/// no output path is passed, no directory is created, nothing is written.
+fn run_diagnostics_cli(
+    app: &AppHandle,
+    no_logs: bool,
+    consent: bool,
+) -> Result<serde_json::Value, String> {
+    let (res, node_exe) = resource_paths(app)?;
+    let script = res.join("diagnostics").join("scripts").join("export-diagnostics.mjs");
+    if !script.is_file() {
+        return Err(format!(
+            "诊断包资源缺失：{}（请重新安装 DSH Smoothly Desktop）",
+            script.display()
+        ));
+    }
+    let runtime = runtime_dir(app);
+    let mut args: Vec<std::ffi::OsString> = vec![
+        script.into_os_string(),
+        "--json".into(),
+        "--runtime-dir".into(),
+        runtime.into_os_string(),
+        "--resource-dir".into(),
+        res.into_os_string(),
+    ];
+    if no_logs {
+        args.push("--no-logs".into());
+    }
+    let mut out_path: Option<std::path::PathBuf> = None;
+    let mut work_dir: Option<std::path::PathBuf> = None;
+    if consent {
+        let dir = support_bundles_dir(app)?;
+        let path = support_bundle_path(&dir);
+        args.push("--consent".into());
+        args.push("--out".into());
+        args.push(path.clone().into_os_string());
+        out_path = Some(path);
+        work_dir = Some(dir);
+    }
+    let mut cmd = Command::new(&node_exe);
+    #[cfg(windows)]
+    no_console_window(&mut cmd);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = &work_dir {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("诊断命令启动失败：{e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".into());
+        return Err(format!(
+            "诊断命令失败（exit {code}）：{}",
+            support_error_excerpt(&stderr)
+        ));
+    }
+    let mut value: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|_| format!("诊断命令输出不是有效 JSON：{}", support_error_excerpt(&stdout)))?;
+    if consent {
+        let path = out_path.ok_or("diagnostics: missing output path")?;
+        let object = value
+            .as_object_mut()
+            .ok_or("diagnostics: unexpected JSON output")?;
+        object.insert(
+            "file".into(),
+            serde_json::Value::String(path.to_string_lossy().into_owned()),
+        );
+        object.insert("written".into(), serde_json::Value::Bool(true));
+    }
+    Ok(value)
+}
+
+/// Chrome menu bar entry: open (or focus) the support window.
+#[tauri::command]
+fn open_support(app: AppHandle) -> Result<(), String> {
+    open_support_window(&app);
+    Ok(())
+}
+
+/// Close the support window from its own page. A plain app command avoids
+/// granting the page `core:window` permissions (the settings window gets them
+/// from the launcher capability; this window deliberately uses none).
+#[tauri::command]
+fn close_support(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
+}
+
+/// Preview the support bundle (via the CLI's --json dry run). Never writes.
+#[tauri::command(async)]
+fn diagnostics_preview(app: AppHandle, no_logs: bool) -> Result<serde_json::Value, String> {
+    let result = run_diagnostics_cli(&app, no_logs, false);
+    match &result {
+        Ok(value) => {
+            let entries = value
+                .get("entries")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            log_line(
+                &app_data_dir(&app),
+                &format!("support: preview ok (no file written) noLogs={no_logs} entries={entries}"),
+            );
+        }
+        Err(error) => log_line(
+            &app_data_dir(&app),
+            &format!("support: preview failed noLogs={no_logs}: {}", support_error_excerpt(error)),
+        ),
+    }
+    result
+}
+
+/// Generate the local bundle. Requires this call's explicit `consent == true`;
+/// there is no environment variable, remembered preference or remote route that
+/// can supply consent.
+#[tauri::command(async)]
+fn diagnostics_export(
+    app: AppHandle,
+    consent: bool,
+    no_logs: bool,
+) -> Result<serde_json::Value, String> {
+    // [support-consent-gate] 负向对照锚点（scripts/test-support-ui.mjs）：
+    // 缺少本次调用显式同意 ⇒ 不启动 Node、不创建目录、不写任何文件。
+    if !consent {
+        log_line(
+            &app_data_dir(&app),
+            "support: export refused (explicit consent missing)",
+        );
+        return Err("consent-required: 未勾选同意，未生成任何文件".into());
+    }
+    // [/support-consent-gate]
+    let result = run_diagnostics_cli(&app, no_logs, true)?;
+    let path = result
+        .get("file")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or("diagnostics: 命令未返回输出路径")?;
+    if !std::path::Path::new(&path).is_file() {
+        return Err("diagnostics: 命令报告成功但文件不存在".into());
+    }
+    let bytes = result.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let entries = result
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    log_line(
+        &app_data_dir(&app),
+        &format!("support: bundle written bytes={bytes} entries={entries} noLogs={no_logs}"),
+    );
+    Ok(result)
+}
+
+/// Open the fixed bundle directory in the platform file manager.
+#[tauri::command]
+fn open_support_bundles(app: AppHandle) -> Result<(), String> {
+    let dir = support_bundles_dir(&app)?;
+    open_dir(&dir)
+}
+// [support-diagnostics:end]
+
 /// Inject the shell chrome (custom title bar + menu bar) into the MAIN
 /// webview on every page load. Works on both the launcher page
 /// (tauri://localhost, has __TAURI__) and the remote dsh page
@@ -6690,6 +6982,11 @@ pub fn run() {
             toggle_gpu_accel,
             toggle_titlebar_contract,
             open_settings,
+            open_support,
+            close_support,
+            diagnostics_preview,
+            diagnostics_export,
+            open_support_bundles,
             get_shell_status,
             retry_nav_fallback,
             disable_third_party_plugins,

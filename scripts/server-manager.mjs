@@ -4,6 +4,10 @@
 // Runs under the bundled Node 24 (process.execPath). Owns everything
 // dsh-version-specific:
 //   1. ensure the per-user runtime dir (package.json);
+//   1b. redact bearer tokens that OLDER versions left in the existing
+//       <runtime>/manager.log (0.30.2 and earlier wrote `?token=<bearer>` verbatim),
+//       atomically and only when the file actually changes, before the first new
+//       log line is appended and before any child process is spawned;
 //   2. check npm for the latest @deepseek-ai/dsh — NOTIFY ONLY, never install
 //      on its own (the user decides; see the `update-dsh` stdin command);
 //   3. install the notification client plugin (copied from resources, no npm
@@ -22,7 +26,7 @@
 //   7. on signal, kill the whole dsh tree (taskkill /T /F on Windows).
 
 import { execFile, spawn } from 'node:child_process'
-import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, delimiter as pathDelimiter, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -168,6 +172,118 @@ function log(line) {
       appendFileSync(join(args.runtimeDir, 'manager.log'), `${new Date().toISOString()} ${s}\n`)
     }
   } catch { /* logging must never break the manager */ }
+}
+
+// ── manager.log historical-credential migration (startup, idempotent) ──────
+// log() only redacts from 0.30.3 on, so the lines OLDER versions already wrote
+// keep `dsh web: …?token=<bearer>` verbatim (the 0.30.2 → 0.31.0 upgrade site
+// measured 181 such lines). That file is the long-lived support artifact that
+// gets pasted into issues and shipped in diagnostic bundles — a plaintext
+// credential. Redacting new lines cannot clean the old ones, so before the first
+// log write (and before any child process) the existing file is redacted in
+// place. scripts/test-manager-log-redact.mjs is the failing gate for this.
+//
+// Semantics (each point has an assertion in the self-test below):
+//   · bounded: stat first, only handle files <= 8 MiB; oversized files are NOT
+//     rewritten (never truncate evidence) and are reported explicitly;
+//   · credentials only: `?token=`/`&token=` and `Bearer …` become the same
+//     `?<redacted>`/`&<redacted>` marker log() uses; every other byte (CRLF,
+//     invalid UTF-8, a missing trailing newline) is preserved verbatim;
+//   · atomic: temp file in the same dir + rename; a file appended to/truncated
+//     while we read it is left alone (a rewrite would drop those bytes);
+//   · idempotent: a redacted file no longer matches, so later startups do not
+//     rewrite it at all (asserted through the mtime);
+//   · failures are explicit: migration errors/skips are logged and startup
+//     continues (availability wins), but never reported as success.
+const MANAGER_LOG_REDACT_LIMIT_BYTES = 8 * 1024 * 1024
+
+function migrateManagerLogSecrets(runtimeDir) {
+  const logPath = join(runtimeDir, 'manager.log')
+  let info
+  try {
+    info = statSync(logPath)
+  } catch (err) {
+    // Missing = fresh install, nothing to migrate. Any other error must be
+    // reported: treating it as "nothing to do" would silently keep the tokens.
+    if (err?.code === 'ENOENT') return { present: false, changed: false, redactions: 0 }
+    return { present: true, changed: false, redactions: 0, error: `stat ${err?.code ?? err?.message ?? err}` }
+  }
+  if (!info.isFile()) return { present: true, changed: false, redactions: 0, skipped: 'not-a-regular-file' }
+  if (info.size > MANAGER_LOG_REDACT_LIMIT_BYTES) {
+    return { present: true, changed: false, redactions: 0, skipped: 'oversized', size: info.size }
+  }
+  const size = info.size
+  if (size === 0) return { present: true, changed: false, redactions: 0, size: 0 }
+  // Read exactly at most `size` bytes: even if the file grows after the stat we
+  // never pull unbounded content into memory.
+  const buf = Buffer.alloc(size)
+  let got = 0
+  const fd = openSync(logPath, 'r')
+  try {
+    while (got < size) {
+      const n = readSync(fd, buf, got, size - got, got)
+      if (n <= 0) break
+      got += n
+    }
+  } finally {
+    closeSync(fd)
+  }
+  let after
+  try {
+    after = statSync(logPath)
+  } catch (err) {
+    return { present: true, changed: false, redactions: 0, skipped: 'vanished-during-read', error: String(err?.code ?? err?.message ?? err) }
+  }
+  if (after.size !== got) return { present: true, changed: false, redactions: 0, skipped: 'changed-during-read', size: after.size }
+  // latin1 is a 1:1 byte↔code-point map, so only ASCII matches are touched and
+  // invalid UTF-8 / CRLF / a missing trailing newline survive byte-for-byte.
+  // Decoding as utf8 would replace invalid sequences with U+FFFD and destroy
+  // forensic content.
+  const original = buf.subarray(0, got).toString('latin1')
+  const redacted = original.replace(TOKEN_QUERY_RE, '$1<redacted>').replace(BEARER_RE, '$1<redacted>')
+  if (redacted === original) return { present: true, changed: false, redactions: 0, size: got }
+  const redactions = (original.match(TOKEN_QUERY_RE)?.length ?? 0) + (original.match(BEARER_RE)?.length ?? 0)
+  const tmp = `${logPath}.redact.tmp`
+  try {
+    writeFileSync(tmp, Buffer.from(redacted, 'latin1'))
+    if (process.platform !== 'win32') chmodSync(tmp, info.mode & 0o777)
+    renameSync(tmp, logPath)
+    return { present: true, changed: true, redactions, size: got }
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true })
+    } catch { /* fail-open-ok: 临时文件清理失败不影响原日志（原文件未被改动），启动继续 */ }
+    return { present: true, changed: false, redactions, size: got, error: `${err?.code ?? ''} ${err?.message ?? err}`.trim() }
+  }
+}
+
+/**
+ * Startup prelude: migrate the existing manager.log FIRST, then write the first
+ * log line. That order is a contract — --self-test-log-redact proves it through
+ * "the migrated byte count equals the pre-migration file length" (if a log line
+ * were appended first, the count would include it). The whole prelude runs
+ * before supervise()/spawn. Returns the migration result so the self-test (and
+ * callers) can assert on it.
+ *
+ * It deliberately reads args.runtimeDir rather than taking a parameter: log()
+ * appends to args.runtimeDir, so the migration must target the very same file.
+ */
+function startupLogPrelude() {
+  let migration
+  try {
+    migration = migrateManagerLogSecrets(args.runtimeDir)
+  } catch (err) {
+    migration = { present: false, changed: false, redactions: 0, error: String(err?.message ?? err) }
+  }
+  log('dsh-desktop manager started')
+  if (migration.changed) {
+    log(`manager.log 历史脱敏：${migration.redactions} 处凭据已替换为 ?<redacted>（原文件 ${migration.size} 字节，原子重写）`)
+  } else if (migration.error) {
+    log(`manager.log 历史脱敏失败（继续启动，历史凭据仍在原文件）：${migration.error}`)
+  } else if (migration.skipped) {
+    log(`manager.log 历史脱敏跳过（${migration.skipped}，${migration.size ?? 0} 字节）：历史凭据仍在，需人工/轮转处理`)
+  }
+  return migration
 }
 
 // ── fatal-exception forensics ──────────────────────────────────────────────
@@ -1986,6 +2102,187 @@ async function runWatchdogSelfTest() {
 }
 
 /** Ask the supervisor to re-spawn dsh (kill the current child if any). */
+// ── manager.log migration self-test (--self-test-log-redact) ───────────────
+// Exercises the REAL startupLogPrelude / migrateManagerLogSecrets (no second
+// implementation of the judgement). scripts/test-manager-log-redact.mjs calls
+// this, then injects six mutations into a temporary copy (disable the migration,
+// strip only the value leaving `token=`, drop the Bearer rule, drop the 8 MiB
+// bound, normalize CRLF, move the migration after the first log line); each
+// mutant must turn this self-test red.
+function runLogRedactSelfTest() {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-log-redact-'))
+  const savedRuntimeDir = args.runtimeDir
+  const secret = 'SYNTHETIC-MANAGER-LOG-SECRET-9f3c'
+  const fixtureLines = [
+    '2026-12-05T09:59:58.000Z preinstalled bundles: dsh-kanban, dsh-model-reasoning',
+    `2026-12-05T09:59:59.000Z dsh web: http://127.0.0.1:58994/?token=${secret}`,
+    '2026-12-05T10:00:00.000Z launching dsh web (runtime=C:\\Users\\alice\\AppData\\Roaming\\dsh)',
+    `2026-12-05T10:00:01.000Z dsh web: http://127.0.0.1:58995/?token=${secret}&token=SECOND-${secret}&lang=zh`,
+    `2026-12-05T10:00:02.000Z header: Authorization: Bearer ${secret}`,
+    '2026-12-05T10:00:03.000Z 中文取证行：X-Token: keep-me 不是查询参数',
+    '2026-12-05T10:00:04.000Z X-Token: keep-me (not a query parameter)',
+  ]
+  // CRLF/LF mixed + no trailing newline + invalid UTF-8 bytes: all must survive
+  // verbatim (a utf8 decode/encode round-trip would rewrite the invalid tail).
+  const invalidTail = Buffer.from([0x74, 0x61, 0x69, 0x6c, 0x3a, 0xff, 0xfe])
+  const fixture = Buffer.concat([
+    Buffer.from(fixtureLines.slice(0, 4).join('\r\n') + '\r\n', 'utf8'),
+    Buffer.from(fixtureLines.slice(4).join('\n') + '\n', 'utf8'),
+    invalidTail,
+  ])
+  const countText = (buf, text) => buf.toString('latin1').split(text).length - 1
+  const expect = (condition, message) => { if (!condition) throw new Error(message) }
+  const equal = (actual, expected, message) => {
+    if (actual !== expected) throw new Error(`${message}（实际 ${actual}，期望 ${expected}）`)
+  }
+  const runtimeFor = (name) => {
+    const dir = join(root, name)
+    mkdirSync(dir, { recursive: true })
+    return { dir, logPath: join(dir, 'manager.log') }
+  }
+  const usePreludeRuntime = (rt) => { args.runtimeDir = rt.dir; return rt }
+  let total = 0
+  let failed = 0
+  const scenario = (name, fn) => {
+    total += 1
+    console.log(`log-redact self-test: ${name}`)
+    try {
+      args.runtimeDir = null
+      fn()
+      console.log('  PASS')
+    } catch (err) {
+      failed += 1
+      console.error(`  FAIL ${err?.message ?? err}`)
+    }
+  }
+  try {
+    scenario('历史 token/Bearer 行被脱敏，其余字节逐字节保留', () => {
+      const { dir, logPath } = runtimeFor('redact')
+      writeFileSync(logPath, fixture)
+      const migration = migrateManagerLogSecrets(dir)
+      const migrated = readFileSync(logPath)
+      const text = migrated.toString('latin1')
+      equal(migration.changed, true, '迁移未执行：历史文件没有被重写（禁用迁移 ⇒ 本条必须红）')
+      equal(migration.size, fixture.length, '迁移读取的字节数不等于迁移前的文件长度')
+      equal(migration.redactions, 4, '应替换 4 处凭据')
+      // Bearer 先判：去掉 Bearer 规则时 secret 仍会以 Bearer 值的形式留下，
+      // 先判通用 secret 会把诊断引到错误的方向。
+      expect(!text.includes(`Bearer ${secret}`), 'Bearer 凭据未被替换')
+      expect(!text.includes(secret), '迁移后历史凭据仍在原文件（?token= 的值没被替换）')
+      expect(!text.includes('token='), '迁移后仍有 token= 片段（只删值、留参数名 ⇒ 日志扫描仍当凭据）')
+      expect(text.includes('?<redacted>'), '缺少 ?<redacted> 标记')
+      expect(text.includes('&<redacted>'), '缺少 &<redacted> 标记')
+      expect(text.includes('&lang=zh'), 'token 之后的其它查询参数被吞掉')
+      equal(countText(migrated, '\r\n'), countText(fixture, '\r\n'), 'CRLF 数量变了（换行被归一化）')
+      equal(countText(migrated, '\r'), countText(fixture, '\r'), 'CR 数量变了')
+      equal(countText(migrated, '\n'), countText(fixture, '\n'), 'LF 数量变了')
+      for (const line of fixtureLines.filter((l) => !l.includes(secret) && !l.includes('token='))) {
+        // 按字节比：text 是 latin1 视图，中文行直接用字符串 includes 会因编码不同而假红。
+        expect(migrated.includes(Buffer.from(line, 'utf8')), `非凭据行被改动或丢失：${line}`)
+      }
+      expect(migrated.subarray(migrated.length - invalidTail.length).equals(invalidTail), '文件尾部字节被改动（结尾无换行 / 非法 UTF-8 字节没保留）')
+      expect(!existsSync(`${logPath}.redact.tmp`), '迁移留下了临时文件')
+    })
+    scenario('迁移在第一条新日志之前执行，且只追加不覆盖', () => {
+      const rt = runtimeFor('prelude-order')
+      const fixture2 = Buffer.concat([fixture, Buffer.from('\n')])
+      writeFileSync(rt.logPath, fixture2)
+      usePreludeRuntime(rt)
+      const migration = startupLogPrelude()
+      const final = readFileSync(rt.logPath)
+      const text = final.toString('utf8')
+      equal(migration.size, fixture2.length, `迁移读取的字节数 ${migration.size} != 迁移前的文件长度 ${fixture2.length}：有一条日志在迁移之前就写入了（顺序契约被破坏）`)
+      const marker = 'dsh-desktop manager started'
+      const lastHistoryLine = '2026-12-05T10:00:04.000Z X-Token: keep-me (not a query parameter)'
+      expect(text.includes(lastHistoryLine), '历史尾部行丢失')
+      expect(text.indexOf(marker) > text.indexOf(lastHistoryLine), `第一条新日志没有落在历史区之后：${JSON.stringify(text.slice(-160))}`)
+      equal(countText(final, marker), 1, '新日志行数量不对')
+      expect(text.includes('manager.log 历史脱敏：4 处凭据已替换为 ?<redacted>'), '迁移结果没有写进 manager.log（成功也必须可取证）')
+      expect(text.indexOf('?<redacted>') < text.lastIndexOf(marker), '脱敏标记出现在新日志行之后（说明迁移晚于日志写入）')
+      expect(!text.includes(secret), '历史凭据没有被清掉')
+      equal(countText(final, '\r\n'), countText(fixture2, '\r\n'), '追加新日志时改动了历史区的换行')
+      expect(final.length > fixture2.length, '迁移后没有追加新日志')
+    })
+    scenario('幂等：已脱敏的文件不再重写（mtime 不变）', () => {
+      const { dir, logPath } = runtimeFor('idempotent')
+      writeFileSync(logPath, fixture)
+      migrateManagerLogSecrets(dir)
+      const first = readFileSync(logPath)
+      const stamp = new Date(1500000000000)
+      utimesSync(logPath, stamp, stamp)
+      const migration = migrateManagerLogSecrets(dir)
+      equal(migration.changed, false, '第二次迁移仍然重写了文件（不幂等）')
+      expect(readFileSync(logPath).equals(first), '第二次迁移改动了脱敏结果')
+      const mtime = statSync(logPath).mtimeMs
+      expect(Math.abs(mtime - stamp.getTime()) < 2, `文件被重写（mtime ${mtime} != ${stamp.getTime()}）—— 仅在变化时重写 不成立`)
+    })
+    scenario('超过 8MiB 的文件不改写且显式上报（不截断证据）', () => {
+      const rt = runtimeFor('oversized')
+      const big = Buffer.alloc(MANAGER_LOG_REDACT_LIMIT_BYTES + 1, 0x40)
+      const tailLine = Buffer.from(`\ndsh web: http://127.0.0.1:1/?token=${secret}\n`, 'utf8')
+      tailLine.copy(big, big.length - tailLine.length)
+      writeFileSync(rt.logPath, big)
+      usePreludeRuntime(rt)
+      const migration = startupLogPrelude()
+      const final = readFileSync(rt.logPath)
+      equal(migration.changed, false, '超过 8MiB 的文件不得被读取/重写（无需重写却报告 changed）')
+      equal(migration.skipped, 'oversized', '超限必须显式标记 skipped=oversized')
+      equal(migration.size, big.length, '上报的字节数不等于文件大小')
+      expect(final.subarray(0, big.length).equals(big), '超限文件的字节被改动（截断/部分改写 = 证据丢失）')
+      const appended = final.subarray(big.length).toString('utf8')
+      expect(appended.includes('历史脱敏跳过'), `超限必须在 manager.log 里显式上报，实际追加：${JSON.stringify(appended)}`)
+      expect(appended.includes(String(big.length)), '上报必须带上文件大小')
+    })
+    scenario('恰好 8MiB 的文件仍然脱敏（上限含等号）', () => {
+      const { dir, logPath } = runtimeFor('boundary')
+      const boundary = Buffer.alloc(MANAGER_LOG_REDACT_LIMIT_BYTES, 0x40)
+      const tailLine = Buffer.from(`?token=${secret}`, 'utf8')
+      tailLine.copy(boundary, boundary.length - tailLine.length)
+      writeFileSync(logPath, boundary)
+      const migration = migrateManagerLogSecrets(dir)
+      const text = readFileSync(logPath).toString('latin1')
+      equal(migration.changed, true, '恰好 8MiB 的文件没有被处理（边界写错成 >=）')
+      expect(!text.includes(secret), '边界文件的凭据没被替换')
+      expect(text.endsWith('?<redacted>'), '边界文件的尾部标记不对')
+      equal(readFileSync(logPath).length, boundary.length - tailLine.length + '?<redacted>'.length, '边界文件大小不对')
+    })
+    scenario('原子写失败时显式上报且原文件不被破坏', () => {
+      const rt = runtimeFor('write-failure')
+      writeFileSync(rt.logPath, fixture)
+      mkdirSync(`${rt.logPath}.redact.tmp`)
+      usePreludeRuntime(rt)
+      const migration = startupLogPrelude()
+      const final = readFileSync(rt.logPath)
+      equal(migration.changed, false, '写失败却报告 changed=true')
+      expect(typeof migration.error === 'string' && migration.error.length > 0, '写失败必须给出 error（不能静默）')
+      expect(final.subarray(0, fixture.length).equals(fixture), '写失败时原文件被破坏（既没脱敏又丢了内容）')
+      expect(final.subarray(fixture.length).toString('utf8').includes('历史脱敏失败'), '写失败必须在 manager.log 里显式上报')
+    })
+    scenario('缺失/空文件/非普通文件都显式处理', () => {
+      const missing = migrateManagerLogSecrets(runtimeFor('missing').dir)
+      equal(missing.present, false, '缺失的 manager.log 应显式 present=false')
+      equal(missing.changed, false, '缺失的 manager.log 不应报告重写')
+      const empty = runtimeFor('empty')
+      writeFileSync(empty.logPath, '')
+      const emptyResult = migrateManagerLogSecrets(empty.dir)
+      equal(emptyResult.present, true, '空文件应 present=true')
+      equal(emptyResult.changed, false, '空文件不应重写')
+      const dirAsLog = runtimeFor('dir-as-log')
+      mkdirSync(dirAsLog.logPath)
+      const notFile = migrateManagerLogSecrets(dirAsLog.dir)
+      equal(notFile.skipped, 'not-a-regular-file', 'manager.log 是目录时必须显式 skipped=not-a-regular-file')
+      equal(notFile.changed, false, 'manager.log 是目录时不得重写')
+    })
+  } finally {
+    args.runtimeDir = savedRuntimeDir
+    try {
+      rmSync(root, { recursive: true, force: true })
+    } catch { /* fail-open-ok: 自检临时目录清理失败不影响已独立完成的逐场景论断 */ }
+  }
+  if (failed) console.error(`log-redact self-test: ${failed}/${total} 场景失败`)
+  return { failed, total }
+}
+
 function requestRestart() {
   restartRequested = true
   // A restart APPLIES whatever op asked for it, so the "restart to apply"
@@ -2326,8 +2623,10 @@ function delimiter() {
 
 // ── main ───────────────────────────────────────────────────────────────────
 async function main() {
-  log('dsh-desktop manager started')
   ensureRuntimeDir(args.runtimeDir)
+  // 顺序契约：先迁移历史 manager.log（旧版本原样落盘的 ?token=），再写第一条
+  // 日志；整段早于 supervise()/spawn。见 --self-test-log-redact。
+  startupLogPrelude()
   shellManifest = readShellManifest(args.runtimeDir)
   // The built-in forward proxy must be up BEFORE the first npm/dsh child:
   // the fresh install/update and every later request ride the choke point.
@@ -2465,6 +2764,19 @@ if (process.argv.includes('--self-test-watchdog')) {
       console.error(`watchdog self-test crashed: ${err?.stack ?? err}`)
       process.exit(1)
     })
+} else if (process.argv.includes('--self-test-log-redact')) {
+  try {
+    const { failed, total } = runLogRedactSelfTest()
+    if (failed) {
+      console.error(`log-redact self-test: ${total - failed}/${total} 场景通过，${failed} FAILED`)
+      process.exit(1)
+    }
+    console.log(`log-redact self-test: ${total}/${total} passed`)
+    process.exit(0)
+  } catch (err) {
+    console.error(`log-redact self-test crashed: ${err?.stack ?? err}`)
+    process.exit(1)
+  }
 } else {
   main().catch((err) => {
     log(`fatal: ${err.message}`)

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DSH Smoothly Desktop — 报告问题</title>
+    <link rel="icon" type="image/png" href="logo.png" />
+    <style>
+      :root { color-scheme: light dark; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0; font: 13px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        background: #0d1117; color: #e6edf3; display: flex; flex-direction: column;
+        min-height: 100vh; padding: 18px 22px 26px;
+      }
+      header { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 4px; }
+      header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+      header .sub { margin: 2px 0 0; color: #9da7b3; font-size: 12px; }
+      header .spacer { flex: 1; }
+      h2 { font-size: 13px; font-weight: 600; margin: 18px 0 6px; }
+      p, ul { margin: 6px 0; }
+      ul { padding-left: 20px; }
+      .muted { color: #9da7b3; }
+      .small { font-size: 12px; }
+      .card {
+        border: 1px solid #30363d; border-radius: 8px; padding: 12px 14px;
+        background: #161b22; margin-top: 10px;
+      }
+      .notice { border-color: #2f5d3a; background: #12261a; }
+      .error { color: #f85149; }
+      .ok { color: #3fb950; }
+      button {
+        font: inherit; padding: 6px 14px; border-radius: 6px; cursor: pointer;
+        border: 1px solid #30363d; background: #21262d; color: #e6edf3;
+      }
+      button:hover:not(:disabled) { background: #2d333b; }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      button.primary { background: #d29922; border-color: #d29922; color: #161b22; font-weight: 600; }
+      button.primary:hover:not(:disabled) { background: #e3b341; }
+      button:focus-visible, input:focus-visible { outline: 2px solid #1f6feb; outline-offset: 2px; }
+      label.check { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; }
+      label.check input { margin-top: 3px; }
+      table { width: 100%; border-collapse: collapse; font-size: 12px; }
+      th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #21262d; vertical-align: top; }
+      th { color: #9da7b3; font-weight: 500; }
+      td.name { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; white-space: nowrap; }
+      td.size { white-space: nowrap; }
+      .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+      .status { margin-top: 10px; min-height: 20px; font-size: 12px; }
+      code.path { display: block; margin: 6px 0; padding: 8px 10px; border-radius: 6px;
+        background: #0d1117; border: 1px solid #21262d; word-break: break-all;
+        font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+      [hidden] { display: none !important; }
+      @media (prefers-color-scheme: light) {
+        body { background: #ffffff; color: #1f2328; }
+        header .sub, .muted, th { color: #59636e; }
+        .card { background: #f6f8fa; border-color: #d1d9e0; }
+        .notice { background: #eaf6ec; border-color: #b6dfc0; }
+        button { background: #f6f8fa; border-color: #d1d9e0; color: #1f2328; }
+        button:hover:not(:disabled) { background: #eef1f4; }
+        code.path { background: #ffffff; border-color: #d1d9e0; }
+        th, td { border-bottom-color: #eaeef2; }
+      }
+    </style>
+  </head>
+  <body>
+    <!-- 壳拥有的本地支持窗（报告问题…）。隐私边界：
+         - 打开即预览（只读清单，不创建任何文件）；
+         - 只有勾选「同意」后才调用导出命令，且导出参数必须与本次预览一致；
+         - 本页没有任何网络 API，应用也不存在上传端点；文件只写到应用数据目录。
+         契约见 scripts/test-support-ui.mjs 与 docs/privacy/2026-12-06-support-diagnostics.md。 -->
+    <header>
+      <div>
+        <h1>报告问题</h1>
+        <p class="sub">先预览将包含的内容，确认后再生成。诊断包只写入本机，本应用不会上传。</p>
+      </div>
+      <div class="spacer"></div>
+      <button id="close" class="secondary">关闭</button>
+    </header>
+
+    <section class="card notice" aria-labelledby="privacyTitle">
+      <h2 id="privacyTitle" style="margin-top: 0">隐私说明</h2>
+      <p class="small">预览阶段不会创建任何文件，也不会读取日志内容；日志只在生成时读取尾部并先脱敏。        生成位置固定为应用数据目录下的 <code>support-bundles</code>，可用「打开所在目录」定位。        发送渠道由你选择：应用没有上传能力。</p>
+      <label class="check small"><input type="checkbox" id="noLogs" /> 不包含日志（更严格：不要 manager.log 尾部）</label>
+    </section>
+
+    <section id="previewSection" aria-labelledby="previewTitle">
+      <h2 id="previewTitle">1. 预览：将包含这些条目</h2>
+      <p class="muted small" id="previewMeta">正在读取预览…</p>
+      <p class="muted small" id="sources"></p>
+      <div class="card" aria-live="polite">
+        <table>
+          <caption class="muted small" style="text-align: left; padding-bottom: 6px">预览只列条目与体积上限，不含内容；日志在生成时才会读取并脱敏。</caption>
+          <thead><tr><th>条目</th><th>类型</th><th>体积</th><th>说明</th></tr></thead>
+          <tbody id="entries"></tbody>
+        </table>
+      </div>
+      <div id="previewWarningsWrap" hidden>
+        <h2>预览警告</h2>
+        <ul id="previewWarnings" class="small"></ul>
+      </div>
+      <div id="previewExcludedWrap" hidden>
+        <h2>明确排除（按设计）</h2>
+        <ul id="previewExcluded" class="small"></ul>
+      </div>
+      <p class="muted small" id="limits"></p>
+      <p class="muted small" id="previewError" hidden></p>
+      <div class="row">
+        <button id="refreshPreview" class="secondary">刷新预览</button>
+        <span class="muted small" id="previewStatus" role="status" aria-live="polite">正在生成预览（不会写文件）…</span>
+      </div>
+    </section>
+
+    <section id="consentSection" aria-labelledby="consentTitle">
+      <h2 id="consentTitle">2. 同意：只在本机生成</h2>
+      <p class="muted small">查看上面的清单后勾选。修改「不包含日志」或重新预览后，需要重新勾选。</p>
+      <label class="check"><input type="checkbox" id="consent" disabled />        <span>我已查看以上清单，同意在本机生成诊断包。它不会被上传；发送渠道由我选择。</span></label>
+      <div class="row">
+        <button id="exportBundle" class="primary" disabled>生成诊断包（仅本地）</button>
+        <span class="muted small" id="exportStatus" role="status" aria-live="polite"></span>
+      </div>
+      <section id="result" class="card" hidden aria-labelledby="resultTitle">
+        <h2 id="resultTitle" style="margin-top: 0">已生成（仅本机）</h2>
+        <code class="path" id="resultPath"></code>
+        <p class="small" id="resultMeta"></p>
+        <p class="small muted">SHA-256：<code id="resultSha"></code></p>
+        <p class="small muted">应用没有上传任何内容。请通过你信任的工单/邮件渠道自行发送；工单关闭后删除本地文件。</p>
+        <div class="row"><button id="openFolder" class="secondary">打开所在目录</button></div>
+      </section>
+    </section>
+
+    <script src="support.js"></script>
+  </body>
+</html>

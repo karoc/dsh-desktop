@@ -192,6 +192,9 @@
         { id: 'open-data', label: '打开数据目录' },
         { id: 'legacy-cleanup', label: '旧版清理…' },
         { id: 'cache-cleanup', label: '清理缓存…' },
+        // 支持入口（P1 应用内支持）：本地「报告问题」窗口 —— 预览诊断包 →
+        // 显式同意 → 只在本机写 zip。窗口打开动作在 ACTIONS 里（双通道）。
+        { id: 'support', label: '报告问题…' },
         { id: 'about', label: `关于 ${PRODUCT_NAME}` },
         { type: 'sep' },
         { id: 'quit', label: '退出' },
@@ -206,6 +209,9 @@
   // 交互都在壳内模态弹窗里完成，ACTIONS 只提供它们最终要调用的那个动作。
   const ACTIONS = {
     'proxy-settings': { ipc: 'open_settings', bridge: '/shell/open-settings' },
+    // 报告问题：打开壳拥有的本地支持窗（远程 dsh 页经环回桥；窗口内的预览/导出
+    // 只走本地 IPC —— 远程页没有导出通道路由，同意必须发生在本地窗口里）。
+    support: { ipc: 'open_support', bridge: '/shell/open-support' },
     // 安全网：把 profile bundles 回退到 dsh 自带两层（确认弹窗后调用）。
     // confirm: 壳拥有确认窗（S4-1）——页面发起的危险动作必须在壳窗口里点确认。
     'disable-plugins': { ipc: 'disable_third_party_plugins', bridge: '/shell/disable-third-party-plugins', confirm: true },
