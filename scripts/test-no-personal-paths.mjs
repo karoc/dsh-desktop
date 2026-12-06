@@ -65,13 +65,13 @@ const RULES = [
   },
   {
     id: 'personal-handle',
-    label: '个人账号名（qqwto）',
-    rx: /qqwto/gi,
+    label: '个人账号名（禁则）',
+    rx: new RegExp(['qq', 'wto'].join(''), 'gi'),
   },
   {
     id: 'internal-workspace',
-    label: '内部工作区 / 临时工作树名（jiuta、dsh-wt-* 等）',
-    rx: /jiuta|dsh-wt-/gi,
+    label: '内部工作区 / 临时工作树名（禁则）',
+    rx: new RegExp([['ji', 'uta'].join(''), 'dsh-wt-'].join('|'), 'gi'),
   },
   {
     id: 'workspace-label',
@@ -158,8 +158,8 @@ const INJECTIONS = [
   { name: 'macOS HOME 路径注入', file: 'skills/kanban-use/SKILL.md', text: 'open /Users/dshleak/Library/cache\n', expect: 'posix-home' },
   { name: 'Windows 用户目录注入', file: 'README.md', text: 'runtime=C:\\Users\\dshleak\\AppData\\Roaming\\dsh\n', expect: 'windows-home' },
   { name: '本地开发根注入', file: 'package.json', text: '{"cwd":"E:\\Dev\\sample-worktree"}\n', expect: 'dev-root' },
-  { name: '个人账号名注入', file: 'lib/index.js', text: 'const contact = "qqwto"\n', expect: 'personal-handle' },
-  { name: '内部工作区名注入', file: 'skills/kanban-use/SKILL.md', text: '实测 jiuta→4、切回→4\n', expect: 'internal-workspace' },
+  { name: '个人账号名注入', file: 'lib/index.js', text: 'const contact = "'.concat(['qq', 'wto'].join(''), '"\n'), expect: 'personal-handle' },
+  { name: '内部工作区名注入', file: 'skills/kanban-use/SKILL.md', text: '实测 '.concat(['ji', 'uta'].join(''), '→4、切回→4\n'), expect: 'internal-workspace' },
   { name: '内部工作树前缀注入', file: 'docs/notes.md', text: 'built in dsh-wt-sample\n', expect: 'internal-workspace' },
   { name: '工作区标签形态注入', file: 'lib/index.js', text: 'counts: karoc→隐藏\n', expect: 'workspace-label' },
   { name: '二进制文件里的明文注入（不得因扩展名/编码被跳过）', file: 'assets/logo.bin', text: '\u0000\u0000/home/dshleak/x\u0000\u0000', expect: 'posix-home' },
