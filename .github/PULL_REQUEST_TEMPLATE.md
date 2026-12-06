@@ -8,8 +8,9 @@
 
 ## 验证（Verification）
 
-- [ ] `npm test` 全量通过（7 套）
+- [ ] `npm test` 全量通过（50 套）
 - [ ] `node scripts/test-shell-chrome.mjs` 契约通过（改菜单/桥端点后必跑）
+- [ ] `npm run test:public-repo` 通过（公开仓库内容边界）
 - [ ] CI 快层绿：check（cargo check + fmt + clippy）+ test
 - [ ] 涉及壳功能/发布链路：在本地开发工作树（路径自定）出过开发版或说明原因
 

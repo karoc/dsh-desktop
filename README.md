@@ -4,6 +4,9 @@
 
 # DSH Smoothly Desktop (DSH SD)
 
+> **公开仓库边界**：本仓库不承载本地看板、Agent Note、内部审计/计划、生产路径或凭据。
+> 提交前请阅读 [SECURITY.md](SECURITY.md) 并跑 `npm run test:public-repo`。
+
 DSH Smoothly Desktop（**DSH SD**）把 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）打包成可独立运行的 Windows 桌面 App。
 
 - **dsh 更新由你决定**：启动时只检查 npm 上 `@deepseek-ai/dsh` 的稳定版（`latest` tag）与预发布（`next`/`alpha` tag），**不自动安装**。有新版时托盘菜单高亮「有更新 vX → 点击更新」，壳菜单「检查更新…」弹窗也能一键更新（含预发布，想升才升）；点一下即下载安装并自动重启。dsh 永远来自官方 npm 包（经内置 pnpm 安装），本地零改动。**唯一例外是版本地板**：壳要求 dsh ≥ `0.2.3-alpha.4`（0.1.6-alpha.2 起 dsh 才自带插件管理；随壳分发的预装插件要能被 dsh 的插件兼容门禁放行；`0.2.0-rc.1` / `0.2.0-rc.2` / `0.2.1-alpha.2` 三版都做过全面回归——overlay 目标行 / CLI / 客户端 seam 与槽位均成立、四个预装插件实机渲染正常；`0.2.3-alpha.4` 已完成静态契约核对（探针 GREEN：客户端 seam / CLI 开关 / native 白名单 / 预装 peer，`red 0 / yellow 0`）与安装链路演练（manager 启动期自动装到 rc.5），**随本次发布首次下发**（随包 `manager/server-manager.mjs` 同值）；dev 实机验收（`--canary`）要求检查窗口内新启动的 dev 壳，截至发版**尚未执行**），低于地板的运行时会先自动升到地板，失败则如实提示并继续启动。
@@ -158,7 +161,7 @@ node_modules 符号链接树、写迁移标记、绝不上移覆盖已有新数�
 ## 本地验证（Linux 可跑的部分）
 
 ```bash
-npm test                 # 全量 49 套（47 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / product-analytics 隐私门禁 / 升级标记 /
+npm test                 # 全量 50 套（48 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / product-analytics 隐私门禁 / 升级标记 /
                          #   通知插件 / 控制面 / 代理 / 代理e2e / 启动页设置 / 壳顶栏契约 / 壳不吞页面原生行为
                          #   （拖放与外链，见下）/ 壳引导桩（纯 Node，无浏览器）/ 启动器扫动 / 请求头预算 /
                          #   半截安装自愈 / 副本一致性 / **随包资源无本机路径**（scripts/test-no-personal-paths.mjs，
@@ -562,7 +565,7 @@ MIT
   全量门禁（**跑链前先 sync 派生的 `Cargo.lock`**，与 CI 的 `test` 作业一致）。**任一步失败立即停**；
   `--runtime` 缺省时会尝试 dev 实例的固定 runtime 路径，**路径不存在且未显式给出 ⇒ 直接 exit 2**（不发车）。
   第 7 步（全量门禁）按 `package.json` 的 `test` 链**逐条直接跑 `node`**（不经 npm，与 `npm test` 是同一条链），
-  当前这条链 49 条里 47 条是 `node …` ⇒ 本机 47/47 真跑；剩下 1 条是 `npm run test:cargo-lock-sync`，另 1 条是条件式
+  当前这条链 50 条里 48 条是 `node …` ⇒ 本机 48/48 真跑；剩下 1 条是 `npm run test:cargo-lock-sync`，另 1 条是条件式
   （`[ -f scripts/test-version-compare-parity.mjs ] && …`，parity 套件尚未提供时只跳过自己）——
   这两条都不匹配 `^node`，因此本机会把它们**跳过并逐条列出**（CI 上由 `npm test` 真跑）。
   将来链上若出现别的非 node 条目（如 cargo），处理方式相同：默认容忍这种覆盖缺口，

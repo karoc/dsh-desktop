@@ -2,6 +2,18 @@
 
 单开发者项目，但流程与多人协作同构——CI 是第一道审查，PR 记录决策轨迹。
 
+## 公开仓库内容边界（强制）
+
+本仓库是**公开仓库**。任何提交、PR、评论、Release notes、源码归档和 CI 日志都视为公网可见。
+
+- **禁止跟踪**：KANBAN.json、.agents/、.dsh/、内部 docs/、开发日志/抓包/会话转录、生产 PID/主机名/systemd 单元、客户数据、截图、真实 token/cookie/密码/私钥、内部 URL 与私网端点。
+- **禁止使用的示例**：真实用户名、真实 home/dev 路径、真实工作区名。统一用 /home/user、C:\Users\alice、D:\workspace\sample、example.invalid 这类占位符；测试 fixture 也必须是合成值。
+- **本地记录不要进 Git**：内部卡片/笔记/审计只留在本地或私有位置；.gitignore 是保护，不是发布许可，禁止 git add -f。
+- **提交前必跑**：npm run test:public-repo（检查 tracked 路径、个人路径、内部工作区名）与 npm test（含随包资源扫描）。
+- **历史也是公开面**：删掉当前文件不等于清掉历史、PR refs、评论、Actions 日志或源码归档；发生泄漏时先停发并轮换凭据，再决定 purge/重建公开面。
+
+完整规则见 [SECURITY.md](SECURITY.md)。
+
 ## 分支与合并（GitHub Flow）
 
 - `main` 始终可发布；功能走短分支 + PR。
@@ -42,7 +54,7 @@
 > `cp scripts/git-hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`
 > 为什么需要它：2026-09-27 与 2026-10-04 两次误直推 `main`（第二次发生在纪律写进技能之后）——靠自觉不够。
 
-npm test                          # 全量 49 套（47 条 node + 1 条 `npm run` + 1 条 `[ -f … ]` 条件式；行为 + 契约 + 副本一致性 +
+npm test                          # 全量 50 套（48 条 node + 1 条 `npm run` + 1 条 `[ -f … ]` 条件式；行为 + 契约 + 副本一致性 +
                                   #   清单/补丁目标门禁 + 升级标记 + 自动化链路门禁自证 + gh 凭据纪律 + 随包资源无本机路径）
 
 `scripts/test-silent-failures.mjs` 是**静默失效审计**：它扫描"销毁/写入类操作的结果被忽略"的站点（Rust `let _ = std::fs::remove|copy|write|rename|create_dir*`、`.ok()` 吞错、JS 空 catch），每个站点必须在本行或上一行带 `// fail-open-ok: <理由>`。它**先跑 4 个变异夹具自检再跑审计**（自检不过即失败），也可单独跑 `npm run audit:self-test` —— 恒真的门禁不算门禁。
@@ -116,7 +128,7 @@ git fetch origin release-please--branches--main
 git checkout FETCH_HEAD
 node -e "…四处版本一致性…"        # package.json / .release-please-manifest.json / tauri.conf.json / Cargo.toml
 grep -n "^## \[<version>\]" CHANGELOG.md
-npm test                          # 49 条（另：npm run test:slow 跑安装卡死用例，约 3 分钟，不进 PR 门禁）
+npm test                          # 50 条（另：npm run test:slow 跑安装卡死用例，约 3 分钟，不进 PR 门禁）
 node scripts/audit-preinstalled.mjs
 #   ↑ dsh-kanban 的 skills/kanban-use/SKILL.md 是唯一**刻意**与已发布 tarball 不同的随包资产
 #     （SEC-4 清洗：示例里的内部工作区名换成通用占位符、skill-version 5→6）。audit 报的
@@ -271,4 +283,3 @@ app 提前退出即失败；超时打印进程/GL/日志诊断。历史教训写
 > 补白名单之前先想清楚哪些文件**真的需要**文档同步：README 是用户向真源，维护者向的自动化细节可以只由
 > 维护者内部方案文档与 Agent Note 承载 —— 若要扩白名单，
 > 应同时定义"改了它必须改哪份文档"，否则只是把假阴性换成假阳性。
-
