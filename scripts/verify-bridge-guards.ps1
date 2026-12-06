@@ -8,7 +8,7 @@
 #
 # Usage (from WSL via interop):
 #   PS=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
-#   "$PS" -NoProfile -ExecutionPolicy Bypass -File '<dev-root>\dsh-desktop-dev\scripts\verify-bridge-guards.ps1'
+#   "$PS" -NoProfile -ExecutionPolicy Bypass -File '<repo-checkout>\scripts\verify-bridge-guards.ps1'
 #
 # Checks (PASS/FAIL per line, exit code = number of failures):
 #   1   GET  /shell/state (valid Host)                -> 200

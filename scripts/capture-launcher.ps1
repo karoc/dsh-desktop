@@ -2,7 +2,7 @@
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File capture-launcher.ps1 [-Title "..."] [-OutDir "..."] [-N 40] [-IntervalMs 350]
 param(
   [string]$Title = "DSH Smoothly Desktop Dev",
-  [string]$OutDir = "<dev-root>\_shots\launcher",
+  [string]$OutDir = "$env:TEMP\dsh-desktop-shots\launcher",
   [int]$N = 40,
   [int]$IntervalMs = 350,
   [switch]$DismissBanner

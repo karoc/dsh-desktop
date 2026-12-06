@@ -27,7 +27,7 @@ param(
   [Parameter(Mandatory = $true)][ValidateSet("dump", "shot", "invoke", "click", "hover", "windows", "text")][string]$Action,
   [string]$Key = "",
   [string]$Name = "",
-  [string]$Out = "<dev-root>\_shots\dev-ui.png",
+  [string]$Out = "$env:TEMP\dsh-desktop-shots\dev-ui.png",
   [string]$Title = "DSH Smoothly Desktop Dev",
   [int]$Max = 60,
   # Window role: "main" = the shell's main window (exact $Title); "other" = any

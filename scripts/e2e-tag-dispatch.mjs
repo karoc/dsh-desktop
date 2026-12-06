@@ -41,7 +41,7 @@
 // 退出码：0 = 全部断言成立；1 = E2E/断言/清理失败；2 = 用法或 preflight 不满足（环境未就绪，不是 E2E 缺陷）；
 //         130/143 = 被 SIGINT/SIGTERM 中断（已尽力清理）。
 //
-// 证据 JSON 的字段说明见 docs/e2e-tag-dispatch.md；测试见 scripts/test-e2e-tag-dispatch.mjs。
+// 证据 JSON 的字段说明见脚本内 emitEvidence；测试见 scripts/test-e2e-tag-dispatch.mjs。
 import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -216,7 +216,7 @@ const LIMITATIONS = [
   '「默认心跳看不见非 v tag」的证据来自一次显式 dry_run dispatch（不是等 10 分钟 timer），断言的是 tag-dispatch 扫描过滤语义在真实仓库上成立；若并发 timer run 先完成，取到的可能是它——对「默认模式看不见该 tag」这个结论等价。',
   'cancelled workflow run **不能删除**（GitHub API 403），会作为不可清理残留留在仓库的 Actions 历史里（证据 JSON 的 residual_runs 登记）。',
   '未覆盖 tag-dispatch 的 cooldown 分支：E2E 用 only_tag 首次派发，policy 走 dispatch 路径；冷却/触顶分支由 scripts/test-automation-gates.mjs 的 flow 组与 test-tag-dispatch-policy.mjs 覆盖。',
-  '细粒度 PAT 的实际权限不能经 GitHub API 读出（GH_TOKEN 不暴露 scope），preflight 只能证明「读」可用；Actions: write / Contents:write 是运行前置（见 docs/e2e-tag-dispatch.md），写权限不足会在 dispatch 或 cleanup 处以失败暴露。',
+  '细粒度 PAT 的实际权限不能经 GitHub API 读出（GH_TOKEN 不暴露 scope），preflight 只能证明「读」可用；Actions: write / Contents:write 是运行前置（见脚本头注释与 scripts/test-e2e-tag-dispatch.mjs），写权限不足会在 dispatch 或 cleanup 处以失败暴露。',
 ]
 
 const nowIso = () => new Date().toISOString()

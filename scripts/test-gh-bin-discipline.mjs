@@ -10,7 +10,7 @@
 //   ① `scripts/**/*.mjs` 不得把 `GH_BIN` 缺省成裸 `gh`（`??` 与等价的 `||` 都算；命中列 file:line）；
 //   ② 已知 gh 消费者（dsh-watch / dsh-release-autopilot / dsh-sla-report / dsh-doctor）必须把缺省值
 //      解析到仓库内的 `scripts/gh`（删掉兜底、退回裸 `gh` 都判红）；
-//   ③ 仓库里给出的 systemd unit 模板（脚本头注释 / README / docs 的 fenced block）只要 `ExecStart=`
+//   ③ 仓库里给出的 systemd unit 模板（脚本头注释 / README / CONTRIBUTING 的 fenced block）只要 `ExecStart=`
 //      启动上述脚本，就必须显式 `Environment=GH_BIN=…/scripts/gh` —— 不能缺，也不能是裸 `gh`。
 //
 // 为什么需要 ③：仓库**不托管** `.service` / `.timer` 文件（模板只写在文档与头注释里，真正安装的是
@@ -172,7 +172,7 @@ check('自检：unit 模板判据能红也能绿（防恒假/恒真）', () => {
 })
 
 check('③ 文档/头注释里的 systemd unit 模板给 gh 消费者显式 GH_BIN=scripts/gh', () => {
-  const mdFiles = [join(ROOT, 'README.md'), join(ROOT, 'CONTRIBUTING.md'), ...listFiles(join(ROOT, 'docs'), '.md')]
+  const mdFiles = [join(ROOT, 'README.md'), join(ROOT, 'CONTRIBUTING.md')]
   const scriptFiles = listFiles(join(ROOT, 'scripts'), '.mjs').filter((p) => p !== SELF)
   const blocks = []
   for (const file of mdFiles) {

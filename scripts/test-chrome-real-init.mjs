@@ -100,7 +100,8 @@ console.log(`  使用活动 dsh 页面（来源 ${urlSource}）: ${mask(url)}`)
 
 const require = createRequire(import.meta.url)
 let chromium
-try { ({ chromium } = require('/home/<user>/node_modules/playwright')) } catch { try { ({ chromium } = require('playwright')) } catch { console.log('SKIP: 本机没有 playwright'); process.exit(0) } }
+const pwModule = process.env.PLAYWRIGHT_MODULE || 'playwright'
+try { ({ chromium } = require(pwModule)) } catch { console.log('SKIP: 本机没有 playwright（可用 PLAYWRIGHT_MODULE 指向模块路径）'); process.exit(0) }
 
 const code = readFileSync(CHROME, 'utf8')
 

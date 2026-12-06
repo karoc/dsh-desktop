@@ -105,7 +105,7 @@ import {
   appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -143,8 +143,9 @@ const BUMP_GAPS = [
   '克隆是 `--local --shared`（对象库共享真实仓库的 .git/objects，只读），且克隆里没有 node_modules —— dsh-adapt 第 7 步直接跑 node，本机实测无需依赖；CI 上等价命令会跑 npm test。',
   '真实仓库的 manager / README / 夹具只做"未改动"自证；bump 不验证"抬地板后真实仓库仍能被 CI 接受"（那要等真实提交后的门禁）。',
 ]
-/** 真实（热）runtime 默认路径：dev 壳的数据目录。可用 --warm-store 覆盖。 */
-const DEFAULT_WARM_RUNTIME = '/mnt/c/Users/<user>/AppData/Roaming/dsh.smoothly.desktop.dev/runtime'
+/** 真实（热）runtime 的缺省占位：真实路径随平台/用户名而异，默认值不写死任何人的本机路径。
+ *  跑 bump / upgrade 场景或需要热 store 时，用 --warm-store 指向本机 dev runtime。 */
+const DEFAULT_WARM_RUNTIME = join(homedir(), 'dsh-desktop-rehearse-warm-runtime')
 /** install-status done 之后额外等这么久，让收尾（profile bundles 补回 / 升级标记）走完；
  *  期间一旦看到 `launching dsh web` 立即终止（逃逸线，绝不让 supervise 起服务）。 */
 const POST_INSTALL_GRACE_MS = 2000

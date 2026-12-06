@@ -149,7 +149,6 @@ const loadPlaywright = () => {
   const candidates = [
     process.env.PLAYWRIGHT_MODULE,
     'playwright',
-    '/home/<user>/node_modules/playwright',
     process.env.APPDATA ? join(process.env.APPDATA, 'npm', 'node_modules', 'playwright') : null,
   ].filter(Boolean)
   const tried = []

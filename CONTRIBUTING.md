@@ -128,8 +128,8 @@ node scripts/audit-preinstalled.mjs
 
 ## 开发版（同机并存调试）
 
-开发版只本地构建（`<dev-root>\dsh-desktop-dev`，`npm run bundle:dev`），**不上 GitHub Actions**，
-GitHub 只承载正式版。详见 README「开发版」小节与 `dsh-desktop-shell-dev` Skill。
+开发版只本地构建（本地工作树路径自定，例如 `<dev-worktree>`；`npm run bundle:dev`），**不上 GitHub Actions**，
+GitHub 只承载正式版。详见 README「开发版」小节与维护者内部排障技能（不随仓库分发）。
 
 ## gh token（按项目隔离）
 
@@ -162,9 +162,8 @@ gh CLI 默认读全局 `~/.config/gh/hosts.yml`。本项目使用**项目专用 
 
 ## 自动化链路的运维契约（A1 / A3 / A4 / A5 / A6 / A8 / A9）
 
-依据 `docs/2026-10-24-alerting-and-idempotency-patterns.md` 的采用清单。这一节只写**判据和命令**
-（"现在的事实 + 自己怎么验"）；为什么这样设计、放弃了什么，见该文档与
-`.agents/notes/implemented/architecture/` 下的 Note。
+这一节只写**判据和命令**（"现在的事实 + 自己怎么验"）；为什么这样设计、放弃了什么，
+记录在维护者内部文档与 Agent Note 里（两者都不随本仓库分发）。
 
 | 层 | 现在的事实 | 自己怎么验 |
 |---|---|---|
@@ -188,12 +187,12 @@ gh CLI 默认读全局 `~/.config/gh/hosts.yml`。本项目使用**项目专用 
 2. 现有自动信号（watchdog / CI / fail-loud / issue）能覆盖吗？能 ⇒ 不新增人工步骤。
 3. 如果必须人工，是否真的是用户数据 / 凭据 / 外部硬件边界？不是 ⇒ 设计内有闭环；是 ⇒ 明确同意，不伪装成自动完成。
 
-推论：**人工检查点不是交付物**；PR/看板卡不得以「等待用户跑 X」作为完成条件（用户数据 / 凭据 / 外部硬件除外）。不要为一个不会改变决策的测量新增产品代码或发版。已有实例：P2 插件页预暖实验关闭（热态已证明壳侧预暖不可达，唯一路线是上游缓存）；24h soak / 云端 7 天统计 / timers 日历不再设人工检查点。详见 `.agents/notes/implemented/process/2026-12-02-automation-worthiness.md`。
+推论：**人工检查点不是交付物**；PR/看板卡不得以「等待用户跑 X」作为完成条件（用户数据 / 凭据 / 外部硬件除外）。不要为一个不会改变决策的测量新增产品代码或发版。已有实例：P2 插件页预暖实验关闭（热态已证明壳侧预暖不可达，唯一路线是上游缓存）；24h soak / 云端 7 天统计 / timers 日历不再设人工检查点。
 
 ## 知识沉淀
 
-- 改壳功能/新踩坑 → 更新 `.dsh/skills/dsh-desktop-shell-dev/SKILL.md`（加菜单、桥端点同步契约测试）
-- 非平凡改动 → Agent Note（`.agents/notes/implemented/<class>/`）+ 看板卡片（三字段齐全）
+- 改壳功能/新踩坑 → 更新维护者内部的排障技能（加菜单、桥端点同步契约测试）
+- 非平凡改动 → Agent Note 记录决策与取舍；用户向变更同时更新本文件 / README / CHANGELOG
 
 
 ## CI 里的度量作业（非必过）
@@ -266,7 +265,6 @@ app 提前退出即失败；超时打印进程/GL/日志诊断。历史教训写
 > 门槛数值、判据**都不会被要求同步任何文档（README / 本文件 / 方案文档都不查）。2026-10-19 那批
 > 「参数名与门槛文案漂移」能长期存活，结构原因就在这里：**门禁的覆盖面比"行为面"窄**。
 > 补白名单之前先想清楚哪些文件**真的需要**文档同步：README 是用户向真源，维护者向的自动化细节可以只由
-> 方案文档（`docs/2026-10-17-dsh-upgrade-automation-plan.md`）与 Agent Note 承载 —— 若要扩白名单，
+> 维护者内部方案文档与 Agent Note 承载 —— 若要扩白名单，
 > 应同时定义"改了它必须改哪份文档"，否则只是把假阴性换成假阳性。
 
-**板卡专属 PR**：只改 `KANBAN.json` 的 PR 会跳过 `check`/`test` 的重步骤（`cargo`/`npm test`），但两个必过检查仍照常上报（分支保护要求 `check`+`test`，用 `paths-ignore` 会让它们永不上报、PR 卡死 —— 所以是"作业照跑、步骤条件化"）。

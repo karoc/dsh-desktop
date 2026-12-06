@@ -6,8 +6,7 @@
 // exactly how the plugin-console copy lagged unnoticed (2026-09-06) and why the
 // sync discipline used to live in prose only.
 //
-// Pairs checked (all documented in skills/dsh-preinstalled-plugin-sync and
-// ENGINEERING-NOTES.md):
+// Pairs checked (the sync discipline lives in scripts/sync-resources.mjs):
 //   1. scripts/server-manager.mjs, scripts/proxy.mjs → src-tauri/resources/manager/
 //   2. plugins/<dir>            → src-tauri/resources/plugin/@dsh-desktop/<rel>
 //      where <rel> comes from the bundle's own package.json `name` (the source

@@ -789,7 +789,7 @@ function renderReadme({ now, entryNames }) {
     'Retention',
     '  The zip is yours: keep it only as long as the support case needs, then delete',
     '  it. Do not attach it to a public issue. Support deletes received bundles after',
-    '  the case is closed (see docs/privacy/2026-12-06-support-diagnostics.md).',
+    '  the case is closed.',
     '',
   ].join('\n')
 }

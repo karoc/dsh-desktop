@@ -10,10 +10,10 @@
 #   4. RECOVERABLE - POST /restart brings a fresh manager back
 #
 # ASCII only: PowerShell 5.1 decodes BOM-less UTF-8 files as ANSI, so non-ASCII
-# literals would be mangled (see .dsh/skills/dsh-desktop-shell-dev).
+# literals would be mangled (see the maintainers' internal skill; not shipped here).
 #
 # Usage (from WSL, after copying this file to a Windows-readable path):
-#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File <dev-root>\_scripts\verify-manager-guard.ps1 -Action all
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File <repo-checkout>\scripts\verify-manager-guard.ps1 -Action all
 param(
   [Parameter(Mandatory = $true)][ValidateSet("kill", "check", "status", "restart", "cleanup", "all")][string]$Action,
   [string]$Ident = "dsh.smoothly.desktop.dev",

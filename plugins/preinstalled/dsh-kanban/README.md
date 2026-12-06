@@ -250,7 +250,7 @@ The file shape is validated: a missing file reads as an empty board; a structura
 ### From a local dev checkout
 
 ```sh
-dsh plugin --profile web add /home/<user>/dsh-kanban
+dsh plugin --profile web add ~/dsh-kanban
 ```
 
 ### From npm (after publishing)

@@ -14,3 +14,10 @@ dist/
 # 既没被跟踪也没被忽略 ⇒ `git add -A` 会把它暂存进发布 PR。构建产物不入库。
 tools/iso8601-duration/build/
 dsh-support-*.zip
+
+# 本机开发记录与内部文档：仅保留在本地，不随仓库分发（2026-12-06 清树）
+KANBAN.json
+ENGINEERING-NOTES.md
+.agents/
+.dsh/
+docs/

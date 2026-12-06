@@ -6,7 +6,7 @@
 
 DSH Smoothly Desktop（**DSH SD**）把 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）打包成可独立运行的 Windows 桌面 App。
 
-- **dsh 更新由你决定**：启动时只检查 npm 上 `@deepseek-ai/dsh` 的稳定版（`latest` tag）与预发布（`next`/`alpha` tag），**不自动安装**。有新版时托盘菜单高亮「有更新 vX → 点击更新」，壳菜单「检查更新…」弹窗也能一键更新（含预发布，想升才升）；点一下即下载安装并自动重启。dsh 永远来自官方 npm 包（经内置 pnpm 安装），本地零改动。**唯一例外是版本地板**：壳要求 dsh ≥ `0.2.3-alpha.4`（0.1.6-alpha.2 起 dsh 才自带插件管理；随壳分发的预装插件要能被 dsh 的插件兼容门禁放行；`0.2.0-rc.1` / `0.2.0-rc.2` / `0.2.1-alpha.2` 三版都做过全面回归——overlay 目标行 / CLI / 客户端 seam 与槽位均成立、四个预装插件实机渲染正常；`0.2.3-alpha.4` 已完成静态契约核对（探针 GREEN：客户端 seam / CLI 开关 / native 白名单 / 预装 peer，`red 0 / yellow 0`）与安装链路演练（manager 启动期自动装到 rc.5），**随本次发布首次下发**（随包 `manager/server-manager.mjs` 同值）；dev 实机验收（`--canary`）要求检查窗口内新启动的 dev 壳，截至发版**尚未执行**。见 `docs/2026-09-25-shell-improvement-plan.md` §15），低于地板的运行时会先自动升到地板，失败则如实提示并继续启动。
+- **dsh 更新由你决定**：启动时只检查 npm 上 `@deepseek-ai/dsh` 的稳定版（`latest` tag）与预发布（`next`/`alpha` tag），**不自动安装**。有新版时托盘菜单高亮「有更新 vX → 点击更新」，壳菜单「检查更新…」弹窗也能一键更新（含预发布，想升才升）；点一下即下载安装并自动重启。dsh 永远来自官方 npm 包（经内置 pnpm 安装），本地零改动。**唯一例外是版本地板**：壳要求 dsh ≥ `0.2.3-alpha.4`（0.1.6-alpha.2 起 dsh 才自带插件管理；随壳分发的预装插件要能被 dsh 的插件兼容门禁放行；`0.2.0-rc.1` / `0.2.0-rc.2` / `0.2.1-alpha.2` 三版都做过全面回归——overlay 目标行 / CLI / 客户端 seam 与槽位均成立、四个预装插件实机渲染正常；`0.2.3-alpha.4` 已完成静态契约核对（探针 GREEN：客户端 seam / CLI 开关 / native 白名单 / 预装 peer，`red 0 / yellow 0`）与安装链路演练（manager 启动期自动装到 rc.5），**随本次发布首次下发**（随包 `manager/server-manager.mjs` 同值）；dev 实机验收（`--canary`）要求检查窗口内新启动的 dev 壳，截至发版**尚未执行**），低于地板的运行时会先自动升到地板，失败则如实提示并继续启动。
 - **插件管理在 dsh 自己的页面里**：dsh 0.1.6-alpha.2 起自带插件管理（Web 侧边栏 **Plugins** 页：安装/卸载/启用/停用/行级开关/构建脚本审批/插件配置页）。壳内不再有自建的插件管理窗口——dsh 起不来时用壳菜单「停用全部第三方插件…」自救（会先备份 profile `package.json`）。
 - **升级后自动清理残留嵌套包**：pnpm 的 hoisted 安装不清理上一版留下的嵌套目录，而 Node 解析嵌套副本优先于提升到根的新版 —— 实测 0.1.5-rc.2 → 0.1.6-alpha.2 后 `dsh-session-persistence-jsonl/node_modules/@deepseek-ai/*` 仍是旧版（不导出新版需要的 `./message-projections`）→ dsh 启动即崩。壳在**升级后与每次启动**都检查一次，只删版本与父包不一致的嵌套副本（不重建整棵树、不需要联网）。
 - **内置 Node 24 运行时**：安装包自带 Node（满足 dsh 的运行要求），用户机器无需装 Node。
@@ -77,7 +77,6 @@ plugins/dsh-client-preinstalled/
   client.js                浏览器半边：在官方插件页注册「预装插件」卡片
                            （plugins.item），列出 4 个预装插件的版本与入口
   index.js                 Node 半边：空实现（占位）
-.dsh/skills/               排障技能（Windows 桌面壳安装/启动调试方法论）
 .github/workflows/build.yml  windows-latest 出 NSIS；门禁：7z 断言 + runtime smoke；v* tag 发 Release
 LICENSE                   MIT
 ```
@@ -154,7 +153,7 @@ node_modules 符号链接树、写迁移标记、绝不上移覆盖已有新数�
 - 调试入口：顶栏「DSH Smoothly Desktop」→ 开发者模式（devtools）；`DSH_DESKTOP_REGISTRY` 等环境变量照常生效。
 - 卸载开发版只清开发版自己的数据（卸载器「删除应用程序数据」只作用于 dev 目录）。
 - 开发版版本号与正式版相同（tauri 要求 tauri.conf.json 与 Cargo.toml 版本一致，dev 配置不覆盖 version），以名称区分。
-- **构建流程约定**：开发版只在本地构建（固定目录 `<dev-root>\dsh-desktop-dev`），**不上 GitHub Actions**；GitHub 仓库与 Release 只承载正式版（正式版构建 = `npm run bundle`，CI 与本地一致）。
+- **构建流程约定**：开发版只在本地构建（本地工作树路径自定，例如 `<dev-worktree>`），**不上 GitHub Actions**；GitHub 仓库与 Release 只承载正式版（正式版构建 = `npm run bundle`，CI 与本地一致）。
 
 ## 本地验证（Linux 可跑的部分）
 
@@ -259,8 +258,7 @@ node scripts/server-manager.mjs \
 ### 页面交互：文件拖放与外链（2026-10-23 起）
 
 壳默认会把 WebView 的**页面级**行为拦在自己手里（Tauri/wry 的默认值），而壳没接管的那部分
-就是"点了没反应"的静默失效。这两处已按官方客户端对比调研（`docs/2026-10-23-official-client-adoption-review.md`
-的 A1/A2）修掉，并各配了一条会变红的门禁：
+就是"点了没反应"的静默失效。这两处已按官方客户端对比调研的 A1/A2 修掉，并各配了一条会变红的门禁：
 
 - **文件拖放**：主窗口 `dragDropEnabled: false` ⇒ 拖放交给 WebView 自己处理（HTML5 拖放），
   dsh 输入框的"文件或图片拖动到此处即可添加"恢复可用；壳**不再**挂 Tauri 的原生拖放处理器
@@ -403,7 +401,7 @@ userinfo（`https://user:pass@host` 的钓鱼形态）、反斜杠与超长串�
 死循环：2026-10-16 实测约 **160 次/秒**、单次事故 **25,708 行** `main page load`，CPU 打满、
 连危险动作确认窗都渲染不出来（触发条件很常见：dsh 启动失败 / 刚清过缓存 / 升级出错）。
 现在日志里有 `nav-guard: navigate -> … (attempt N)`；若看到 `main page load` 每秒成百上千行，
-就是这条兜底失控（排查手册见 `.dsh/skills/dsh-desktop-shell-dev/SKILL.md`）。
+就是这条兜底失控（排查方法在维护者内部技能里，不随仓库分发）。
 
 **导航兜底有终点，不再无限重载（源码审计 F1 修复）**：页面"真正可用"仍以客户端插件回连
 `/alive` 为准；若该信号始终缺失（插件被地板守卫隔离、环回桥绑定失败等），壳最多自动整页
@@ -657,7 +655,7 @@ MIT
   改动 —— 有就**大声告警一行**（点名文件 + 修复命令 `git -C <ROOT> switch main && git -C <ROOT> merge
   --ff-only origin/main`）后照常干活，退出码不变；`--strict-tree` 或 `DSH_TREE_GUARD=strict` 才停跑（exit 1）。
   **判据刻意不是 `HEAD == origin/main`**（发布合并后本地 ref 落后是常态，逐轮比会造成假警报，假警报等于没有
-  守卫）；`KANBAN.json` / `.agents` 记录层天然豁免。`git` 判断不了（非 git 树 / 解析不到 origin/main）报
+  守卫）；本机记录层（看板 / Agent Note，已被 `.gitignore` 排除）天然豁免。`git` 判断不了（非 git 树 / 解析不到 origin/main）报
   `unknown` 告警后继续 —— 不猜成漂移、也不静默通过。实现 `scripts/lib/tree-guard.mjs`（三入口共用），
   可失败性由 `scripts/test-tree-guard.mjs`（62 条断言）与 gates 的 watch/doctor 组守护。
 - **门禁自证**（`node scripts/test-automation-gates.mjs`，`npm test` 链上的一员，约 60s）：它覆盖的是
@@ -696,9 +694,9 @@ MIT
   再按 `head_branch == <tag>` 过滤（纵深防御；实测 tag 运行的 head_branch 就是 tag 名，2026-12-01 复核
   v0.29.0）；`head_branch` 为 null/缺失 ⇒ fail-closed 跳过（不盲派）。全链由 `test-automation-gates.mjs` 的
   `flow` 组用 gh 桩从 JSONL 跑到 dispatch 验证（`node scripts/test-automation-gates.mjs --only flow`）。
-  **无 push 路径 E2E**：`docs/e2e-tag-dispatch.md`（常驻 main 的 `e2e-create-release.yml` 用 `GITHUB_TOKEN` 建
+  **无 push 路径 E2E**：常驻 main 的 `e2e-create-release.yml` 用 `GITHUB_TOKEN` 建
   非 `v*` fixture release ⇒ `only_tag` 补派发 ⇒ 断言 bot 的 `workflow_dispatch` build run ⇒ finally 清理；
-  `node scripts/e2e-tag-dispatch.mjs --dry-run/--self-test`，契约由 `scripts/test-e2e-tag-dispatch.mjs` 守）。
+  `node scripts/e2e-tag-dispatch.mjs --dry-run/--self-test`，契约由 `scripts/test-e2e-tag-dispatch.mjs` 守。
 
 - **告警如何送达**（2026-10-20 起，`dsh-watch` / `dsh-sla-report` 共用）：这两个脚本的 issue 都是 bot
   （`GITHUB_TOKEN`）创建的，而 GitHub 的推送默认只覆盖「参与中 / 被 @ 提及 / 被赋值」的线程 ——
