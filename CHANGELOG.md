@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.32.1](https://github.com/karoc/dsh-desktop/compare/v0.32.0...v0.32.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **webview-debug:** open secondary windows under CDP ([aeb1ae3](https://github.com/karoc/dsh-desktop/commit/aeb1ae3d0162299872d431de6e2a597b69cbf79a))
+
 ## [0.32.0](https://github.com/karoc/dsh-desktop/compare/v0.31.0...v0.32.0) (2026-12-06)
 
 
