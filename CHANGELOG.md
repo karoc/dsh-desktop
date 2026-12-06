@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.31.0](https://github.com/karoc/dsh-desktop/compare/v0.30.2...v0.31.0) (2026-12-06)
+
+
+### Features
+
+* **privacy:** guard analytics, redact tokens, add consent diagnostics ([1ab41a8](https://github.com/karoc/dsh-desktop/commit/1ab41a8bf7e18915bb9e2b1192ab02ef6ae09840))
+
 ## [0.30.2](https://github.com/karoc/dsh-desktop/compare/v0.30.1...v0.30.2) (2026-12-05)
 
 
