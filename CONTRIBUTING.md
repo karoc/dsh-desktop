@@ -42,8 +42,8 @@
 > `cp scripts/git-hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`
 > 为什么需要它：2026-09-27 与 2026-10-04 两次误直推 `main`（第二次发生在纪律写进技能之后）——靠自觉不够。
 
-npm test                          # 全量 48 套（46 条 node + 1 条 `npm run` + 1 条 `[ -f … ]` 条件式；行为 + 契约 + 副本一致性 +
-                                  #   清单/补丁目标门禁 + 升级标记 + 自动化链路门禁自证 + gh 凭据纪律）
+npm test                          # 全量 49 套（47 条 node + 1 条 `npm run` + 1 条 `[ -f … ]` 条件式；行为 + 契约 + 副本一致性 +
+                                  #   清单/补丁目标门禁 + 升级标记 + 自动化链路门禁自证 + gh 凭据纪律 + 随包资源无本机路径）
 
 `scripts/test-silent-failures.mjs` 是**静默失效审计**：它扫描"销毁/写入类操作的结果被忽略"的站点（Rust `let _ = std::fs::remove|copy|write|rename|create_dir*`、`.ok()` 吞错、JS 空 catch），每个站点必须在本行或上一行带 `// fail-open-ok: <理由>`。它**先跑 4 个变异夹具自检再跑审计**（自检不过即失败），也可单独跑 `npm run audit:self-test` —— 恒真的门禁不算门禁。
 `scripts/test-bake-bridge-port.mjs` 守**"就地改写别人的源码"**这条路径：manager 把桥端口烘进插件 `client.js` 前，必须先用 `node:vm` 的 `Script` 编译候选（**与浏览器 `<script src>` 同语义**；`new Function` 与 `node --check` 都会放过脚本里非法的顶层 `return` —— 两个都实测过），编译不过就**保留原文件** + 留一行 `bridge port bake ABORTED`。同族的静态门禁在 `scripts/test-launcher-settings.mjs` 末尾：启动页 JS 里 `getElementById` 的每个 id 都必须在对应 HTML 里存在 —— 那个套件的 DOM 桩会**按需自动建元素**，所以光靠它测不出"HTML 里少了一个 id"（生产后果是 `null.addEventListener` 打死该页后续脚本，与顶栏事故同族）。
@@ -52,7 +52,7 @@ npm test                          # 全量 48 套（46 条 node + 1 条 `npm run
 
 **依赖面（2026-10-17 起是机制，不靠谁想起来）**：仓库已开启 Dependabot **漏洞告警** + **自动安全修复**（核验：`gh api -i /repos/<owner>/<repo>/vulnerability-alerts` 返回 204、`/automated-security-fixes` 返回 200；开启命令是同路径的 `-X PUT`），告警出现在仓库 Security 页、修复以 PR 自动开出。本地自查用 `npm audit --omit=dev`（当前 0 漏洞）。**为什么不把 `npm audit` 塞进 CI 必过**：它依赖 registry 网络，上游发一条与我们无关的 advisory 就会红掉整条 PR —— 门禁的信噪比比覆盖率更重要。
 
-**门禁可信度对照（`scripts/test-controls.mjs`，链上第 34 套，2026-12-05 扩到 18 条）**：光有断言不算门禁 —— 必须证明"注入真实缺陷它会红、还原它会绿"。当前 18 条覆盖：资源副本篡改／版本号篡改／manager 空 catch／tree-guard 忽略未提交改动／版本比较把正式版判成与同号预发布相等／logrotate 残留检查被关掉／地板守卫 overlay 丢弃与 patch 输入缺失／tag-dispatch 资产尾锚与 `--repo`／e2e 权限／导航兜底重载上限与 token 脱敏／托盘刷新清零、退回直接 reload、原生「重试加载」项、桥不可用通知，分别要求 copy-consistency、manifest、silent-failures、tree-guard、version-compare-parity、install-logrotate、plugin-floor、tag-dispatch-scan/-workflow、e2e、shell-chrome 变红（完整清单以脚本数组为准）。**约定**：新增或修改一个"守行为"的门禁，就同时给它加一条注入对照；确实不能加（例如纯静态文档门禁），在 PR 里写明理由 —— 否则没人知道这个门禁能不能失败。
+**门禁可信度对照（`scripts/test-controls.mjs`，链上第 40 套，2026-12-06 扩到 20 条）**：光有断言不算门禁 —— 必须证明"注入真实缺陷它会红、还原它会绿"。当前 20 条覆盖：资源副本篡改／版本号篡改／manager 空 catch／tree-guard 忽略未提交改动／版本比较把正式版判成与同号预发布相等／logrotate 残留检查被关掉／地板守卫 overlay 丢弃与 patch 输入缺失／tag-dispatch 资产尾锚与 `--repo`／e2e 权限／导航兜底重载上限与 token 脱敏／托盘刷新清零、退回直接 reload、原生「重试加载」项、桥不可用通知／随包资源注入本机 HOME 路径，分别要求 copy-consistency、manifest、silent-failures、tree-guard、version-compare-parity、install-logrotate、plugin-floor、tag-dispatch-scan/-workflow、e2e、shell-chrome、no-personal-paths 变红（完整清单以脚本数组为准）。**约定**：新增或修改一个"守行为"的门禁，就同时给它加一条注入对照；确实不能加（例如纯静态文档门禁），在 PR 里写明理由 —— 否则没人知道这个门禁能不能失败。
 
 `scripts/test-chrome-bootstrap.mjs`（链上紧随 `test-shell-chrome`）是**壳注入脚本"真实初始化路径"的纯 Node
 门禁**：`test-shell-chrome.mjs` 设了 `__DSH_CHROME_TEST__` ⇒ chrome 在 TEST_HOOK 处提前 return ⇒ 它后面那段
@@ -116,8 +116,12 @@ git fetch origin release-please--branches--main
 git checkout FETCH_HEAD
 node -e "…四处版本一致性…"        # package.json / .release-please-manifest.json / tauri.conf.json / Cargo.toml
 grep -n "^## \[<version>\]" CHANGELOG.md
-npm test                          # 48 条（另：npm run test:slow 跑安装卡死用例，约 3 分钟，不进 PR 门禁）
+npm test                          # 49 条（另：npm run test:slow 跑安装卡死用例，约 3 分钟，不进 PR 门禁）
 node scripts/audit-preinstalled.mjs
+#   ↑ dsh-kanban 的 skills/kanban-use/SKILL.md 是唯一**刻意**与已发布 tarball 不同的随包资产
+#     （SEC-4 清洗：示例里的内部工作区名换成通用占位符、skill-version 5→6）。audit 报的
+#     `content DRIFT` 与 sync `--check` 的非零 diff 都是预期；**别重新同步覆盖**——
+#     scripts/test-no-personal-paths.mjs 会在覆盖后立刻变红。
 ```
 
 四处版本一致 + CHANGELOG 有该版本段 + 门禁全绿，才 admin 合并。2026-09-22（v0.11.0）是第一次

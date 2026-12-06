@@ -1,6 +1,6 @@
 ---
 name: kanban-use
-skill-version: 5
+skill-version: 6
 description: "Use when creating, updating, or closing kanban board cards (board_list / board_add / board_update / board_remove), when the user states a multi-step plan or list of tasks that should outlive this turn, when resuming work in a workspace that has an open board, or when asked how the board should be used. Teaches the card-completeness discipline: every card carries why (rationale), rejected alternatives when a decision was made, and a done card is self-explanatory with all three what/why/rejected fields so the next session can pick the work up without asking."
 ---
 
@@ -64,7 +64,7 @@ description: "Use when creating, updating, or closing kanban board cards (board_
 完成时再补（收尾三字段齐备）：
 
 > board_update(id: "card-…", status: "done",
->   summary: "角标改为优先取当前会话 cwd 并订阅 sessions/workspaces feed，切换即时更新；3080 实测 jiuta→4、karoc→隐藏、切回→4",
+>   summary: "角标改为优先取当前会话 cwd 并订阅 sessions/workspaces feed，切换即时更新；实测当前工作区计数正确、其它工作区隐藏、切回后恢复",
 >   rationale: "……（如创建时已写则不必重写）",
 >   rejected: "……（如创建时已写则不必重写）",
 > )

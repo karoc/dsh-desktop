@@ -158,10 +158,11 @@ node_modules 符号链接树、写迁移标记、绝不上移覆盖已有新数�
 ## 本地验证（Linux 可跑的部分）
 
 ```bash
-npm test                 # 全量 48 套（46 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / product-analytics 隐私门禁 / 升级标记 /
+npm test                 # 全量 49 套（47 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / product-analytics 隐私门禁 / 升级标记 /
                          #   通知插件 / 控制面 / 代理 / 代理e2e / 启动页设置 / 壳顶栏契约 / 壳不吞页面原生行为
                          #   （拖放与外链，见下）/ 壳引导桩（纯 Node，无浏览器）/ 启动器扫动 / 请求头预算 /
-                         #   半截安装自愈 / 副本一致性 / 版本比较 parity /
+                         #   半截安装自愈 / 副本一致性 / **随包资源无本机路径**（scripts/test-no-personal-paths.mjs，
+                         #   9 条注入对照 + 1 条正向对照）/ 版本比较 parity /
                          #   **自动化链路门禁自证**（scripts/test-automation-gates.mjs，见「维护者」小节）/
                          #   **工作树漂移守卫**（scripts/test-tree-guard.mjs，62 条断言）/ **logrotate 安装守卫**
                          #   （scripts/test-install-logrotate.mjs，7 条断言 + 4 变异）/ **插件备份只挪不删**
@@ -561,7 +562,7 @@ MIT
   全量门禁（**跑链前先 sync 派生的 `Cargo.lock`**，与 CI 的 `test` 作业一致）。**任一步失败立即停**；
   `--runtime` 缺省时会尝试 dev 实例的固定 runtime 路径，**路径不存在且未显式给出 ⇒ 直接 exit 2**（不发车）。
   第 7 步（全量门禁）按 `package.json` 的 `test` 链**逐条直接跑 `node`**（不经 npm，与 `npm test` 是同一条链），
-  当前这条链 48 条里 46 条是 `node …` ⇒ 本机 46/46 真跑；剩下 1 条是 `npm run test:cargo-lock-sync`，另 1 条是条件式
+  当前这条链 49 条里 47 条是 `node …` ⇒ 本机 47/47 真跑；剩下 1 条是 `npm run test:cargo-lock-sync`，另 1 条是条件式
   （`[ -f scripts/test-version-compare-parity.mjs ] && …`，parity 套件尚未提供时只跳过自己）——
   这两条都不匹配 `^node`，因此本机会把它们**跳过并逐条列出**（CI 上由 `npm test` 真跑）。
   将来链上若出现别的非 node 条目（如 cargo），处理方式相同：默认容忍这种覆盖缺口，
