@@ -21,6 +21,8 @@
 //      时 chrome 条幅与重试都经桥、不可达，原生托盘是唯一恢复入口）
 //   ⑪ 桥测试钩子去掉 dev identity 守卫 ⇒ test-shell-bridge-testhook 必须红
 //      （R3：`webview-debug` + dev identifier 双重锁，正式版误带 feature 也必须拒绝 env）
+//   ⑫ 往随包资源注入本机 HOME 路径 ⇒ test-no-personal-paths 必须红
+//      （SEC-4：安装包曾把作者本机路径与内部工作区名发给每个用户；该门禁是这条约定的唯一守卫）
 //
 // 约定（2026-10-31 起）：新增/修改一个"守行为"的门禁，就同时给这里加一条注入对照；确实不能加（如纯静态
 // 文档门禁），在 PR 里写明理由。没有这一条，门禁本身的可失败性就没人验证。
@@ -220,6 +222,16 @@ const controls = [
       'if true { // mutation-control: 永远不发原生通知\n        return None;\n    }',
     ),
     suite: 'scripts/test-shell-chrome.mjs',
+  },
+  {
+    // SEC-4（2026-12-06）：随包 dsh-kanban 的 README/SKILL 曾带着作者本机 HOME 路径与内部
+    // 工作区名，安装包把这些发给了每个用户。往**真实随包资源**里注入一条本机路径，
+    // no-personal-paths 门禁必须立刻红（不是只检查源码里有没有那条正则）。注入值用虚构
+    // 用户名，避免对照代码本身再写进一个真名。
+    name: '往随包资源注入本机路径 ⇒ no-personal-paths 门禁必须红',
+    target: 'src-tauri/resources/preinstalled/dsh-kanban/README.md',
+    mutate: (s) => s + '\n<!-- mutation-control: /home/dshleak/projects/dsh-kanban -->\n',
+    suite: 'scripts/test-no-personal-paths.mjs',
   },
 ]
 
