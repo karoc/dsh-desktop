@@ -5422,13 +5422,19 @@ fn open_settings_window(app: &AppHandle) {
         let _ = w.set_focus();
         return;
     }
-    let _ = tauri::WebviewWindowBuilder::new(app, "settings", tauri::WebviewUrl::App("settings.html".into()))
+    let builder = tauri::WebviewWindowBuilder::new(app, "settings", tauri::WebviewUrl::App("settings.html".into()))
         .title(format!("{} — 代理设置", app.package_info().name))
         .inner_size(680.0, 720.0)
         .min_inner_size(520.0, 560.0)
         .resizable(true)
-        .center()
-        .build();
+        .center();
+    // webview-debug (#): wry creates a CoreWebView2Environment per window. The
+    // main window gets --remote-debugging-port; a secondary window with default
+    // args against the same user-data dir fails with 0x8007139F. Pass the same
+    // dev-only args here so settings/support windows remain openable under CDP.
+    #[cfg(all(windows, feature = "webview-debug"))]
+    let builder = builder.additional_browser_args(&webview_debug_browser_args(gpu_accel(&runtime_dir(app))));
+    let _ = builder.build();
 }
 
 // ── support diagnostics（报告问题…）：「预览 → 显式同意 → 只写本地」，永不上传 ──
@@ -5458,13 +5464,16 @@ fn open_support_window(app: &AppHandle) {
         let _ = w.set_focus();
         return;
     }
-    let _ = tauri::WebviewWindowBuilder::new(app, "support", tauri::WebviewUrl::App("support.html".into()))
+    let builder = tauri::WebviewWindowBuilder::new(app, "support", tauri::WebviewUrl::App("support.html".into()))
         .title(format!("{} — 报告问题", app.package_info().name))
         .inner_size(780.0, 860.0)
         .min_inner_size(560.0, 600.0)
         .resizable(true)
-        .center()
-        .build();
+        .center();
+    // Same dev-only WebView2 environment args as settings (see comment there).
+    #[cfg(all(windows, feature = "webview-debug"))]
+    let builder = builder.additional_browser_args(&webview_debug_browser_args(gpu_accel(&runtime_dir(app))));
+    let _ = builder.build();
 }
 
 /// Fixed output directory for support bundles: <app data>/support-bundles.

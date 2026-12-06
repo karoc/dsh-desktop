@@ -58,6 +58,14 @@ export function auditWebviewDebugSources({ cargoToml, packageJson, libRs, connec
   require(/fn apply_webview_debug_config\(/.test(libRs), 'apply_webview_debug_config must exist')
   require(/WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS/.test(libRs), 'lib.rs must set WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS')
   require(/window\.additional_browser_args\s*=\s*Some\(/.test(libRs), 'lib.rs must also set per-window additional_browser_args (wry always supplies its own)')
+  const secondaryWindows = ['fn open_settings_window(', 'fn open_support_window(']
+  for (const needle of secondaryWindows) {
+    const at = libRs.indexOf(needle)
+    const chunk = at === -1 ? '' : libRs.slice(at, at + 1800)
+    require(at !== -1, 'missing secondary-window builder ' + needle)
+    require(/#\[cfg\(all\(windows, feature = "webview-debug"\)\)\]/.test(chunk), needle + ' must gate its CDP args by compile-time feature')
+    require(/additional_browser_args\(&webview_debug_browser_args\(/.test(chunk), needle + ' must pass the same WebView2 args as the main window (secondary windows otherwise fail 0x8007139F)')
+  }
   require(/identifier != WEBVIEW_DEBUG_PROD_IDENTIFIER/.test(libRs), 'production identifier guard missing (misconfigured feature build must not open the port)')
   require(/--remote-debugging-port=\{WEBVIEW_DEBUG_PORT\}/.test(libRs), 'browser args must use the fixed WEBVIEW_DEBUG_PORT')
   require(/if\s*!\s*gpu\s*\{[\s\S]{0,200}?--disable-gpu/.test(libRs), 'GPU-off must append --disable-gpu (GPU policy preserved)')
@@ -137,6 +145,17 @@ check('negative control: enabling the feature for release bundle is caught', () 
   pkg.scripts.bundle = `${pkg.scripts.bundle} --features webview-debug`
   const result = auditWebviewDebugSources({ ...sources, packageJson: JSON.stringify(pkg) })
   assert.equal(result.ok, false, 'audit must reject a release bundle that enables webview-debug')
+})
+
+check('negative control: dropping secondary-window CDP args is caught', () => {
+  const mutated = sources.libRs.replace(
+    'let builder = builder.additional_browser_args(&webview_debug_browser_args(gpu_accel(&runtime_dir(app))));\n    let _ = builder.build();',
+    'let _ = builder.build();',
+  )
+  assert.notEqual(mutated, sources.libRs, 'mutation fixture must actually change lib.rs')
+  const result = auditWebviewDebugSources({ ...sources, libRs: mutated })
+  assert.equal(result.ok, false, 'audit must detect secondary-window args regression')
+  assert.ok(result.failures.some((f) => f.includes('secondary') || f.includes('0x8007139F')), result.failures.join('; '))
 })
 
 check('negative control: making webview-debug a default feature is caught', () => {
