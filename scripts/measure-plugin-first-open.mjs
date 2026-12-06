@@ -13,8 +13,9 @@
 //
 // 用法（Linux，token 自动取）：
 //   node scripts/measure-plugin-first-open.mjs --runs 5 --out /tmp/plugin-first-open-linux.json
-// Windows（用户手工跑，URL 从壳的 runtime\\manager.log 取）：
-//   node scripts/measure-plugin-first-open.mjs --url-file <runtime>\\manager.log --runs 5 --out plugin-first-open-windows.json
+// Windows（用户手工跑）：token 不再落 manager.log（P0 脱敏后只有 ?<redacted>），
+//   用 --url 传受保护渠道拿到的带 token URL（或指向 0600 凭据文件的 --url-file），不要从日志取：
+//   node scripts/measure-plugin-first-open.mjs --url "<带 token 的 URL>" --runs 5 --out plugin-first-open-windows.json
 // 自检（负向对照：注入 3s 延迟，脚本必须报出 ~3s，而不是静默通过）：
 //   node scripts/measure-plugin-first-open.mjs --runs 2 --inject-delay-ms 3000
 //
@@ -41,7 +42,7 @@ const HELP = [
   'measure-plugin-first-open — dsh web Plugins 页首开测量（Playwright）',
   '',
   '  --url <url>              带 token 的 dsh web URL（与 --url-file 二选一；默认取 ~/.local/bin/dsh-web-url）',
-  '  --url-file <path>        从文件里取最后一条带 token 的 URL（Windows 可指向壳的 runtime\\manager.log）',
+  '  --url-file <path>        从受保护文件里取最后一条带 token 的 URL（manager.log 已脱敏，不能再用）',
   '  --runs <n>               测量次数（默认 5）',
   '  --out <path>             报告路径（默认 plugin-first-open-<platform>.json）',
   '  --dsh-version <v>        指定 dsh 版本（默认从页面 UI 读）',
@@ -100,10 +101,19 @@ const parseArgs = (argv) => {
 const URL_RE = /https?:\/\/[^\s'\"<>]+/g
 
 const readUrlFromFile = (path) => {
-  const hits = readFileSync(path, 'utf8').match(URL_RE)
+  const text = readFileSync(path, 'utf8')
+  const hits = text.match(URL_RE)
   if (!hits || hits.length === 0) throw new Error(path + ' 里没有找到 http(s) URL')
-  // manager.log 是追加写：优先取最后一条带 token 的（当前进程的启动 URL）。
+  // 追加写文件：优先取最后一条带 token 的（当前进程的启动 URL）。
   const withToken = hits.filter((h) => h.includes('token='))
+  // 旧流程把 --url-file 指向 manager.log；P0 脱敏后那里只有 ?<redacted>。
+  // 明确报错，避免拿无 token URL 去跑再得到一串 401/超时的误导性失败。
+  if (withToken.length === 0 && /dsh web: http:\/\/127\.0\.0\.1:\d+\/\?<redacted>/.test(text)) {
+    throw new Error(
+      path + ' 是已脱敏的 manager.log：启动 token 不再落日志。' +
+        '请用 --url 传入受保护渠道的 URL，或 --url-file 指向 0600 凭据文件（如 ~/.dsh/web-url）。',
+    )
+  }
   return withToken.length > 0 ? withToken[withToken.length - 1] : hits[hits.length - 1]
 }
 
@@ -113,7 +123,7 @@ const readUrlFromHelper = () => {
     throw new Error(
       '找不到 ' + helper + '，也没有给 --url / --url-file。' +
         ' Linux: 用 ~/.local/bin/dsh-web-url 取带 token 的 URL；' +
-        'Windows: 用 --url-file 指向壳的 runtime\\manager.log。',
+        'Windows: 用 --url 传入受保护渠道的带 token URL（manager.log 自 0.30.3 起只有 ?<redacted>，不能再用）。',
     )
   }
   return execFileSync(helper, { encoding: 'utf8', timeout: 15000 }).trim()

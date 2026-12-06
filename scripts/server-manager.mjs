@@ -138,8 +138,27 @@ const args = parseArgs(process.argv.slice(2))
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n')
 }
+// ── log redaction (bearer start token) ─────────────────────────────────────
+// dsh announces its live URL as `dsh web: http://127.0.0.1:<port>/?token=<bearer>`
+// (0.1.2-rc.1+). Child stdout/stderr lines flow through log(), which appends to
+// <runtime>/manager.log and streams to the shell log UI — without redaction the
+// start token (a bearer credential that opens the authenticated dsh page) is
+// persisted on disk and ends up in issue reports. ONLY the text handed to log()
+// is redacted: the {t:'url'} event, currentUrl and watchdogUrl keep the real URL,
+// because navigation and the liveness probe need the credential. The whole
+// `?token=…` parameter is replaced (not just its value) so manager.log contains
+// neither the credential nor a misleading `token=` fragment that a log scanner
+// would flag. Both manager copies (scripts/ and src-tauri/resources/manager/)
+// must stay byte-identical.
+const TOKEN_QUERY_RE = /([?&])token=[^&#\s"'<>]*/gi
+const BEARER_RE = /(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi
+function redactSecrets(line) {
+  return String(line ?? '')
+    .replace(TOKEN_QUERY_RE, '$1<redacted>')
+    .replace(BEARER_RE, '$1<redacted>')
+}
 function log(line) {
-  const s = String(line ?? '').replace(/\s+$/g, '')
+  const s = redactSecrets(line).replace(/\s+$/g, '')
   if (!s) return
   emit({ t: 'log', line: s.length > 2000 ? s.slice(0, 2000) + '…' : s })
   // Persistent side-channel: <runtime>/manager.log survives even if events

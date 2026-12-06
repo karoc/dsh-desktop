@@ -15,10 +15,11 @@
 //   ⑤ **自愈可失败对照**：把宿主从 body 移除（模拟 dsh SPA 重渲染 body）后必须重挂 + 报 remount。
 //      这一条是 0.18.0 事故的直接判据：那一版的 MutationObserver 位于致命行之后、永不执行
 //      ⇒ 顶栏一旦被清掉就再也不回来（实测 0.18.0 在此处变红）。
-// 没有可用的活动页面时**显式 SKIP**（exit 0 并打印原因），不伪装通过。
-import { readFileSync, existsSync } from 'node:fs'
+// 没有可用的活动页面 / 没有可用浏览器时**显式 SKIP**（exit 0 并打印原因），不伪装通过。
+import { readFileSync, existsSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'
+import { homedir } from 'node:os'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -27,22 +28,44 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 // （2026-10-16 用它把 0.18.0 的事故版拉进来验过：那版在自愈/上报两条上都失败。）
 const CHROME = process.env.DSH_CHROME_FILE || join(ROOT, 'src-tauri', 'resources', 'ui', 'shell-chrome.js')
 const mask = (s) => String(s).replaceAll(/token=[^\s"'&]+/g, 'token=<masked>')
+// 活动页面的凭据来源（2026-12-06 起 manager.log 不再含 token）：
+// manager.log 是长期留存、会被贴进 issue 的 support 工件；P0 修复后里面只写
+// `?token=<redacted>`。本自检**绝不从日志取凭据**，只接受：
+//   1) --url <url> / DSH_WEB_URL：显式传入（Windows 真机 / 手动验收）；
+//   2) DSH_WEB_URL_FILE 或本机约定 ~/.dsh/web-url（dsh-web.service 启动时以 0600
+//      落盘）—— 受保护的凭据旁路，不是日志，也不进 issue 附件。
+// 可失败：显式 URL 不可达 ⇒ FAIL（不伪装 SKIP）；没有来源/都不可达 ⇒ SKIP 并说明怎么提供。
+const LOOPBACK_URL = /^http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+$/
 
-function liveUrl(logPath) {
-  if (!existsSync(logPath)) return null
-  const log = readFileSync(logPath, 'utf8')
-  const urls = [...log.matchAll(/^(\S+) .*dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/gm)]
-  return urls.length ? urls[urls.length - 1][2] : null
+function readProtectedUrlFile(path, source) {
+  if (!path || !existsSync(path)) return null
+  try {
+    // 0600 是约定；只提示不拒绝（Windows 没有 POSIX 权限位，WSL 读 /mnt/c 也不适用）。
+    if (process.platform !== 'win32') {
+      const mode = statSync(path).mode & 0o777
+      if (mode & 0o077) console.log(`  ⚠ ${source} 权限是 0${mode.toString(8)}，建议 0600`)
+    }
+    const line = readFileSync(path, 'utf8').split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? ''
+    if (!LOOPBACK_URL.test(line)) {
+      console.log(`  ⚠ ${source} 不是环回 dsh web URL（内容不打印）`)
+      return null
+    }
+    return { url: line, source }
+  } catch (err) {
+    console.log(`  ⚠ ${source} 读取失败：${err.code ?? err.message}`)
+    return null
+  }
 }
 
-const candidates = [
-  '/mnt/c/Users/<user>/AppData/Roaming/dsh.smoothly.desktop/runtime/manager.log',
-  '/mnt/c/Users/<user>/AppData/Roaming/dsh.smoothly.desktop.dev/runtime/manager.log',
-  'C:/Users/<user>/AppData/Roaming/dsh.smoothly.desktop/runtime/manager.log',
-]
-// 2026-10-17：**必须探活再选**。原来只取"最后一条日志里的 URL" —— 壳重启/退出后日志里
-// 留着旧端口，于是本自检会去连一个死端口并抛导航异常（实测发生过一次假失败）。现在按
-// "每个日志的最后一条往前回溯，取第一个真的能应答 HTTP 的地址"。
+const explicit = []
+const argIndex = process.argv.indexOf('--url')
+if (argIndex >= 0 && process.argv[argIndex + 1]) explicit.push({ url: process.argv[argIndex + 1], source: '--url' })
+if (process.env.DSH_WEB_URL) explicit.push({ url: process.env.DSH_WEB_URL, source: 'DSH_WEB_URL' })
+const fileSource = process.env.DSH_WEB_URL_FILE ? 'DSH_WEB_URL_FILE' : '~/.dsh/web-url'
+const fileEntry = readProtectedUrlFile(process.env.DSH_WEB_URL_FILE || join(homedir(), '.dsh', 'web-url'), fileSource)
+
+// 2026-10-17：**必须探活再选**。壳重启/退出后旧端口可能已死，连死端口会抛导航异常
+// （实测发生过一次假失败）。任何 HTTP 状态码都算可达（401 也证明服务在听）。
 async function reachable(u) {
   try {
     const ctl = AbortSignal.timeout(2500)
@@ -50,23 +73,30 @@ async function reachable(u) {
     return r.status > 0
   } catch { return false }
 }
-let url = null
-for (const log of candidates) {
-  if (!existsSync(log)) continue
-  const urls = [...readFileSync(log, 'utf8').matchAll(/^\S+ .*dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/gm)]
-    .map((m) => m[1])
-    .reverse()
-    .slice(0, 4)
-  for (const u of urls) {
-    if (await reachable(u)) { url = u; break }
-  }
-  if (url) break
+
+let chosen = null
+for (const c of explicit) {
+  if (await reachable(c.url)) { chosen = c; break }
+  console.log(`  候选不可达：${c.source} ${mask(c.url)}`)
 }
-if (!url) {
-  console.log('SKIP: 没有可用的活动 dsh 页面（本机 dsh 未运行 / 日志里的地址都不可达）—— 本自检只在本机真机环境下有意义')
+// 显式凭据不可达 ⇒ 立即 FAIL，不悄悄回退到默认文件（否则"我传了 URL"会变成假绿）。
+if (!chosen && explicit.length) {
+  console.error(`FAIL: 显式提供的 dsh web URL 不可达（${explicit.map((c) => c.source).join(', ')}）—— 不伪装通过`)
+  process.exit(1)
+}
+if (!chosen && fileEntry) {
+  if (await reachable(fileEntry.url)) chosen = fileEntry
+  else console.log(`  候选不可达：${fileEntry.source} ${mask(fileEntry.url)}`)
+}
+if (!chosen) {
+  console.log('SKIP: 没有可用的活动 dsh 页面（本机 dsh 未运行 / 凭据不可达）—— 本自检只在本机真机环境下有意义')
+  console.log('      提供方式：DSH_WEB_URL=<带 token 的 URL> npm run test:chrome-real，')
+  console.log('      或写入 0600 文件后设置 DSH_WEB_URL_FILE（默认 ~/.dsh/web-url）。')
   process.exit(0)
 }
-console.log(`  使用活动 dsh 页面: ${mask(url)}`)
+const url = chosen.url
+const urlSource = chosen.source
+console.log(`  使用活动 dsh 页面（来源 ${urlSource}）: ${mask(url)}`)
 
 const require = createRequire(import.meta.url)
 let chromium
@@ -107,7 +137,26 @@ const prefix = `window.__DSH_BRIDGE_PORT__=${JSON.stringify(String(stubPort))};`
 const contractOn = 'window.__DSH_TITLEBAR_CONTRACT__=true;'
 const stagesOf = () => reports.map((d) => d.split(' ')[0])
 
-const browser = await chromium.launch()
+/** Playwright 的异常信息常带完整导航 URL；统一打码，避免启动 token 进 CI 日志。 */
+async function gotoMasked(page, target) {
+  try { await page.goto(target, { waitUntil: 'domcontentloaded' }) }
+  catch (err) { throw new Error(`goto failed: ${mask(String(err?.message ?? err))}`) }
+}
+
+// 宿主没跑过 `playwright install` 时退到系统 Chrome（只影响本自检，不改被测壳）；
+// 两者都没有才算 SKIP，避免"环境缺浏览器"被误读成 chrome 实现失败。
+async function launchBrowser() {
+  try { return await chromium.launch() }
+  catch (errBundled) {
+    try { return await chromium.launch({ channel: 'chrome' }) }
+    catch (errSystem) {
+      console.log(`SKIP: 本机没有可用的 Chromium/Chrome（playwright install 未跑；system: ${errSystem.message.split('\n')[0]}）`)
+      process.exit(0)
+    }
+  }
+}
+
+const browser = await launchBrowser()
 
 // 2026-10-15 扩充：壳用 `w.eval` 注入，可能发生在**页面还没有 body** 的早期（WebView2 导航时序）。
 // 因此这里额外用 addInitScript 复现"最早期注入"——原先 chrome 在这里抛
@@ -117,7 +166,7 @@ await ctxEarly.addInitScript({ content: prefix + contractOn + code })   // 最�
 const pageEarly = await ctxEarly.newPage()
 const earlyErrors = []
 pageEarly.on('pageerror', (e) => earlyErrors.push(mask(String(e.message).split('\n')[0])))
-await pageEarly.goto(url, { waitUntil: 'domcontentloaded' })
+await gotoMasked(pageEarly, url)
 await pageEarly.waitForTimeout(9000)
 const earlyInfo = await pageEarly.evaluate(() => {
   const host = document.getElementById('dsh-shell-chrome')
@@ -145,7 +194,7 @@ await ctx.addInitScript({ content: prefix + contractOn })
 const page = await ctx.newPage()
 const errors = []
 page.on('pageerror', (e) => errors.push(mask(String(e.message).split('\n')[0])))
-await page.goto(url, { waitUntil: 'domcontentloaded' })
+await gotoMasked(page, url)
 await page.waitForTimeout(9000)
 for (const t of ['继续', '稍后配置', 'Continue']) { const x = page.locator(`button:text-is("${t}")`); if (await x.count()) { await x.first().click().catch(() => {}); break } }
 await page.waitForTimeout(2000)

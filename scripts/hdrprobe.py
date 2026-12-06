@@ -12,8 +12,10 @@ Symptom it explains: the client-plugin batch URL is the only >1 KB URL on the
 dsh page (~2.8 KB with ~68 plugins), so it is the first request to cross the
 budget; its 431 makes every client plugin fail to import.
 
-Usage (the dsh web URL and token are printed by the manager / stored in
-`<runtime>/manager.log` as `dsh web: http://127.0.0.1:<port>/?token=...`):
+Usage (manager.log keeps the port but NOT the token: since the P0 redaction it
+only shows `dsh web: http://127.0.0.1:<port>/?<redacted>`. Take the token from
+a protected credential source such as `~/.dsh/web-url` / `dsh-web-url --token`,
+or pass `--cookie` directly — never extract it from a log):
 
     python3 scripts/hdrprobe.py --port 63736 --token <token>
     python3 scripts/hdrprobe.py --port 63736 --cookie "dsh-auth-...=v1...."
@@ -101,8 +103,8 @@ def send(path: str, port: int, cookie: str | None = None, pad_bytes: int = 0):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", type=int, required=True, help="dsh web port (from manager.log)")
-    ap.add_argument("--token", help="token from the dsh web URL (exchanged for a cookie)")
+    ap.add_argument("--port", type=int, required=True, help="dsh web port (manager.log's dsh web line keeps the port; the token is redacted there)")
+    ap.add_argument("--token", help="token from a protected credential source (e.g. ~/.dsh/web-url), exchanged for a cookie; never from manager.log")
     ap.add_argument("--cookie", help="use this cookie directly instead of --token")
     args = ap.parse_args()
 

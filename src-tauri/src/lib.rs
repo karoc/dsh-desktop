@@ -3868,6 +3868,118 @@ fn resource_paths(app: &AppHandle) -> Result<(std::path::PathBuf, std::path::Pat
     ))
 }
 
+/// Redact the bearer start token from the manager-to-stderr mirror.
+///
+/// manager emits {t:"url",url:"http://127.0.0.1:<port>/?token=<bearer>"} on
+/// stdout; that token is the credential that opens the authenticated dsh page.
+/// manager.log already replaces it (task-63), but this mirror used to print the
+/// raw protocol line to stderr — the remaining copy captured by headless smoke
+/// tests, dev consoles and CI. Only the MIRRORED TEXT is redacted: the raw
+/// trimmed line below is still parsed and navigated, so the internal protocol
+/// and navigation are unchanged.
+fn manager_stderr_mirror_line(line: &str) -> String {
+    format!("[dsh-desktop manager] {}", redact_token_query(line))
+}
+
+/// Replace ?token=... / &token=... with the same ?<redacted> marker manager.log
+/// uses. The key match is ASCII case-insensitive; the value ends at &, #, quotes,
+/// <, > or whitespace, so JSON strings stay well-formed and any following query
+/// parameters survive byte-for-byte.
+fn redact_token_query(text: &str) -> String {
+    const KEY: &[u8] = b"token=";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i + 1 + KEY.len() <= bytes.len() {
+        let starts_param = bytes[i] == b'?' || bytes[i] == b'&';
+        let is_token = starts_param && bytes[i + 1..i + 1 + KEY.len()].eq_ignore_ascii_case(KEY);
+        if is_token {
+            // Keep the ?/& so the redacted line still shows a parameter was removed.
+            out.push_str(&text[copied..=i]);
+            out.push_str("<redacted>");
+            let mut j = i + 1 + KEY.len();
+            while j < bytes.len() && !is_token_value_end(bytes[j]) {
+                j += 1;
+            }
+            copied = j;
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// End of a token value inside a mirrored protocol line: everything a JSON
+/// string or a query separator can start with. Control bytes cover space, tab,
+/// CR and LF; 0x27 is the ASCII apostrophe.
+fn is_token_value_end(byte: u8) -> bool {
+    byte <= b' ' || matches!(byte, b'&' | b'#' | b'"' | b'<' | b'>' | 0x27)
+}
+
+#[cfg(test)]
+mod manager_mirror_tests {
+    use super::{manager_stderr_mirror_line, redact_token_query};
+
+    const LIVE_EVENT: &str = r#"{"t":"url","url":"http://127.0.0.1:3080/?token=SECRET-TOKEN-A"}"#;
+
+    /// F14-stderr: the mirrored url event must not carry the start token.
+    /// Negative control: the raw mirrored line DOES contain it, so switching the
+    /// redactor to an identity function makes the first assertions below red.
+    #[test]
+    fn mirrored_url_event_never_carries_the_token() {
+        let raw = format!("[dsh-desktop manager] {LIVE_EVENT}");
+        assert!(
+            raw.contains("SECRET-TOKEN-A"),
+            "test sample must really carry a token, otherwise the assertion is vacuous"
+        );
+        let mirrored = manager_stderr_mirror_line(LIVE_EVENT);
+        assert!(
+            !mirrored.contains("SECRET-TOKEN-A"),
+            "stderr mirror leaked the start token: {mirrored}"
+        );
+        assert!(
+            !mirrored.contains("token="),
+            "stderr mirror still carries a token= fragment: {mirrored}"
+        );
+        assert_eq!(
+            mirrored,
+            r#"[dsh-desktop manager] {"t":"url","url":"http://127.0.0.1:3080/?<redacted>"}"#
+        );
+    }
+
+    #[test]
+    fn non_url_protocol_and_plain_lines_are_byte_identical() {
+        for line in [
+            r#"{"t":"log","line":"launching dsh web"}"#,
+            r#"{"t":"install-status","phase":"running"}"#,
+            "[dsh-desktop] plain note",
+        ] {
+            assert_eq!(
+                manager_stderr_mirror_line(line),
+                format!("[dsh-desktop manager] {line}"),
+                "non-token lines must stay byte-identical"
+            );
+        }
+    }
+
+    #[test]
+    fn token_boundaries_keep_json_and_following_params() {
+        let line = r#"{"t":"url","url":"http://127.0.0.1:3080/?token=abc123&next=1#frag"}"#;
+        assert_eq!(
+            redact_token_query(line),
+            r#"{"t":"url","url":"http://127.0.0.1:3080/?<redacted>&next=1#frag"}"#
+        );
+        // Empty value, mid-query &token=, and uppercase key are all covered.
+        assert_eq!(redact_token_query("x?token=&a=1"), "x?<redacted>&a=1");
+        assert_eq!(redact_token_query("x?TOKEN=SEKRET"), "x?<redacted>");
+        // Not a query parameter (prose) must not be mangled.
+        assert_eq!(redact_token_query("token=not-a-query"), "token=not-a-query");
+    }
+}
+
 /// Spawn the server-manager under the bundled Node and stream its events.
 fn start_server(app: &AppHandle) -> Result<(), String> {
     // 等启动期孤儿清理完成再拉起新服务树（防止后台 cleanup 误杀新起的
@@ -3986,7 +4098,10 @@ fn start_server(app: &AppHandle) -> Result<(), String> {
             }
             // Mirror the protocol to stderr too: headless smoke tests and
             // console debugging can observe the full chain without the webview.
-            eprintln!("[dsh-desktop manager] {trimmed}");
+            // The {t:"url"} line carries the bearer start token, so only the
+            // mirrored text is redacted; the raw line stays intact for the
+            // protocol parse and navigation below.
+            eprintln!("{}", manager_stderr_mirror_line(trimmed));
             // Manager protocol: JSON lines {"t":"url"|"log"|"down", ...}
             if let Ok(ev) = serde_json::from_str::<serde_json::Value>(trimmed) {
                 let t = ev.get("t").and_then(|v| v.as_str());

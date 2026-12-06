@@ -7,9 +7,13 @@
 //     pre-built fake dsh package (lib/bin.js included) into the runtime;
 //   * the manager must detect "installed but broken", remove it, reinstall,
 //     and successfully LAUNCH dsh.
+//   * P0 privacy regression (2026-12-06): the launched dsh announces a URL with
+//     a bearer token query. That token must never reach manager.log / log events,
+//     while the {t:'url'} protocol event and report-url re-emit it unchanged —
+//     navigation and the watchdog need the real credential.
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync, existsSync, mkdtempSync } from 'node:fs'
+import { mkdirSync, writeFileSync, existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -30,7 +34,10 @@ writeFileSync(join(fakeDshDir, 'package.json'), JSON.stringify({
   type: 'module',
   bin: { dsh: 'lib/bin.js' },
 }, null, 2))
-writeFileSync(join(fakeDshDir, 'lib', 'bin.js'), `console.log('dsh web: http://127.0.0.1:12345')\nsetInterval(() => {}, 1000)\n`)
+// 合成 token：manager.log 必须把它打码，而 {t:'url'} / report-url 必须保留原值。
+const SYNTHETIC_TOKEN = 'BROKEN-INSTALL-SYNTHETIC-TOKEN'
+const LIVE_URL = `http://127.0.0.1:12345/?token=${SYNTHETIC_TOKEN}`
+writeFileSync(join(fakeDshDir, 'lib', 'bin.js'), `console.log('dsh web: ${LIVE_URL}')\nsetInterval(() => {}, 1000)\n`)
 
 // ── fake pnpm: `pnpm install @deepseek-ai/dsh@X` copies the fake package ─────
 // Seeded at the runtime pnpm entry so ensurePnpm skips its npm bootstrap.
@@ -133,11 +140,43 @@ function killTree(pid) {
 process.on('exit', () => killTree(child.pid))
 
 let output = ''
-child.stdout.on('data', (b) => { output += String(b) })
+// stdout = JSON 协议行（用于断言 url/log 事件）；stderr = 人类可读噪声。
+const events = []
+let stdoutBuf = ''
+child.stdout.on('data', (b) => {
+  const chunk = String(b)
+  output += chunk
+  stdoutBuf += chunk
+  let nl
+  while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+    const line = stdoutBuf.slice(0, nl).trim()
+    stdoutBuf = stdoutBuf.slice(nl + 1)
+    if (!line) continue
+    try { events.push(JSON.parse(line)) } catch { /* 非协议噪声：不中断，但不会参与断言 */ }
+  }
+})
 child.stderr.on('data', (b) => { output += String(b) })
 
+const urlEvents = () => events.filter((e) => e.t === 'url' && typeof e.url === 'string')
+const waitFor = async (pred, timeoutMs) => {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (pred()) return true
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  return pred()
+}
+
 // Wait long enough for: gate → remove → pnpm install → launch → dsh "running".
-await new Promise((r) => setTimeout(r, 30_000))
+// The url event is the authoritative "dsh is up" signal; on timeout the
+// assertions below turn red (no fake green).
+const liveSeen = await waitFor(() => urlEvents().length >= 1, 30_000)
+// 壳首启可能丢首个 url 事件 ⇒ 主动索要 report-url；重发必须带真实 token
+// （导航/看护依赖它，只有写日志的文本被打码）。同时证明 currentUrl 未被改写。
+if (liveSeen) {
+  child.stdin.write('{"cmd":"report-url"}\n')
+  await waitFor(() => urlEvents().length >= 2, 3_000)
+}
 killTree(child.pid)
 registry.close()
 
@@ -151,13 +190,30 @@ show('lib/bin.js re-extracted', existsSync(join(runtime, 'node_modules', '@deeps
 show('no launch failure', !/launch failed:/.test(output))
 show('dsh stays running (URL reached)', /dsh web: http:\/\/127\.0\.0\.1:12345/.test(output))
 
+// ── P0 privacy: only the LOG text may be redacted; the URL event must be real ──
+const managerLogPath = join(runtime, 'manager.log')
+const managerLogText = existsSync(managerLogPath) ? readFileSync(managerLogPath, 'utf8') : ''
+const logEvents = events.filter((e) => e.t === 'log' && typeof e.line === 'string')
+const liveEvent = urlEvents()[0]
+const reEmitted = urlEvents()[1]
+show('url event keeps the real token URL (navigation state)', liveEvent?.url === LIVE_URL)
+show('report-url re-emits the real token URL (currentUrl)', reEmitted?.url === LIVE_URL)
+show('manager.log exists', managerLogText.length > 0)
+show('manager.log redacts the token', managerLogText.includes('?<redacted>') && !managerLogText.includes(SYNTHETIC_TOKEN) && !managerLogText.includes('token='))
+show('{t:"log"} events redact the token', logEvents.length > 0 && logEvents.every((e) => !e.line.includes(SYNTHETIC_TOKEN) && !e.line.includes('token=')))
+
 if (!/dsh missing or broken — installing automatically/.test(output)) { pass = false; console.error('FAIL: broken install was NOT treated as missing') }
 if (!/dsh 安装不完整（缺启动入口），将重新安装/.test(output)) { pass = false; console.error('FAIL: no repair log') }
 if (!/updated to 9\.9\.9-new/.test(output)) { pass = false; console.error('FAIL: reinstall did not succeed') }
 if (!/fake pnpm installed/.test(output)) { pass = false; console.error('FAIL: pnpm install stub never ran') }
 if (!existsSync(join(runtime, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))) { pass = false; console.error('FAIL: lib/bin.js not re-extracted') }
 if (/launch failed:/.test(output)) { pass = false; console.error('FAIL: launch still failed after repair') }
+if (liveEvent?.url !== LIVE_URL) { pass = false; console.error('FAIL: first url event lost the real token URL (navigation state regressed)') }
+if (reEmitted?.url !== LIVE_URL) { pass = false; console.error('FAIL: report-url did not re-emit the real token URL (currentUrl regressed)') }
+if (managerLogText.includes(SYNTHETIC_TOKEN)) { pass = false; console.error('FAIL: manager.log leaked the start token (P0)') }
+if (!managerLogText.includes('?<redacted>') || managerLogText.includes('token=')) { pass = false; console.error('FAIL: manager.log still carries a token query fragment (redaction incomplete)') }
+if (logEvents.some((e) => e.line.includes(SYNTHETIC_TOKEN) || e.line.includes('token='))) { pass = false; console.error('FAIL: a {t:"log"} event leaked the start token (P0)') }
 
-if (pass) console.log('\nPASS: broken install auto-repairs (pnpm) and dsh launches')
+if (pass) console.log('\nPASS: broken install auto-repairs (pnpm), dsh launches, and manager.log redacts the start token')
 else console.error('\n--- manager output (tail) ---\n' + output.slice(-2500))
 process.exit(pass ? 0 : 1)
