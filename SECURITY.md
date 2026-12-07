@@ -7,7 +7,7 @@ source archive, and CI log as visible to everyone on the internet.
 
 - Local absolute paths, including user/home directories, drive roots, and machine-specific worktrees.
 - Usernames, hostnames, machine names, production PIDs, systemd unit names, or operator-only commands.
-- Personal email addresses, including git author/committer email and npm package maintainer email.
+- Private email addresses that are not designated as the project's public contact. A deliberately public project contact email may appear in project metadata and documentation.
 - Internal boards, notes, plans, audits, handoffs, and agent working records (for example, `KANBAN.json`, `.agents/`, `.dsh/`, and internal `docs/` trees).
 - Access tokens, cookies, passwords, private keys, OAuth codes, or any value that authenticates a request.
 - Customer data, session transcripts, prompts, model responses, screenshots, logs, or dumps.
@@ -23,7 +23,7 @@ Use generic placeholders instead: `/home/user`, `C:\\Users\\alice`, `D:\\workspa
 3. `git status --ignored` — confirm local records are ignored, not just invisible.
 4. Review the staged diff; never use `git add -f` for an ignored internal file.
 5. For dependency/package changes: inspect the published tarball, not only the source tree.
-6. Set a project alias for git and npm metadata, for example `karoc@users.noreply.github.com`; never use a private mailbox in commits or package ownership.
+6. Use the project's public contact or a noreply alias for git/npm metadata; never expose a private mailbox that is not intended as the project contact.
 
 CI runs the same checks. A green build does not make a leak acceptable.
 
