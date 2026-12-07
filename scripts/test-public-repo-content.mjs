@@ -22,12 +22,14 @@ const PRIVATE_HOME = ['/home/', 'karoc'].join('')
 const PRIVATE_HANDLE = ['qq', 'wto'].join('')
 const PRIVATE_WORKSPACE = ['ji', 'uta'].join('')
 const PRIVATE_DEV = ['D:', '\\Dev'].join('')
+const PRIVATE_EMAIL_DOMAIN = '@' + 'gmail.com'
 
 const PRIVATE_STRINGS = [
   { id: 'private-home', needle: PRIVATE_HOME },
   { id: 'private-handle', needle: PRIVATE_HANDLE },
   { id: 'private-workspace', needle: PRIVATE_WORKSPACE },
   { id: 'private-dev-root', needle: PRIVATE_DEV },
+  { id: 'private-email-domain', needle: PRIVATE_EMAIL_DOMAIN },
 ]
 
 const ALLOWED_BINARY_EXT = /\.(png|jpe?g|webp|gif|ico|woff2?|ttf|otf|zip|gz|tgz|exe|dll|so|dylib|wasm|pdf)$/i
@@ -38,8 +40,26 @@ function trackedFiles(root) {
     .filter(Boolean)
 }
 
-export function scanRepo(root) {
+const PUBLIC_EMAIL = /(^|@)users\.noreply\.github\.com$|^noreply@github\.com$/i
+
+function scanIdentitiesFor(emails) {
   const failures = []
+  for (const email of new Set(emails)) {
+    if (!PUBLIC_EMAIL.test(email)) failures.push({ file: '<git-history>', rule: 'non-public-email' })
+  }
+  return failures
+}
+
+export function scanIdentities(root) {
+  const emails = execFileSync('git', ['-C', root, 'log', 'HEAD', '--format=%ae%n%ce'], { encoding: 'utf8' })
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  return scanIdentitiesFor(emails)
+}
+
+export function scanRepo(root) {
+  const failures = scanIdentities(root)
   const files = trackedFiles(root)
   for (const file of files) {
     if (FORBIDDEN_PATHS.some((rx) => rx.test(file))) {
@@ -85,12 +105,18 @@ function selfTest() {
     ['personal handle', { 'README.md': 'owner ' + PRIVATE_HANDLE }, false],
     ['internal workspace', { 'README.md': PRIVATE_WORKSPACE + '->4' }, false],
     ['private dev root', { 'README.md': 'cwd ' + PRIVATE_DEV + '\\x' }, false],
+    ['private email', { 'README.md': ['aod', 'karoc', PRIVATE_EMAIL_DOMAIN].join('') }, false],
+    ['noreply email', { 'README.md': 'karoc@users.noreply.github.com' }, true],
   ]
   const failures = []
   for (const [name, files, expected] of cases) {
     const r = scanFixture(files)
     if (r.ok !== expected) failures.push(name + ': expected ok=' + expected + ', got ' + r.ok)
   }
+  const badEmails = scanIdentitiesFor(['aod' + 'karoc' + PRIVATE_EMAIL_DOMAIN])
+  if (badEmails.length === 0) failures.push('git identity email: expected failure, got pass')
+  const goodEmails = scanIdentitiesFor(['karoc@users.noreply.github.com'])
+  if (goodEmails.length !== 0) failures.push('git noreply email: expected pass, got failure')
   if (failures.length) {
     console.error('SELF-TEST FAILED: ' + failures.join('; '))
     process.exit(1)

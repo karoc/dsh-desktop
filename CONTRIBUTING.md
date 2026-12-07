@@ -9,6 +9,7 @@
 - **禁止跟踪**：KANBAN.json、.agents/、.dsh/、内部 docs/、开发日志/抓包/会话转录、生产 PID/主机名/systemd 单元、客户数据、截图、真实 token/cookie/密码/私钥、内部 URL 与私网端点。
 - **禁止使用的示例**：真实用户名、真实 home/dev 路径、真实工作区名。统一用 /home/user、C:\Users\alice、D:\workspace\sample、example.invalid 这类占位符；测试 fixture 也必须是合成值。
 - **本地记录不要进 Git**：内部卡片/笔记/审计只留在本地或私有位置；.gitignore 是保护，不是发布许可，禁止 git add -f。
+- **身份元数据**：git author/committer 与 npm maintainer 邮箱必须用项目别名（如 noreply），不得使用私人邮箱。
 - **提交前必跑**：npm run test:public-repo（检查 tracked 路径、个人路径、内部工作区名）与 npm test（含随包资源扫描）。
 - **历史也是公开面**：删掉当前文件不等于清掉历史、PR refs、评论、Actions 日志或源码归档；发生泄漏时先停发并轮换凭据，再决定 purge/重建公开面。
 
