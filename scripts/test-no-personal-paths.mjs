@@ -86,6 +86,9 @@ function walkFiles(dir, out = []) {
   for (const name of readdirSync(dir)) {
     if (name === 'node_modules' || name === '.git') continue
     const full = join(dir, name)
+    // Bundled third-party Node runtime: its binary contains arbitrary C strings
+    // (including HOME-like test paths); it is not a project-authored asset.
+    if (relative(ROOT, full).replaceAll('\\', '/').startsWith('src-tauri/resources/node')) continue
     if (statSync(full).isDirectory()) walkFiles(full, out)
     else out.push(full)
   }

@@ -370,7 +370,7 @@ Web 侧边栏有 **Plugins** 页（安装 / 卸载 / 启用 / 停用 / bundle �
 | 变量 | 作用 |
 |---|---|
 | `DSH_DESKTOP_NO_UPDATE=1` | 跳过启动时的 dsh 更新检查 |
-| `DSH_DESKTOP_NODE_VERSION` | fetch-node 下载的 Node 版本（默认 `v24.18.0`） |
+| `DSH_DESKTOP_NODE_VERSION` | fetch-node 下载的 Node 版本（默认 `v24.24.0`） |
 | `DSH_DESKTOP_REGISTRY` | 安装/更新 dsh 用的 npm registry（默认 `https://registry.npmjs.org/`，国内可设 `https://registry.npmmirror.com`） |
 | `DSH_SMOKE_REGISTRY` | 冒烟脚本 `smoke-windows.mjs` 用的 registry（默认 npmjs） |
 

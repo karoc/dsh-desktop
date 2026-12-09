@@ -22,7 +22,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const SERVER = 'https://nodejs.org/dist'
-const PINNED_VERSION = process.env.DSH_DESKTOP_NODE_VERSION || 'v24.18.0'
+const PINNED_VERSION = process.env.DSH_DESKTOP_NODE_VERSION || 'v24.24.0'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
