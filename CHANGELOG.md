@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.34.0](https://github.com/karoc/dsh-desktop/compare/v0.33.1...v0.34.0) (2026-12-09)
+
+
+### Features
+
+* **node:** bump bundled runtime to 24.24.0 ([a7dcd8b](https://github.com/karoc/dsh-desktop/commit/a7dcd8b6d42b8688c6e695a3e7a92c2d91abbf6e))
+
 ## [0.33.1](https://github.com/karoc/dsh-desktop/compare/v0.33.0...v0.33.1) (2026-12-06)
 
 
