@@ -112,8 +112,10 @@ const NATIVE_BUILD_PKGS = [
  * README 地板数值同步，预装 bundle 的 peer 由 test-plugin-dsh-compat 校验（地板与 bundle 同批）。
  * 2026-12-05 抬到 0.2.3-alpha.4：夹具重采（--update-fixture，runtime 实测 0.2.3-alpha.4），
  * README 地板数值同步，预装 bundle 的 peer 由 test-plugin-dsh-compat 校验（地板与 bundle 同批）。
+ * 2026-12-11 抬到 0.3.0-alpha.1：夹具重采（--update-fixture，runtime 实测 0.3.0-alpha.1），
+ * README 地板数值同步，预装 bundle 的 peer 由 test-plugin-dsh-compat 校验（地板与 bundle 同批）。
  */
-const MIN_DSH_VERSION = '0.2.3-alpha.4'
+const MIN_DSH_VERSION = '0.3.0-alpha.1'
 
 // ── args ───────────────────────────────────────────────────────────────────
 function parseArgs(argv) {
