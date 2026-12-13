@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.34.7](https://github.com/karoc/dsh-desktop/compare/v0.34.6...v0.34.7) (2026-12-13)
+
+
+### Bug Fixes
+
+* **nav:** bounded recovery from Chrome error page / launcher dead-end ([#21](https://github.com/karoc/dsh-desktop/issues/21)) ([2593958](https://github.com/karoc/dsh-desktop/commit/2593958d1356c6ad0c9ce6b5a7a407c8c7d8da2b))
+
 ## [0.34.6](https://github.com/karoc/dsh-desktop/compare/v0.34.5...v0.34.6) (2026-12-13)
 
 
