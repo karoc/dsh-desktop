@@ -21,6 +21,14 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.34.4](https://github.com/karoc/dsh-desktop/compare/v0.34.3...v0.34.4) (2026-12-13)
+
+
+### Performance Improvements
+
+* **manager:** cheap gate before stale-nested manifest reads ([#14](https://github.com/karoc/dsh-desktop/issues/14)) ([74867c1](https://github.com/karoc/dsh-desktop/commit/74867c1b932bc6d28a488fb636a37d1feb29be54))
+* **manager:** startup phase timings + stop recopying client plugins ([#15](https://github.com/karoc/dsh-desktop/issues/15)) ([86b878e](https://github.com/karoc/dsh-desktop/commit/86b878ecd0f78f66f5b7e6d9b8a0af9743d7298a))
+
 ## [0.34.3](https://github.com/karoc/dsh-desktop/compare/v0.34.2...v0.34.3) (2026-12-13)
 
 
