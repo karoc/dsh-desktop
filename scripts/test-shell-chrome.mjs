@@ -22,6 +22,9 @@ const chromePath = join(root, 'src-tauri', 'resources', 'ui', 'shell-chrome.js')
 const libRsPath = join(root, 'src-tauri', 'src', 'lib.rs')
 const chromeSrc = readFileSync(chromePath, 'utf8')
 const libRs = readFileSync(libRsPath, 'utf8')
+// 2026-12-14：导航兜底状态机搬到零依赖模块（Linux CI 也能 rustc --test），
+// 状态机断言随之指过去；lib.rs 仍保留接线/横幅/日志部分。
+const navRs = readFileSync(join(root, 'src-tauri', 'src', 'nav_recovery.rs'), 'utf8')
 
 // ── load the chrome config in a sandbox (render path is skipped) ────────────
 const sandbox = { console, __DSH_CHROME_TEST__: {} }
@@ -524,13 +527,13 @@ if (/不是密钥问题|密钥没有问题/.test(misleadingAuthHint('API 密钥�
 //   ① 自动重载有硬上限，达到上限先置终态、不再 navigate；
 //   ② 终态写 last_error（chrome 故障条幅）并暴露 navFallback.terminal + 手动重试；
 //   ③ 新 live URL / /alive / 手动重试都会清零终态（正常冷启动与重启恢复不受影响）。
-assert.ok(/struct NavFallbackState/.test(libRs), 'lib.rs carries the bounded nav-fallback state machine');
-assert.ok(/enum NavFallbackStep/.test(libRs), 'lib.rs carries the tick decision enum');
+assert.ok(/struct NavFallbackState/.test(navRs), 'nav_recovery.rs carries the bounded nav-fallback state machine');
+assert.ok(/enum NavFallbackStep/.test(navRs), 'nav_recovery.rs carries the tick decision enum');
 assert.ok(
-  /if self\.attempts >= NAV_FALLBACK_MAX_ATTEMPTS \{\s*\n\s*self\.terminal = true;/.test(libRs),
+  /if self\.attempts >= NAV_FALLBACK_MAX_ATTEMPTS \{\s*\n\s*self\.terminal = true;/.test(navRs),
   'the attempt cap is checked BEFORE navigating and flips the terminal flag',
 );
-assert.ok(/fn retry\(&mut self\)/.test(libRs) && libRs.includes('state.observe_live(&live)'),
+assert.ok(/fn retry\(&mut self\)/.test(navRs) && libRs.includes('state.observe_live(&live)'),
   'new live URL and manual retry both reset the state');
 assert.ok(/fn set_nav_fallback_error\(/.test(libRs), 'terminal state writes the visible last_error banner');
 assert.ok(libRs.includes('nav-fallback: terminal after'), 'terminal transition is logged (session.log evidence)');
@@ -593,9 +596,9 @@ assert.ok(libRs.includes('refresh_main_page(app, "bridge")'),
 assert.ok(libRs.includes('refresh_main_page(&app, "launcher")'),
   'the IPC refresh_page command uses the same reset-before-reload helper');
 // 桥不可用 ⇒ 原生可见通知；桥可用 ⇒ 条幅已披露，不重复弹。
-assert.ok(/fn nav_fallback_terminal_notice\(bridge_available: bool, attempts: u32\) -> Option<String>/.test(libRs),
+assert.ok(/fn nav_fallback_terminal_notice\(bridge_available: bool, attempts: u32\) -> Option<String>/.test(navRs),
   'a pure native-notice decision exists for the bridge-down terminal state');
-assert.ok(libRs.includes('if bridge_available {\n        return None;\n    }'),
+assert.ok(navRs.includes('if bridge_available {\n        return None;\n    }'),
   'the native notice is suppressed when the chrome banner can reach the bridge');
 assert.ok(libRs.includes('nav_fallback_terminal_notice(bridge_available(), attempts)'),
   'the terminal transition consults the bridge availability');

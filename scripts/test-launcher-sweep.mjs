@@ -49,6 +49,8 @@ const ctx = {
     createElement: (t) => makeEl(t),
   },
   window: { matchMedia: () => ({ matches: false }) },
+  // 启动页在真机上永远有 location；恢复态标记（#nav-recovery）读它。
+  location: { hash: '' },
   globalThis: {},
   setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
   setInterval: () => 1, clearInterval: () => {},
