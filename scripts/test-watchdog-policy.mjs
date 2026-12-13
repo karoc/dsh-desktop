@@ -16,6 +16,7 @@ import {
   WATCHDOG_TICK_MS, STARTUP_GRACE_MS, STARTUP_MISS_LIMIT, STARTUP_MIN_WINDOW_MS,
   STEADY_MISS_LIMIT, STEADY_MIN_WINDOW_MS, PRE_DUMP_PATIENCE_MS, STARTUP_MUTE_MS,
   decidePatienceExtension, STALL_BUSY_CEILING_MS, STALL_SAMPLE_MS, STALL_PROBE_TIMEOUT_MS, STALL_MIN_BUSY_RATIO,
+  STARTUP_STALL_BUSY_CEILING_MS, stallBusyCeilingMs,
   watchdogGivesUp, MAX_WATCHDOG_RESTARTS,
 } from './lib/watchdog-policy.mjs'
 
@@ -136,10 +137,54 @@ check('扩展耐心：负 CPU 夹到 0 ⇒ idle；多核 >100% ⇒ extend', () =
 
 check('扩展耐心：阈值常数自洽（60s ceiling / 5s 采样 / 5s 探针 / 10% busy）', () => {
   assert.equal(STALL_BUSY_CEILING_MS, 60000)
+  assert.equal(STARTUP_STALL_BUSY_CEILING_MS, 180000)
   assert.equal(STALL_SAMPLE_MS, 5000)
   assert.equal(STALL_PROBE_TIMEOUT_MS, 5000)
   assert.equal(STALL_MIN_BUSY_RATIO, 0.1)
   assert.ok(STALL_BUSY_CEILING_MS > PRE_DUMP_PATIENCE_MS, 'ceiling 必须大于首次耐心窗口，否则扩展没有空间')
+  assert.ok(STARTUP_STALL_BUSY_CEILING_MS > STALL_BUSY_CEILING_MS, '启动 ceiling 必须比 steady 更宽（冷启动 CPU 可烧 70s+）')
+})
+
+check('启动相位：stallBusyCeilingMs 按 URL arm 以来时间选 ceiling（120s 边界同源）', () => {
+  assert.equal(stallBusyCeilingMs(0), STARTUP_STALL_BUSY_CEILING_MS)
+  assert.equal(stallBusyCeilingMs(STARTUP_GRACE_MS - 1), STARTUP_STALL_BUSY_CEILING_MS)
+  assert.equal(stallBusyCeilingMs(STARTUP_GRACE_MS), STALL_BUSY_CEILING_MS)
+  assert.equal(stallBusyCeilingMs(300000), STALL_BUSY_CEILING_MS)
+  // 非法输入一律按 steady 处理：坏调用不得放宽边界。
+  assert.equal(stallBusyCeilingMs(-1), STALL_BUSY_CEILING_MS)
+  assert.equal(stallBusyCeilingMs(Number.NaN), STALL_BUSY_CEILING_MS)
+  // 与 miss 阈值同相位：ceiling 的选择边界就是 watchdogThresholds 的 startup 边界。
+  assert.equal(stallBusyCeilingMs(60000), STARTUP_STALL_BUSY_CEILING_MS)
+  assert.equal(watchdogThresholds(60000).phase, 'startup')
+})
+
+check('启动忙 90s 不重启（按启动 ceiling 180s 继续等）', () => {
+  const ceiling = stallBusyCeilingMs(30000) // URL 刚 arm 30s：仍在启动宽限内
+  assert.equal(ceiling, STARTUP_STALL_BUSY_CEILING_MS)
+  const v = decidePatienceExtension({ waitedMs: 90000, cpuDeltaMs: 3500, sampleWindowMs: 5000, ceilingMs: ceiling })
+  assert.equal(v.action, 'extend', '启动阶段忙 90s 被当成到顶 = 会在 warmup 中途 dump+重启（2026-12-14 事故复现）')
+  // 只要还忙，启动宽限内可以一直等到 180s；到点才走原边界。
+  assert.equal(decidePatienceExtension({ waitedMs: 179999, cpuDeltaMs: 3500, ceilingMs: ceiling }).action, 'extend')
+  assert.equal(decidePatienceExtension({ waitedMs: 180000, cpuDeltaMs: 3500, ceilingMs: ceiling }).action, 'ceiling')
+})
+
+check('宽限外忙 60s 照旧重启（steady ceiling 不回退）', () => {
+  const ceiling = stallBusyCeilingMs(300000)
+  assert.equal(ceiling, STALL_BUSY_CEILING_MS)
+  assert.equal(decidePatienceExtension({ waitedMs: 60000, cpuDeltaMs: 3500, sampleWindowMs: 5000, ceilingMs: ceiling }).action, 'ceiling')
+  assert.equal(decidePatienceExtension({ waitedMs: 59999, cpuDeltaMs: 3500, sampleWindowMs: 5000, ceilingMs: ceiling }).action, 'extend')
+})
+
+check('负向对照：恒定 60s 的实现在"启动忙 90s"上必须判错（证明上面的断言可失败）', () => {
+  // 旧实现形态：不论相位都返回 steady ceiling。它不是本模块的导出，而是这里
+  // 特意写下的"坏实现"，用来证明上一条断言不是恒真。
+  const constantCeiling = () => STALL_BUSY_CEILING_MS
+  const elapsed = 30000 // 启动宽限内
+  const bad = decidePatienceExtension({ waitedMs: 90000, cpuDeltaMs: 3500, sampleWindowMs: 5000, ceilingMs: constantCeiling() })
+  assert.equal(bad.action, 'ceiling', '恒定 60s 在启动忙 90s 时必须判"到顶"，否则负向对照无效')
+  const good = decidePatienceExtension({ waitedMs: 90000, cpuDeltaMs: 3500, sampleWindowMs: 5000, ceilingMs: stallBusyCeilingMs(elapsed) })
+  assert.equal(good.action, 'extend')
+  assert.notEqual(bad.action, good.action, '相位感知与恒定 60s 结果相同 = 启动 ceiling 是摆设')
 })
 
 check('连续重启熔断：0/1 次不熔断，2 次起熔断（NaN 不熔断）', () => {

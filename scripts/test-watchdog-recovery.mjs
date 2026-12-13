@@ -7,7 +7,7 @@
 // 再探一次 URL；2xx–4xx ⇒ 记 recovered、清零、不杀不重启；仍无响应 ⇒ 照旧杀。
 //
 // 本套件跑 manager 内置的 `--self-test-watchdog`（用桩把探活结果按顺序喂给**真实的
-// watchdogTick**），并做九个**变异自证**——证明这些断言真的会失败：
+// watchdogTick**），并做十个**变异自证**——证明这些断言真的会失败：
 //   ① 把 `if (recheck.ok)` 改成 `if (false)` ⇒ 场景 1（已恢复）必红；
 //   ② 改成 `if (true)` ⇒ 场景 2（真挂起）必红；
 //   ③ 把日志里的 `recovered` 改掉 ⇒ 场景 1 的日志断言必红（防"日志只是摆设"）；
@@ -15,7 +15,9 @@
 //   ⑤ 把 startup 阈值 5 改回 3 ⇒ 场景 4（宽限内 4 次 miss 不重启）必红；
 //   ⑥ 把 CPU-busy 阈值改成恒真 ⇒ 场景 7（空闲必须立即重启）必红；
 //   ⑦ 把 CPU-aware ceiling 缩到 15s ⇒ 场景 6（忙 25s 后应答）必红；
-//   ⑧ 把扩展循环的 `if (probeResult.ok)` 改成 `if (false)` ⇒ 场景 6 必红。
+//   ⑧ 把扩展循环的 `if (probeResult.ok)` 改成 `if (false)` ⇒ 场景 6 必红；
+//   ⑨ 把熔断判定改成恒假 ⇒ 场景 10（连续 2 次重启后放弃）必红；
+//   ⑩ 把 ceiling 退化成恒定 60s（丢掉启动相位）⇒ 场景 9（启动宽限内忙 62s 后应答）必红。
 // 变异只发生在临时副本上，仓库文件不动。
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -103,7 +105,15 @@ check('场景 ⑧：忙过 60s ceiling ⇒ 仍然 dump + restart', () => {
   assert.match(real.stdout, /reached the 60s ceiling/)
   assert.match(real.stdout, /PASS \(kill=1, dump=1\)/)
 })
-check('self-test 汇总 10/10', () => assert.match(real.stdout, /watchdog self-test: 10\/10 passed/))
+check('场景 ⑨：启动宽限内忙过 60s（62s+）⇒ startup ceiling 180s 继续等，不 dump/不重启', () => {
+  const block = section(real.stdout, 'startup busy stall outlives the steady ceiling and answers', 'second stall skips the dump')
+  assert.match(block, /watchdog self-test: startup busy stall outlives the steady ceiling and answers/)
+  assert.match(block, /watchdog: stalled but busy — extending patience \(cpu \d+%, \d+s\/180s since first miss\)/)
+  assert.match(block, /watchdog: dsh web slow but alive after 5 miss\(es\) \+ 6\d+s busy stall/)
+  assert.match(block, /PASS \(kill=0, dump=0\)/)
+  assert.ok(!/reached the 60s ceiling/.test(block), '启动阶段走到了 steady 的 60s ceiling（相位选择失效）')
+})
+check('self-test 汇总 11/11', () => assert.match(real.stdout, /watchdog self-test: 11\/11 passed/))
 check('日志不含 token / 完整 URL（探针 URL 带 ?token=…）', () => {
   assert.ok(!real.stdout.includes('SELF-TEST-SECRET'), '日志泄露了探针 URL 里的 token')
   assert.ok(!/token=/.test(real.stdout), '日志出现了 token= 参数')
@@ -189,9 +199,18 @@ check('变异 ⑨ 熔断判定恒假 ⇒ 场景 ⑩ 必红（无限重启回归�
   assert.match(r.stdout + r.stderr, /缺少期望日志|kill 次数|dump-web/)
 })
 
+check('变异 ⑩ ceiling 退化成恒定 60s（丢掉启动相位）⇒ 场景 ⑨ 必红', () => {
+  const r = runMutation('constant-ceiling', (s) => s.replace(
+    'return isStartupPhase(elapsedSinceStartMs) ? STARTUP_STALL_BUSY_CEILING_MS : STALL_BUSY_CEILING_MS',
+    'return STALL_BUSY_CEILING_MS',
+  ), join('lib', 'watchdog-policy.mjs'))
+  assert.notEqual(r.status, 0, 'ceiling 恒为 60s 后 self-test 仍然通过 = 启动相位无人守')
+  assert.match(r.stdout + r.stderr, /dump-web 应发 0 次，实际 1|缺少期望日志|kill 次数 1，期望 0/)
+})
+
 rmSync(work, { recursive: true, force: true })
 if (failures) {
   console.error(`\nFAILED: watchdog 恢复再探门禁 ${failures} 项`)
   process.exit(1)
 }
-console.log('\nPASS: watchdog 判据（启动宽限 5 miss/15s、宽限外 3 miss/9s、dump 前长窗口盘活、CPU-aware 有界扩展 / 真挂起仍重启 + 9 个变异自证）')
+console.log('\nPASS: watchdog 判据（启动宽限 5 miss/15s、宽限外 3 miss/9s、dump 前长窗口盘活、CPU-aware 有界扩展 / 启动 ceiling 180s / 宽限外 60s / 真挂起仍重启 + 10 个变异自证）')

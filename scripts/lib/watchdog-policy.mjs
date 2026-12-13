@@ -63,13 +63,26 @@ export const STEADY_MIN_WINDOW_MS = 9_000
 export const PRE_DUMP_PATIENCE_MS = 15_000
 
 /**
+ * True while the reported URL is still inside the startup window (plugin
+ * bootstrap, index build, first-session state). One definition of "startup
+ * phase" feeds every dial, so the miss thresholds and the CPU-busy ceiling
+ * switch phase at the same instant — otherwise a startup stall could be judged
+ * by one dial's boundary and the other's ceiling. Invalid input counts as
+ * steady: a broken caller must never widen anything.
+ * @param {number} elapsedSinceStartMs - milliseconds since the reported URL was armed.
+ * @returns {boolean}
+ */
+function isStartupPhase(elapsedSinceStartMs) {
+  return Number.isFinite(elapsedSinceStartMs) && elapsedSinceStartMs >= 0 && elapsedSinceStartMs < STARTUP_GRACE_MS
+}
+
+/**
  * Thresholds that apply for a given time since the dsh web URL was armed.
  * @param {number} elapsedSinceStartMs - milliseconds since the reported URL was armed.
  * @returns {{ phase: 'startup' | 'steady', missLimit: number, minWindowMs: number }}
  */
 export function watchdogThresholds(elapsedSinceStartMs) {
-  const startup = Number.isFinite(elapsedSinceStartMs) && elapsedSinceStartMs >= 0 && elapsedSinceStartMs < STARTUP_GRACE_MS
-  return startup
+  return isStartupPhase(elapsedSinceStartMs)
     ? { phase: 'startup', missLimit: STARTUP_MISS_LIMIT, minWindowMs: STARTUP_MIN_WINDOW_MS }
     : { phase: 'steady', missLimit: STEADY_MISS_LIMIT, minWindowMs: STEADY_MIN_WINDOW_MS }
 }
@@ -102,11 +115,38 @@ export function decideWatchdogRestart({ elapsedSinceStartMs, consecutiveMisses, 
 }
 
 /**
- * Ceiling for the CPU-aware extension, measured from the FIRST miss: a child that
- * keeps burning CPU past this is not worth waiting for (60s of frozen UI is worse
- * than a restart).
+ * Steady-state ceiling for the CPU-aware extension, measured from the FIRST miss:
+ * a child that keeps burning CPU past this is not worth waiting for (60s of
+ * frozen UI is worse than a restart).
  */
 export const STALL_BUSY_CEILING_MS = 60_000
+
+/**
+ * Startup-phase ceiling for the same extension. A cold-booting dsh legitimately
+ * burns CPU for well over a minute (index build, plugin state) while it is still
+ * going to answer: on 2026-12-14 02:30 the installed build sat at 112-123% CPU
+ * for 74s and the flat 60s ceiling asked the shell for a dump and restarted dsh
+ * at the 60s mark, interrupting warm-up and feeding a boot/restart loop (raising
+ * the ceiling to 180s by hand let that same boot finish untouched).
+ *
+ * Which ceiling applies is decided by stallBusyCeilingMs() from the time since
+ * the URL was armed. This is not a hole in the safety boundary: the miss-count /
+ * no-response-window thresholds are unchanged, and this dial only bounds the
+ * CPU-aware patience loop — an IDLE child still takes the dump+restart boundary
+ * immediately, whatever the phase.
+ */
+export const STARTUP_STALL_BUSY_CEILING_MS = 180_000
+
+/**
+ * CPU-busy ceiling that applies for a given time since the dsh web URL was armed:
+ * STARTUP_STALL_BUSY_CEILING_MS inside the startup window (STARTUP_GRACE_MS),
+ * STALL_BUSY_CEILING_MS after it.
+ * @param {number} elapsedSinceStartMs - milliseconds since the reported URL was armed.
+ * @returns {number} milliseconds since the first miss the extension loop may wait.
+ */
+export function stallBusyCeilingMs(elapsedSinceStartMs) {
+  return isStartupPhase(elapsedSinceStartMs) ? STARTUP_STALL_BUSY_CEILING_MS : STALL_BUSY_CEILING_MS
+}
 
 /** Wall window used to measure the child's CPU inside the extension loop. */
 export const STALL_SAMPLE_MS = 5_000
@@ -131,7 +171,9 @@ export const STALL_MIN_BUSY_RATIO = 0.1
  * @param {number} facts.waitedMs - milliseconds since the first miss, measured AFTER the window.
  * @param {number|null|undefined} facts.cpuDeltaMs - child CPU consumed during the window, or null/unknown.
  * @param {number} [facts.sampleWindowMs] - wall duration the CPU delta covers.
- * @param {number} [facts.ceilingMs] - ceiling since the first miss.
+ * @param {number} [facts.ceilingMs] - ceiling since the first miss; callers pick
+ *   the phase-aware value with stallBusyCeilingMs(elapsedSinceStartMs). The
+ *   default keeps the steady ceiling for callers that do not know the phase.
  * @param {number} [facts.minBusyRatio] - busy threshold (share of one core).
  * @returns {{ action: 'extend' | 'idle' | 'ceiling' | 'unknown', cpuRatio: number|null, waitedMs: number, reason: string }}
  */
