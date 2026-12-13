@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.35.0](https://github.com/karoc/dsh-desktop/compare/v0.34.7...v0.35.0) (2026-12-13)
+
+
+### Features
+
+* **shell:** bound manager/session log growth and prune node crash reports ([#22](https://github.com/karoc/dsh-desktop/issues/22)) ([0bd5769](https://github.com/karoc/dsh-desktop/commit/0bd5769613a911cb0b20689e800743f3efdc433f))
+
 ## [0.34.7](https://github.com/karoc/dsh-desktop/compare/v0.34.6...v0.34.7) (2026-12-13)
 
 
