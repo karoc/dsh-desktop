@@ -233,6 +233,18 @@ const controls = [
     mutate: (s) => s + '\n<!-- mutation-control: /home/dshleak/projects/dsh-kanban -->\n',
     suite: 'scripts/test-no-personal-paths.mjs',
   },
+  {
+    // 2026-12-14（card-6cffbf64）：dump 预算「模块里有单测」不等于防得住磁盘风暴 ——
+    // 真正起作用的是两条触发路径都过同一个落点。删掉 dump_dsh_web 里的预算判定 ⇒
+    // 接线门禁必须立刻红（否则这份预算可以整段删掉而门禁全绿）。
+    name: '删掉 dump_dsh_web 的跨 URL 预算判定 ⇒ dump 预算接线门禁必须红',
+    target: 'src-tauri/src/lib.rs',
+    mutate: (s) => s.replace(
+      'budget.try_acquire(dump_budget_now(), &dump_budget::HANG_DUMP_BUDGET)',
+      'budget.mutation_control()',
+    ),
+    suite: 'scripts/test-dump-budget.mjs',
+  },
 ]
 
 let failures = 0

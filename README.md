@@ -161,7 +161,7 @@ node_modules 符号链接树、写迁移标记、绝不上移覆盖已有新数�
 ## 本地验证（Linux 可跑的部分）
 
 ```bash
-npm test                 # 全量 51 套（49 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / product-analytics 隐私门禁 / 升级标记 /
+npm test                 # 全量 52 套（50 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / product-analytics 隐私门禁 / 升级标记 /
                          #   通知插件 / 控制面 / 代理 / 代理e2e / 启动页设置 / 壳顶栏契约 / 壳不吞页面原生行为
                          #   （拖放与外链，见下）/ 壳引导桩（纯 Node，无浏览器）/ 启动器扫动 / 请求头预算 /
                          #   半截安装自愈 / 副本一致性 / **随包资源无本机路径**（scripts/test-no-personal-paths.mjs，
@@ -173,6 +173,9 @@ npm test                 # 全量 51 套（49 条 node 直接可跑 + 1 条 npm 
                          #   **挂起看护判据**（scripts/test-watchdog-policy.mjs 纯逻辑边界 + scripts/test-watchdog-recovery.mjs
                          #   八场景自测，含 8 个变异自证：启动宽限 5 miss/15s、宽限外 3 miss/9s、dump 前长窗口盘活、
                          #   CPU-aware 有界扩展（忙继续等 / 空闲立刻重启 / 60s ceiling））
+                         #   **跨 URL dump 预算**（scripts/test-dump-budget.mjs：纯策略模块只依赖 std、
+                         #   预算在唯一落点且先于 pid 解析、两条触发路径都带来源标签、跳过必回执 ——
+                         #   含 3 份源码变异自证）
                          #   **WebView2 调试端口门禁**（scripts/test-webview-debug.mjs：webview-debug feature 仅 dev 构建、
                          #   release bundle 不得启用、lib.rs 激活路径必须在编译期 cfg 后且不看 devMode、固定端口/GPU 策略、
                          #   Edg/ + 壳内标记 vs 外部 Chrome/Edge 的负向对照 —— 并含 4 个源码变异自证）
@@ -1013,10 +1016,18 @@ MIT
     **触发口径（2026-11-18 起）：只有 idle 挂起才抓** —— dump 前对目标进程取两次 `GetProcessTimes`
     （2.5s 窗口），忙（≥10% 单核）视为「同步卡顿、进程仍在推进」，记
     `dsh web hang: busy stall (cpu N%) — skip dump, keep watching` 并清零 miss；空闲才抓；采样失败
-    （进程已退出/无权限/非 Windows）按原逻辑抓（fail-open）。同一 URL 仍只抓一次，manager 的
-    `dump-web` 请求路径不变（请求方要求时照抓）。判定是纯函数 `web_dump::decide_hang_action`；
-    负向对照可用 `DSH_HANG_BUSY_GATE=off` 关闭闸门（`scripts/verify-hang-dump.ps1 -Action busy-control`）。
-    （全内存 dump 单个可达数百 MB）。**真实保留策略在壳里且是三维的**（采用清单 A9，2026-10-24）：
+    （进程已退出/无权限/非 Windows）按原逻辑抓（fail-open）。同一 URL 仍只抓一次。
+    **跨 URL 的进程级预算（2026-12-14 起，card-6cffbf64）**：URL 去重挡不住重启风暴（manager
+    每次重启 dsh 都换新端口 ⇒ 新 URL ⇒ 每轮各抓一份；2026-12-13 23:37 单份 1,063,732,171 字节），
+    所以壳内 watchdog 与 manager 的 `dump-web` 请求**共用**一份预算 —— 每个壳进程最多 **2 份**，
+    且任意两份之间至少隔 **10 分钟**（`src-tauri/src/dump_budget.rs` 的 `HANG_DUMP_BUDGET`，
+    单测 + `rustc --test` 钉住这两个数；`scripts/test-dump-budget.mjs` 守两条路径的接线）。
+    跳过时不抓、但**照常回 `dump-done`**（恢复不被取证预算拖住），日志写
+    `dsh web hang: dump SKIPPED by budget — …`（冷却未到 / 本进程已抓满），故障条幅也会说明。
+    **安全边界**：全新壳进程的第一份 dump 永远放行 —— 预算挡的是风暴，不是取证。忙卡顿判定是
+    纯函数 `web_dump::decide_hang_action`；负向对照可用 `DSH_HANG_BUSY_GATE=off` 关闭闸门
+    （`scripts/verify-hang-dump.ps1 -Action busy-control`）。（全内存 dump 单个可达数百 MB 到 ~1GiB）。
+    **真实保留策略在壳里且是三维的**（采用清单 A9，2026-10-24）：
     `src-tauri/src/retention.rs` 的 `HANG_DUMP_POLICY` = **最新 2 份 + 14 天 + 总量 ≤1GiB**（2026-11-18 由 3 降为 2），
     由 `web_dump::prune_dumps` 在每次 dump 与「清理缓存」时执行（`cargo test --lib` 覆盖，
     "**永不清空目录**"是硬边界：策略再严也只删到剩最新一份）。**另一个仍然存在的边界**：`scripts/server-manager.mjs` **没有任何 dump 保留逻辑**（`grep -n dump` 只命中
