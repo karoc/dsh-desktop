@@ -4,6 +4,14 @@
 // window menu bar or the tray — not on this short-lived startup page.
 const tauri = globalThis.__TAURI__;
 
+// 壳的导航恢复（2026-12-13）：连续多次 navigate 都落在 Chrome 错误页时，壳会把
+// 页面停回启动页，并在 URL 上加 #nav-recovery。此时本页**不得**自动跳回 live URL——
+// 目标端口往往还没起来，跳过去只会又把用户丢回错误页。恢复由壳的导航兜底在下一轮
+// 驱动（或用户点「重试」/ 顶栏条幅的「重试加载」）。与 Rust 侧
+// src-tauri/src/lib.rs 的 launcher_recovery_url()/NAV_RECOVERY_FRAGMENT 配对。
+const NAV_RECOVERY_HASH = '#nav-recovery';
+const navRecovering = location.hash === NAV_RECOVERY_HASH;
+
 const stateEl = document.getElementById('state');
 const creditsEl = document.getElementById('credits');
 const retryBtn = document.getElementById('retry');
@@ -18,6 +26,12 @@ let upgradeMarker = null;
 const rollbackBtn = document.getElementById('rollback');
 const spinner = document.getElementById('spinner');
 const installProgress = document.getElementById('installProgress');
+
+// 恢复态的初始文案：别让用户以为页面卡在"正在启动 dsh 服务…"（壳会在下一轮
+// 自动把页面带回 live；若一直恢复不了，顶栏条幅与本页 60s 卡住提示会给重试入口）。
+if (navRecovering) {
+  setState('界面恢复中：正在等待服务就绪（壳会自动重新打开界面）…');
+}
 
 function setState(text, failed = false) {
   stateEl.textContent = text;
@@ -172,6 +186,11 @@ if (tauri && tauri.event) {
   tauri.event.listen('server-url', (ev) => {
     const url = ev.payload;
     if (typeof url !== 'string' || !/^https?:\/\//.test(url)) return;
+    if (navRecovering) {
+      // 恢复态：由壳决定何时把页面带回 live（它拿得到 /alive，目标可用才导航）。
+      setState('界面恢复中：服务地址已更新，等待壳重新打开界面…');
+      return;
+    }
     gotUrl = true;
     clearTimeout(launchStallTimer);
     setState('dsh 已就绪，正在打开界面…');
@@ -395,6 +414,11 @@ const navTimer = setInterval(async () => {
   }
   if (location.protocol !== 'tauri:') {
     clearInterval(navTimer); // 已离开启动页（正常导航完成）
+    return;
+  }
+  if (navRecovering) {
+    // 恢复态：轮询到的 liveUrl 可能正是壳反复失败的那个目标，本页不要再抢导航。
+    clearInterval(navTimer);
     return;
   }
   try {

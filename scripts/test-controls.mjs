@@ -155,7 +155,9 @@ const controls = [
     // 2026-12-04 源码审计 F1（条件性 P1）：/alive 缺失时旧实现每 30s 无限整页重载。
     // 删掉重载上限 ⇒ 有界终态契约（test-shell-chrome 第 12 节）必须立刻红。
     name: '导航兜底删掉自动重载上限 ⇒ 有界终态契约必须红',
-    target: 'src-tauri/src/lib.rs',
+    // 2026-12-14：状态机搬到零依赖模块 nav_recovery.rs（Linux 也能 rustc --test），
+    // 变异点随代码走；接线门禁（test-shell-chrome 第 12 节）断言的是模块里的上限。
+    target: 'src-tauri/src/nav_recovery.rs',
     mutate: (s) => s.replace(
       'if self.attempts >= NAV_FALLBACK_MAX_ATTEMPTS {',
       'if false { // mutation-control: 去掉有界终态',
@@ -216,7 +218,8 @@ const controls = [
   {
     // 桥不可用时不再发原生通知：用户只看到页面静默停住，必须红。
     name: '桥不可用时不再发原生终态通知 ⇒ 桥不可用恢复契约必须红',
-    target: 'src-tauri/src/lib.rs',
+    // 2026-12-14：纯判定（含桥可用性）随状态机搬到 nav_recovery.rs。
+    target: 'src-tauri/src/nav_recovery.rs',
     mutate: (s) => s.replace(
       'if bridge_available {\n        return None;\n    }',
       'if true { // mutation-control: 永远不发原生通知\n        return None;\n    }',
