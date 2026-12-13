@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.34.5](https://github.com/karoc/dsh-desktop/compare/v0.34.4...v0.34.5) (2026-12-13)
+
+
+### Bug Fixes
+
+* **manager:** bound consecutive watchdog restarts and keep only the first dump ([#17](https://github.com/karoc/dsh-desktop/issues/17)) ([c17e9f9](https://github.com/karoc/dsh-desktop/commit/c17e9f9cf44d7309ca9ce294f309816840473d23))
+
 ## [0.34.4](https://github.com/karoc/dsh-desktop/compare/v0.34.3...v0.34.4) (2026-12-13)
 
 
