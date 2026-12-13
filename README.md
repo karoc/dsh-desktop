@@ -470,6 +470,8 @@ Electron 壳一致。切换后**必须刷新页面**（注入前缀只在页面�
 4. 启动慢：在 `manager.log` 搜 `startup phase=`（proxy / client-plugins / preinstalled … 各阶段耗时）与 `startup phase=total`；`launching dsh web` → `dsh web: http` 的间隔是 dsh 本体启动。
 5. 恢复后重启壳；仍有问题请保留 `dsh-backup` 与两份日志再求助。
 
+若 `manager.log` 出现连续 `watchdog: … UNRESPONSIVE`：manager 在连续 2 次 watchdog 重启后会主动退出（退出码 70）并回到启动页——这是熔断，不是新故障；先处理坏会话/插件，再点「重试」。
+
 ## 注入原理（为什么更新 dsh 不会冲掉通知）
 
 1. `dsh web --patch <file>` 把 loader 条目插入 web profile：

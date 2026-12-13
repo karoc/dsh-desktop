@@ -16,6 +16,7 @@ import {
   WATCHDOG_TICK_MS, STARTUP_GRACE_MS, STARTUP_MISS_LIMIT, STARTUP_MIN_WINDOW_MS,
   STEADY_MISS_LIMIT, STEADY_MIN_WINDOW_MS, PRE_DUMP_PATIENCE_MS, STARTUP_MUTE_MS,
   decidePatienceExtension, STALL_BUSY_CEILING_MS, STALL_SAMPLE_MS, STALL_PROBE_TIMEOUT_MS, STALL_MIN_BUSY_RATIO,
+  watchdogGivesUp, MAX_WATCHDOG_RESTARTS,
 } from './lib/watchdog-policy.mjs'
 
 let failures = 0
@@ -139,6 +140,15 @@ check('扩展耐心：阈值常数自洽（60s ceiling / 5s 采样 / 5s 探针 /
   assert.equal(STALL_PROBE_TIMEOUT_MS, 5000)
   assert.equal(STALL_MIN_BUSY_RATIO, 0.1)
   assert.ok(STALL_BUSY_CEILING_MS > PRE_DUMP_PATIENCE_MS, 'ceiling 必须大于首次耐心窗口，否则扩展没有空间')
+})
+
+check('连续重启熔断：0/1 次不熔断，2 次起熔断（NaN 不熔断）', () => {
+  assert.equal(MAX_WATCHDOG_RESTARTS, 2)
+  assert.equal(watchdogGivesUp(0), false)
+  assert.equal(watchdogGivesUp(1), false)
+  assert.equal(watchdogGivesUp(2), true)
+  assert.equal(watchdogGivesUp(3), true)
+  assert.equal(watchdogGivesUp(NaN), false)
 })
 
 if (failures) {

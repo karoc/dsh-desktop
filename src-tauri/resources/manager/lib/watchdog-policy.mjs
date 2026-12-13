@@ -158,3 +158,22 @@ export function decidePatienceExtension({
   return { action: 'extend', cpuRatio: ratio, waitedMs: waited, reason: 'child busy (' + Math.round(ratio * 100) + '% of one core)' }
 }
 
+
+/**
+ * How many CONSECUTIVE watchdog-triggered dsh restarts the supervisor tolerates
+ * before it stops respawning. The shell already bounds manager exits (one auto
+ * restart, then stop); without this bound the manager would re-spawn a child that
+ * deterministically re-hangs on the same state every ~105s, forever (and request
+ * a fresh ~876MB dump each time). After this many restarts the manager exits so
+ * the launcher/error banner can offer a manual retry instead of an invisible loop.
+ */
+export const MAX_WATCHDOG_RESTARTS = 2
+
+/**
+ * True when the consecutive-restart budget is exhausted.
+ * @param {number} restarts - completed watchdog-triggered restarts in this manager process.
+ * @returns {boolean}
+ */
+export function watchdogGivesUp(restarts) {
+  return Number.isFinite(restarts) && restarts >= MAX_WATCHDOG_RESTARTS
+}

@@ -39,6 +39,7 @@ import { bakeBridgePortSource, checkScriptSyntax, normalizeBakedBridgePort } fro
 import {
   decidePatienceExtension, decideWatchdogRestart, PRE_DUMP_PATIENCE_MS, STARTUP_MUTE_MS,
   STALL_BUSY_CEILING_MS, STALL_PROBE_TIMEOUT_MS, STALL_SAMPLE_MS, WATCHDOG_TICK_MS,
+  watchdogGivesUp,
 } from './lib/watchdog-policy.mjs'
 import { classifyInstallError, errorText } from './lib/install-error.mjs'
 
@@ -1725,6 +1726,7 @@ let watchdogMisses = 0
 let watchdogFirstMissAt = 0
 let watchdogTimer = null
 let watchdogRecovering = false
+let watchdogRestarts = 0
 // 判定阈值（启动宽限内 5 miss/15s、宽限外 3 miss/9s、dump 前耐心再探 15s）
 // 全部集中在 scripts/lib/watchdog-policy.mjs：本文件只把事实喂进去、按结论执行，
 // 避免阈值散落在 supervisor 循环里再次漂移。
@@ -1818,7 +1820,7 @@ async function watchdogTick(hooks = {}) {
   const sleep = hooks.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
   const sampleCpu = hooks.sampleCpu ?? childCpuMs
   const first = await probe(watchdogUrl)
-  if (first.ok) { watchdogMisses = 0; watchdogFirstMissAt = 0; return }
+  if (first.ok) { watchdogMisses = 0; watchdogFirstMissAt = 0; watchdogRestarts = 0; return }
   if (now() - watchdogArmedAt < STARTUP_MUTE_MS) return
   if (watchdogMisses === 0) watchdogFirstMissAt = now()
   watchdogMisses += 1
@@ -1849,6 +1851,7 @@ async function watchdogTick(hooks = {}) {
     if (patient.ok) {
       watchdogMisses = 0
       watchdogFirstMissAt = 0
+      watchdogRestarts = 0
       watchdogUrl = stuckUrl
       watchdogArmed = true
       // 恢复后重新给启动静默期，避免下一拍又按宽限内/外的新阈值判挂起。
@@ -1877,6 +1880,7 @@ async function watchdogTick(hooks = {}) {
       if (probeResult.ok) {
         watchdogMisses = 0
         watchdogFirstMissAt = 0
+        watchdogRestarts = 0
         watchdogUrl = stuckUrl
         watchdogArmed = true
         watchdogArmedAt = now()
@@ -1905,22 +1909,37 @@ async function watchdogTick(hooks = {}) {
     // 现场由壳负责：壳用 MiniDumpWriteDump 直接抓（旧的 rundll32 comsvcs 路径
     // 在本机 20s 超时且零产出，既没证据又把一次挂起拖成重启风暴，已移除）。
     // 这里发一条 dump-web 协议行，等壳回 dump-done（或等待上限）后再做最终判定。
-    writeLog('watchdog: dsh web UNRESPONSIVE — asking the shell for a dump before restarting')
-    dispatchDump({ t: 'dump-web', pid: currentChildPid ?? 0, url: stuckUrl })
-    const dumped = await waitDump()
+    const dumpThisStall = watchdogRestarts === 0
+    if (dumpThisStall) {
+      writeLog('watchdog: dsh web UNRESPONSIVE — asking the shell for a dump before restarting')
+      dispatchDump({ t: 'dump-web', pid: currentChildPid ?? 0, url: stuckUrl })
+    } else {
+      writeLog(`watchdog: dsh web UNRESPONSIVE — dump already captured for this manager run (${watchdogRestarts} restart(s) so far), skipping`)
+    }
+    const dumped = dumpThisStall ? await waitDump() : false
     // 最终判定：再探一次。2xx–4xx ⇒ 已恢复，清零并重新 arm，不杀不重启。
     const recheck = await probe(stuckUrl)
     const elapsedMs = now() - firstMissAt
     if (recheck.ok) {
       watchdogMisses = 0
       watchdogFirstMissAt = 0
+      watchdogRestarts = 0
       watchdogUrl = stuckUrl
       watchdogArmed = true
       // 重新给启动宽限：刚恢复的服务可能还在建索引，不能下一拍又判挂起。
       watchdogArmedAt = now()
       writeLog(`watchdog: dsh web recovered after ${missCount} miss(es) (probe ${recheck.status}, ${elapsedMs}ms, dump ${dumped ? 'ready' : 'unconfirmed'}) — no restart`)
+    } else if (watchdogGivesUp(watchdogRestarts)) {
+      writeLog(`watchdog: ${watchdogRestarts} consecutive unresponsive restart(s) — giving up; manual recovery required`)
+      if (currentChildPid) killChild(currentChildPid)
+      // Let the async taskkill reap the child before the manager exits; the shell
+      // then shows the launcher/error banner (bounded auto-restart, then manual).
+      const giveUp = hooks.giveUp ?? ((exitCode) => setTimeout(() => process.exit(exitCode), 1000))
+      giveUp(70)
+      return
     } else {
-      writeLog(`watchdog: dsh web still UNRESPONSIVE after dump (probe ${recheck.status ?? recheck.error}, ${elapsedMs}ms, dump ${dumped ? 'ready' : 'unconfirmed'}) — restarting dsh`)
+      watchdogRestarts += 1
+      writeLog(`watchdog: dsh web still UNRESPONSIVE after dump (probe ${recheck.status ?? recheck.error}, ${elapsedMs}ms, dump ${dumped ? 'ready' : 'unconfirmed'}) — restarting dsh (${watchdogRestarts} consecutive)`)
       if (currentChildPid) killChild(currentChildPid)
     }
     watchdogFirstMissAt = 0
@@ -1954,7 +1973,7 @@ function killTree(pid) {
 async function runWatchdogSelfTest() {
   const saved = {
     watchdogUrl, watchdogArmed, watchdogArmedAt, watchdogMisses, watchdogFirstMissAt,
-    watchdogRecovering, currentChildPid, restartRequested,
+    watchdogRecovering, currentChildPid, restartRequested, watchdogRestarts,
   }
   // ticks：驱动 tick 数；armedAtAgoMs：判据相位（60s ⇒ 启动宽限内，0 ⇒ 宽限外）；
   // wantDumps 逐场景断言，宽容路径（慢探针盘活 / 宽限内未达阈）必须为 0。
@@ -2049,6 +2068,29 @@ async function runWatchdogSelfTest() {
       wantLog: /reached the 60s ceiling/,
       wantRearmed: false,
     },
+    {
+      name: 'second stall skips the dump',
+      probes: [miss, miss, miss, miss, miss],
+      ticks: 3,
+      armedAtAgoMs: 300000,
+      restarts: 1,
+      wantKills: 1,
+      wantDumps: 0,
+      wantLog: /dump already captured for this manager run/,
+      wantAlso: /still UNRESPONSIVE after dump .* — restarting dsh/,
+      wantRearmed: false,
+    },
+    {
+      name: 'two restarts then give up',
+      probes: [miss, miss, miss, miss, miss],
+      ticks: 3,
+      armedAtAgoMs: 300000,
+      restarts: 2,
+      wantKills: 1,
+      wantDumps: 0,
+      wantLog: /giving up; manual recovery required/,
+      wantRearmed: false,
+    },
   ]
   let failed = 0
   try {
@@ -2056,6 +2098,7 @@ async function runWatchdogSelfTest() {
       const logs = []
       const kills = []
       const dumps = []
+      const giveUps = []
       let turn = 0
       // 假时钟：patient 探针按真实耗时（15s）推进，扩展循环的 sleep 也推进，
       // 这样 ceiling 算术与真实时间线一致，而测试本身零等待。
@@ -2082,6 +2125,7 @@ async function runWatchdogSelfTest() {
       watchdogArmedAt = clock - (scenario.armedAtAgoMs ?? 0)
       watchdogMisses = 0
       watchdogFirstMissAt = 0
+      watchdogRestarts = scenario.restarts ?? 0
       watchdogRecovering = false
       currentChildPid = 4242
       restartRequested = false
@@ -2094,6 +2138,7 @@ async function runWatchdogSelfTest() {
         waitDumpDone: async () => true,
         dispatchDump: (event) => dumps.push(event),
         kill: (pid) => { kills.push(pid); restartRequested = true },
+        giveUp: (code) => giveUps.push(code),
       }
       console.log(`watchdog self-test: ${scenario.name}`)
       for (let tick = 0; tick < scenario.ticks; tick++) { await watchdogTick(hooks); clock += WATCHDOG_MS }
@@ -2125,6 +2170,7 @@ async function runWatchdogSelfTest() {
     watchdogRecovering = saved.watchdogRecovering
     currentChildPid = saved.currentChildPid
     restartRequested = saved.restartRequested
+    watchdogRestarts = saved.watchdogRestarts
   }
   return { failed, total: scenarios.length }
 }
