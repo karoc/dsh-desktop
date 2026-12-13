@@ -136,6 +136,78 @@
     return { handle: true, href, verdict: externalUrlVerdict(href) };
   }
 
+  // ── 插件失败探测：只看失败面（P3-1，2026-12-14，card-9e2253a5）─────────────
+  // 旧实现每 2 秒对 document.body 做一次**整页**文本序列化（textContent 再 innerText），
+  // 启动后 30 次；页面文本越多越贵，而失败面本身只有一小块。
+  // 失败面的事实依据（dsh 源码，不是猜测）：fail-closed 失败页由 dsh 的 BootPage 渲染，
+  // 根节点带 `data-dsh-boot`（`packages/client/web/src/boot-page.ts`；该属性自 dsh
+  // 0.1.0-rc.8 起就存在，本壳最低支持的 dsh 0.3.0-rc.1 仍是同一形态）。插件名、
+  // `web boot: … did not activate`、`pending (waiting for service: …)` 都是它的子节点文本。
+  // 正常启动后这块没有失败报告 ⇒ "没有命中"与"页面正常"同义，所以在**不改变判定语义**
+  // 的前提下，探测只读这条短选择器命中的子树。
+  const PLUGIN_FAIL_RE = /Failed to load plugins|entry did not activate|pending \(waiting for service/;
+  const PLUGIN_PROBE_SELECTOR = '[data-dsh-boot]'; // 只读失败面：不是 body / * / #root
+  const PLUGIN_PROBE_MAX_ROOTS = 2;
+  const PLUGIN_PROBE_MAX_LINES = 12;
+  const PLUGIN_PROBE_MAX_CHARS = 2000;
+  // 节奏**保持不变**（2026-10-04 口径：2 秒 × 最多 30 次 ≈ 启动后 60 秒内覆盖首轮失败）。
+  const PLUGIN_PROBE_EVERY_MS = 2000;
+  const PLUGIN_PROBE_MAX_TICKS = 30;
+
+  /**
+   * 有界收集失败面文本（纯 DOM 适配器；单测用假 document 直接调它）。
+   * 只遍历 `PLUGIN_PROBE_SELECTOR` 命中的子树，按**文本节点**各收一行 ——
+   * BootPage 的每块文本都是独立 div，逐节点取值等价于旧实现 innerText 的分行结果，
+   * 但不需要 layout，也不会跨整页拼接。根数/行数/字符数都有上界 ⇒ 代价与页面文本量无关。
+   * 永不抛：读不到只代表这一轮没命中，下一轮再试。
+   * @param {{querySelectorAll?: (selector: string) => ArrayLike<any>}} doc
+   * @returns {string[]} 候选行（无失败面 = 空数组）
+   */
+  function pluginProbeLines(doc) {
+    const lines = [];
+    try {
+      const roots = doc && typeof doc.querySelectorAll === 'function'
+        ? doc.querySelectorAll(PLUGIN_PROBE_SELECTOR)
+        : [];
+      const stack = [];
+      for (let i = 0; i < roots.length && i < PLUGIN_PROBE_MAX_ROOTS; i += 1) stack.push(roots[i]);
+      let budget = PLUGIN_PROBE_MAX_CHARS;
+      while (stack.length && lines.length < PLUGIN_PROBE_MAX_LINES && budget > 0) {
+        const node = stack.pop();
+        if (!node) continue;
+        if (node.nodeType === 3) {
+          const text = String(node.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!text) continue;
+          budget -= text.length;
+          lines.push(text.slice(0, 400));
+          continue;
+        }
+        const kids = node.childNodes || [];
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+      }
+    } catch (_) { /* 探测只影响提示：读取失败不能成为新的死因（下一轮再试） */ }
+    return lines;
+  }
+
+  /**
+   * 纯判定：候选行 ⇒ 失败说明（'' = 未命中）。匹配语义与旧实现一致：
+   * 三条标记任一出现即命中；说明从 `Failed to load plugins` 起最多 5 行、≤220 字符。
+   * @param {string[]} lines pluginProbeLines() 的输出
+   * @returns {string} 人类可读说明或空串
+   */
+  function pluginFailureFromLines(lines) {
+    if (!Array.isArray(lines) || lines.length === 0) return '';
+    if (!PLUGIN_FAIL_RE.test(lines.join('\n'))) return '';
+    const start = lines.findIndex((line) => /Failed to load plugins/.test(line));
+    const block = (start >= 0 ? lines.slice(start, start + 5) : lines.slice(0, 5)).join(' · ');
+    return block.replace(/\s{2,}/g, ' ').slice(0, 220);
+  }
+
+  /** 有界探测入口：读失败面 + 判定。`doc` 可注入（单测传假 document）。 */
+  function pluginFailureText(doc) {
+    return pluginFailureFromLines(pluginProbeLines(doc || document));
+  }
+
   const TEST_HOOK = globalThis.__DSH_CHROME_TEST__;
 
   // 应用名/图标/版本/构建日期随构建身份注入（dev 版 = "DSH Smoothly Desktop Dev"）。
@@ -256,7 +328,10 @@
     // externalUrlVerdict 同理：A2 的安全边界是"哪些 scheme 能出去"，断言返回值。
     TEST_HOOK.config = {
     authProbeDelayFor, errorBannerDelayFor, SHELL_MENUS, ACTIONS, computeCaptionPlan, WINDOWS_TITLEBAR_H, SHELL_BAR_H, misleadingAuthHint,
-    externalUrlVerdict, EXTERNAL_URL_SCHEMES, EXTERNAL_URL_MAX, linkActivationIntent };
+    externalUrlVerdict, EXTERNAL_URL_SCHEMES, EXTERNAL_URL_MAX, linkActivationIntent,
+    pluginProbeLines, pluginFailureFromLines, pluginFailureText, PLUGIN_PROBE_SELECTOR, PLUGIN_FAIL_RE,
+    PLUGIN_PROBE_MAX_ROOTS, PLUGIN_PROBE_MAX_LINES, PLUGIN_PROBE_MAX_CHARS,
+    PLUGIN_PROBE_EVERY_MS, PLUGIN_PROBE_MAX_TICKS };
     return;
   }
 
@@ -1004,7 +1079,8 @@
   // 才救得回来（当天就是这么救的）。这里补上检测 + 一键自救：
   //   停用全部第三方插件（桥端点会先备份 profile manifest）→ 重启服务（只 reload 页面不够，
   //   运行中的 dsh 进程已经加载了那些插件）。
-  // 探测是**有界**的：失败页在启动后几秒内出现，窗口内没命中就停止，正常使用零开销。
+  // 探测是**有界**的：失败页在启动后几秒内出现，窗口内没命中就停止；读取面也缩到
+  // `[data-dsh-boot]` 子树（见上方 pluginProbeLines），长会话下不再随页面文本变贵。
   const pluginBanner = document.createElement('div');
   pluginBanner.className = 'errbanner';
   pluginBanner.hidden = true;
@@ -1019,21 +1095,6 @@
   let pluginDismissed = false;
   let pluginProbeStopped = false;
   let pluginProbeTicks = 0;
-  const PLUGIN_PROBE_EVERY_MS = 2000;
-  const PLUGIN_PROBE_MAX_TICKS = 30; // ≈60s
-  const PLUGIN_FAIL_RE = /Failed to load plugins|entry did not activate|pending \(waiting for service/;
-  /** 命中失败页时取一段人类可读的说明（含被点名的插件与原因行）。
-   *  用 innerText 而不是 textContent：失败页是块级元素堆叠，textContent 会把
-   *  `Failed to load plugins` / 插件名 / `web boot: …` 连成一串没有分隔的文本。 */
-  function pluginFailureText() {
-    const t = (document.body && document.body.textContent) || '';
-    if (!PLUGIN_FAIL_RE.test(t)) return '';
-    const it = ((document.body && document.body.innerText) || t).replace(/\r/g, '');
-    const lines = it.split('\n').map((l) => l.trim()).filter(Boolean);
-    const start = lines.findIndex((l) => /Failed to load plugins/.test(l));
-    const block = (start >= 0 ? lines.slice(start, start + 5) : lines.slice(0, 5)).join(' · ');
-    return block.replace(/\s{2,}/g, ' ').slice(0, 220);
-  }
   function probePluginFailure() {
     if (pluginProbeStopped || pluginDismissed) return;
     const detail = pluginFailureText();

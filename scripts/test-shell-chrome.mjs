@@ -30,7 +30,11 @@ const navRs = readFileSync(join(root, 'src-tauri', 'src', 'nav_recovery.rs'), 'u
 const sandbox = { console, __DSH_CHROME_TEST__: {} }
 vm.createContext(sandbox)
 vm.runInContext(chromeSrc, sandbox, { filename: 'shell-chrome.js' })
-const { SHELL_MENUS, ACTIONS, computeCaptionPlan, WINDOWS_TITLEBAR_H, SHELL_BAR_H, misleadingAuthHint, authProbeDelayFor, errorBannerDelayFor } = sandbox.__DSH_CHROME_TEST__.config
+const {
+  SHELL_MENUS, ACTIONS, computeCaptionPlan, WINDOWS_TITLEBAR_H, SHELL_BAR_H, misleadingAuthHint, authProbeDelayFor, errorBannerDelayFor,
+  pluginProbeLines, pluginFailureFromLines, pluginFailureText, PLUGIN_PROBE_SELECTOR, PLUGIN_PROBE_MAX_LINES, PLUGIN_PROBE_MAX_CHARS,
+  PLUGIN_PROBE_EVERY_MS, PLUGIN_PROBE_MAX_TICKS,
+} = sandbox.__DSH_CHROME_TEST__.config
 assert.ok(Array.isArray(SHELL_MENUS) && SHELL_MENUS.length >= 1, 'SHELL_MENUS is a non-trivial array')
 assert.ok(ACTIONS && typeof ACTIONS === 'object', 'ACTIONS table present')
 
@@ -604,6 +608,104 @@ assert.ok(libRs.includes('nav_fallback_terminal_notice(bridge_available(), attem
   'the terminal transition consults the bridge availability');
 assert.ok(libRs.includes('nav-fallback: bridge unavailable; sending native terminal notice'),
   'the native notice path is logged for evidence');
+
+// ── 13. 插件失败探测：有界选择器（P3-1，card-9e2253a5）──────────────────────
+// 旧实现每 2 秒对**整页**做一次文本序列化（textContent + innerText），启动后 30 次；
+// 长会话页面文本越多越贵，而失败面只有 dsh 的 boot 页那一小块。这里把"读哪里"缩成
+// 一条短属性选择器，判定语义（三条标记 + 说明口径）与节奏（2s × 30）保持不变。
+assert.equal(typeof pluginProbeLines, 'function', 'pluginProbeLines 经 TEST_HOOK 暴露')
+assert.equal(typeof pluginFailureFromLines, 'function', 'pluginFailureFromLines 经 TEST_HOOK 暴露')
+assert.equal(typeof pluginFailureText, 'function', 'pluginFailureText 经 TEST_HOOK 暴露')
+assert.equal(PLUGIN_PROBE_SELECTOR, '[data-dsh-boot]', '探测只读 dsh boot 失败面（短属性选择器）')
+if (/body|#root|\*/.test(PLUGIN_PROBE_SELECTOR)) {
+  throw new Error('探测选择器不得退化成整页 / 通配：' + PLUGIN_PROBE_SELECTOR)
+}
+// 事实依据（dsh 源码 packages/client/web/src/boot-page.ts）：fail-closed 失败页由
+// BootPage 渲染成 [data-dsh-boot] > card > failed > (failedTitle + failedItem…)。
+const tnode = (text) => ({ nodeType: 3, textContent: text, childNodes: [] })
+const enode = (...kids) => ({ nodeType: 1, childNodes: kids })
+const bootDoc = (roots) => ({
+  querySelectorAll(sel) {
+    assert.equal(sel, PLUGIN_PROBE_SELECTOR, '有界探测只查询失败面选择器')
+    return roots
+  },
+})
+const bootCard = (...blocks) => enode(enode(tnode('HARNESS')), enode(...blocks))
+const failureRoot = (...blocks) => bootDoc([bootCard(...blocks)])
+// ① 真机形态：标题 + 插件名 + web boot 原因行（旧实现会把这些连成说明）
+const detail = pluginFailureText(failureRoot(
+  tnode('Failed to load plugins'),
+  tnode('dsh-model-reasoning'),
+  tnode('web boot: 1 required entry did not activate\ndsh-model-reasoning (required): pending (waiting for service: settingsScope)'),
+))
+assert.ok(/Failed to load plugins/.test(detail), '命中失败页标题')
+assert.ok(/dsh-model-reasoning/.test(detail), '说明点名失败插件（旧实现语义）')
+assert.ok(/entry did not activate/.test(detail) && /pending \(waiting for service/.test(detail), '说明带原因行（web boot + pending）')
+assert.ok(detail.length <= 220, '说明不超过 220 字符（旧口径）')
+// ② 三条标记各自可独立命中（与旧正则同一集合）
+for (const [marker, label] of [
+  ['Failed to load plugins', '标题'],
+  ['web boot: 1 required entry did not activate', 'web boot 行'],
+  ['dsh-x (required): pending (waiting for service: settingsScope)', 'pending 行'],
+]) {
+  assert.notEqual(pluginFailureText(failureRoot(tnode(marker))), '', `标记「${label}」单独出现也要命中`)
+}
+// ③ 负向对照 1：正常页面（无失败面）不命中
+assert.equal(pluginFailureText(bootDoc([])), '', '没有 [data-dsh-boot] ⇒ 不命中（正常页面零误报）')
+assert.equal(pluginFailureText(failureRoot(tnode('HARNESS'), tnode('Loading plugins…'))), '', 'boot 页正常加载态不命中')
+// ④ 负向对照 2（本卡的核心）：**绝不读整页**。假 document 的 body 被读取即计数/抛错 ——
+//    旧实现（document.body.textContent + innerText）回归时这条必红。
+let bodyReads = 0
+const trappedDoc = {
+  querySelectorAll(sel) {
+    assert.equal(sel, PLUGIN_PROBE_SELECTOR, '有界探测只查询失败面选择器')
+    return []
+  },
+  get body() {
+    bodyReads += 1
+    throw new Error('整页 document.body 被读取（旧实现形态）')
+  },
+}
+assert.equal(pluginFailureText(trappedDoc), '', '无失败面时不得回退到整页扫描')
+assert.equal(bodyReads, 0, '探测读取整页的次数必须为 0（旧实现回归 ⇒ 必红）')
+// ⑤ 有界性：500 行失败面文本也只读最多 PLUGIN_PROBE_MAX_LINES 个文本节点，且总字符有上界
+let textReads = 0
+const countedLeaf = (text) => ({
+  nodeType: 3,
+  childNodes: [],
+  get textContent() {
+    textReads += 1
+    return text
+  },
+})
+const manyLeaves = []
+for (let i = 0; i < 500; i += 1) manyLeaves.push(countedLeaf('plugin-' + i + ' ' + 'x'.repeat(80)))
+const hugeLines = pluginProbeLines(bootDoc([bootCard(...manyLeaves)]))
+assert.ok(hugeLines.length <= PLUGIN_PROBE_MAX_LINES, `行数有上界（实测 ${hugeLines.length} ≤ ${PLUGIN_PROBE_MAX_LINES}）`)
+assert.ok(textReads <= PLUGIN_PROBE_MAX_LINES, `读取次数有上界（实测 ${textReads} ≤ ${PLUGIN_PROBE_MAX_LINES}）`)
+assert.ok(hugeLines.join('').length <= PLUGIN_PROBE_MAX_CHARS + 400, '字符数有上界（与页面文本量无关）')
+// ⑥ 纯判定层：非数组 / 空数组安全（不抛）
+assert.equal(pluginFailureFromLines(undefined), '', '非数组输入安全')
+assert.equal(pluginFailureFromLines([]), '', '空候选行安全')
+// ⑦ 源码接线：节奏与上限不变，探测区域不再出现整页读取 / innerText（会强制 layout）
+assert.equal(PLUGIN_PROBE_EVERY_MS, 2000, '探测节奏保持 2 秒')
+assert.equal(PLUGIN_PROBE_MAX_TICKS, 30, '探测上限保持 30 次（≈60 秒）')
+assert.ok(chromeSrc.includes('setInterval(probePluginFailure, PLUGIN_PROBE_EVERY_MS)'), '探测仍按固定节奏接入')
+assert.ok(chromeSrc.includes('++pluginProbeTicks >= PLUGIN_PROBE_MAX_TICKS'), '探测仍有次数上限')
+assert.ok(chromeSrc.includes('querySelectorAll(PLUGIN_PROBE_SELECTOR)'), '探测经短选择器读取失败面')
+const probeStart = chromeSrc.indexOf('// ── 插件失败探测：只看失败面')
+const probeEnd = chromeSrc.indexOf('const TEST_HOOK = globalThis.__DSH_CHROME_TEST__;', probeStart)
+assert.ok(probeStart > 0 && probeEnd > probeStart, 'locate the bounded probe helper block')
+const probeCode = chromeSrc.slice(probeStart, probeEnd)
+  .split('\n')
+  .map((line) => line.replace(/\/\/.*$/, '')) // 注释里会**描述**旧实现；判的是代码
+  .join('\n')
+if (/document\.body|\.innerText/.test(probeCode)) {
+  throw new Error('插件失败探测区域仍含整页读取 / innerText（长会话下随页面文本变贵）：' + probeCode.match(/document\.body|\.innerText/)[0])
+}
+if (/function pluginFailureText\(\) \{\s*const t = \(document\.body/.test(chromeSrc)) {
+  throw new Error('旧的整页 pluginFailureText 实现仍在源码里')
+}
 
 console.log('PASS — shell chrome contract (menus, actions, bridge, IPC)')
 process.exit(0)
