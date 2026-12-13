@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.35.1](https://github.com/karoc/dsh-desktop/compare/v0.35.0...v0.35.1) (2026-12-13)
+
+
+### Performance Improvements
+
+* **shell:** bound the plugin-failure probe to dsh's boot failure surface (P3-1) ([#23](https://github.com/karoc/dsh-desktop/issues/23)) ([3d3b5ed](https://github.com/karoc/dsh-desktop/commit/3d3b5ed5174ded125efb527ed82c3df53111567b))
+
 ## [0.35.0](https://github.com/karoc/dsh-desktop/compare/v0.34.7...v0.35.0) (2026-12-13)
 
 
