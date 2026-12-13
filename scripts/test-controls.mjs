@@ -266,6 +266,18 @@ const controls = [
     ),
     suite: 'scripts/test-dump-budget.mjs',
   },
+  {
+    // 2026-12-14（card-9e2253a5）：旧实现每 2 秒对**整页**做 textContent + innerText 序列化
+    // （启动后 30 次），长会话页面文本越多越贵。换回整页读取 ⇒ 有界探测门禁（假 document
+    // 的 body 读取次数必须为 0）必须立刻红 —— 否则"有界"只是注释里的一句话。
+    name: '插件失败探测换回整页 textContent ⇒ 有界探测门禁必须红',
+    target: 'src-tauri/resources/ui/shell-chrome.js',
+    mutate: (s) => s.replace(
+      'return pluginFailureFromLines(pluginProbeLines(doc || document));',
+      "return pluginFailureFromLines([((document.body && document.body.textContent) || '')]); // mutation-control",
+    ),
+    suite: 'scripts/test-shell-chrome.mjs',
+  },
 ]
 
 let failures = 0
