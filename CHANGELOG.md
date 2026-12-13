@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.34.3](https://github.com/karoc/dsh-desktop/compare/v0.34.2...v0.34.3) (2026-12-13)
+
+
+### Performance Improvements
+
+* **shell:** skip startup orphan scan after a clean quit ([#9](https://github.com/karoc/dsh-desktop/issues/9)) ([b51ac0e](https://github.com/karoc/dsh-desktop/commit/b51ac0edc20471978d0ac35b8c26d6a1394b0aaa))
+
 ## [0.34.2](https://github.com/karoc/dsh-desktop/compare/v0.34.1...v0.34.2) (2026-12-12)
 
 
