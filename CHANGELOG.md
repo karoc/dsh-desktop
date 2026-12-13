@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.35.2](https://github.com/karoc/dsh-desktop/compare/v0.35.1...v0.35.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* **watchdog:** 启动宽限内的 CPU-busy ceiling 放宽到 180s（相位感知） ([#27](https://github.com/karoc/dsh-desktop/issues/27)) ([8580e66](https://github.com/karoc/dsh-desktop/commit/8580e6620c19ed47db7723e5145b41b07e10ba65))
+
 ## [0.35.1](https://github.com/karoc/dsh-desktop/compare/v0.35.0...v0.35.1) (2026-12-13)
 
 
