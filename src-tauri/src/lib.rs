@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
 
+mod dump_budget;
 mod job_object;
 mod manager_guard;
 mod retention;
@@ -68,6 +69,9 @@ struct ServerState {
     shell_started_at: u64,
     /// 挂起 dump 状态（按 dsh web URL 去重，见 HangDump / dump_dsh_web）。
     hang_dump: Mutex<HangDump>,
+    /// 挂起 dump 预算（**跨 URL**、按壳进程记账，见 dump_budget）。`hang_dump` 只回答
+    /// 「同一个 URL 抓过没有」；重启风暴里 URL 每轮都变，所以还需要这份进程级预算。
+    dump_budget: Mutex<dump_budget::DumpBudget>,
 }
 
 /// 挂起 dump 的认领状态：壳内 watchdog 与 manager 的 dump-web 请求会几乎同时
@@ -4199,7 +4203,9 @@ fn start_server(app: &AppHandle) -> Result<(), String> {
                         match url {
                             Some(url) => {
                                 let app2 = handle.clone();
-                                std::thread::spawn(move || dump_dsh_web(&app2, &url));
+                                // 跨 URL 的 dump 预算在 dump_dsh_web 内统一执行：两条
+                                // 触发路径只有一个落点，不会「两处各判一次」而漂移。
+                                std::thread::spawn(move || dump_dsh_web(&app2, &url, "manager"));
                             }
                             None => {
                                 let data = handle
@@ -4968,6 +4974,18 @@ const HANG_BUSY_SAMPLE_MS: u64 = 2500;
 // 挂起 dump 的保留策略（份数 / 时间 / 总量）只有一处定义：`retention::HANG_DUMP_POLICY`
 // —— 数字改了要同步 README「dump / 备份」与 docs 的方案文档，`retention.rs` 的单测会钉住这三个数。
 
+/// dump 预算的时钟基准（**单调**时钟）：系统时间跳变既不能放宽也不能收紧冷却。
+/// 首次判定的瞬间取基准，此后所有 `dump_budget` 判定都用同一个偏移。
+static DUMP_BUDGET_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// 本次预算判定的时刻（相对首次使用时刻的单调偏移）。`dump_budget` 是纯函数、
+/// 时钟由调用方注入，这样单测才能精确摆到冷却边界上（也才能在 Linux 上跑）。
+fn dump_budget_now() -> std::time::Duration {
+    DUMP_BUDGET_EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+}
+
 /// dsh web 挂起看护：**只探测 + dump，不 kill、不重启**（决定 D1）。挂起是唯一
 /// 还能拿到内存现场的故障（被杀进程地址空间已销毁）。manager 的 watchdog 负责
 /// 恢复，壳负责现场；两者同时触发时 manager 会先等一段宽限再重启（见 manager）。
@@ -5050,7 +5068,9 @@ fn start_hang_watchdog(app: &AppHandle) {
                     web_dump::HangAction::Dump => {
                         dumped_for = Some(url.clone());
                         let app2 = app.clone();
-                        std::thread::spawn(move || dump_dsh_web(&app2, &url));
+                        // 预算（跨 URL）在 dump_dsh_web 内执行；这里仍只记「本 URL
+                        // 已处理」，两个计数互不替代。
+                        std::thread::spawn(move || dump_dsh_web(&app2, &url, "watchdog"));
                     }
                 }
             }
@@ -5079,7 +5099,13 @@ fn hang_facts(app: &AppHandle, url: &str, misses: u32, already_dumped: bool) -> 
 /// 壳内 watchdog 与 manager 的 dump-web 请求几乎同时到达，先到者抓、后到者直接
 /// 返回；**只有抓完的那条路径回 dump-done**，否则 manager 会在 dump 写盘前就重启
 /// （实测：进程先被杀，OpenProcess 报 0x80070057，现场归零）。
-fn dump_dsh_web(app: &AppHandle, url: &str) {
+///
+/// 两条触发路径（`source` = "watchdog" / "manager"）共用一份**跨 URL** 的进程级
+/// 预算（`dump_budget`）：URL 去重只挡「同一现场抓两次」，manager 重启后的每个新
+/// URL 照样各抓一份 —— 2026-12-13 23:37 单份 1,063,732,171 字节的重启风暴就是这么
+/// 来的。预算拒绝时**照样回 dump-done**：恢复不能被取证预算拖住；跳过会记一行明确
+/// 日志（份数 + 剩余冷却）并写进故障摘要（chrome 条幅），不是静默丢弃。
+fn dump_dsh_web(app: &AppHandle, url: &str, source: &str) {
     let runtime = runtime_dir(app);
     let data = app
         .path()
@@ -5111,6 +5137,57 @@ fn dump_dsh_web(app: &AppHandle, url: &str) {
         }
         ack_dump_done(app);
     };
+    // 跨 URL 的 dump 预算：判定与记账在**同一把锁**里完成，两个触发路径并发到达时
+    // 后者必须看得见前者刚花掉的额度，否则「每进程最多 2 份」会被并发撑破。
+    let decision = {
+        let state = app.state::<ServerState>();
+        let mut budget = state.dump_budget.lock().unwrap();
+        budget.try_acquire(dump_budget_now(), &dump_budget::HANG_DUMP_BUDGET)
+    };
+    match decision {
+        dump_budget::DumpDecision::Allow { ordinal, max } => {
+            log_line(
+                &data,
+                &format!("dsh web hang: dump {ordinal}/{max} for this shell process (source={source})"),
+            );
+        }
+        dump_budget::DumpDecision::SkipCooldown {
+            used,
+            max,
+            elapsed,
+            retry_in,
+        } => {
+            log_line(
+                &data,
+                &format!(
+                    "dsh web hang: dump SKIPPED by budget — {used}/{max} dump(s) used, last dump {}s ago < {}s cooldown (next allowed in {}s, source={source})",
+                    elapsed.as_secs(),
+                    dump_budget::DUMP_COOLDOWN_SECS,
+                    retry_in.as_secs()
+                ),
+            );
+            *app.state::<ServerState>().last_error.lock().unwrap() = Some(format!(
+                "dsh web 无响应（dump 冷却中：距上次抓现场 {}s，下限 {}s，本次未再抓）——若服务未自行恢复，点「重启服务」",
+                elapsed.as_secs(),
+                dump_budget::DUMP_COOLDOWN_SECS
+            ));
+            finish(app);
+            return;
+        }
+        dump_budget::DumpDecision::SkipExhausted { max } => {
+            log_line(
+                &data,
+                &format!(
+                    "dsh web hang: dump SKIPPED by budget — hard cap {max} dump(s) per shell process reached (source={source})"
+                ),
+            );
+            *app.state::<ServerState>().last_error.lock().unwrap() = Some(format!(
+                "dsh web 无响应（本进程已抓满 {max} 份 dump，达到磁盘保护上限，本次未再抓）——若服务未自行恢复，点「重启服务」"
+            ));
+            finish(app);
+            return;
+        }
+    }
     let Some(pid) = web_dump::dsh_web_pid_for_url(url, &runtime) else {
         log_line(&data, "dsh web hang: cannot locate pid for the live url");
         finish(app);
@@ -6452,6 +6529,7 @@ pub fn run() {
             guard: Mutex::new(ManagerGuard::default()),
             shell_started_at: manager_guard::now_unix(),
             hang_dump: Mutex::new(HangDump::Idle),
+            dump_budget: Mutex::new(dump_budget::DumpBudget::default()),
         })
         // Belt-and-suspenders for the taskbar icon: re-apply the bundled icon
         // on every page load (window existence/creation timing is not relied
