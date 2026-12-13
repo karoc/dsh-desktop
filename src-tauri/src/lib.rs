@@ -20,6 +20,7 @@ use tauri::{AppHandle, Emitter, Listener, Manager, State};
 
 mod dump_budget;
 mod job_object;
+mod log_rotation;
 mod manager_guard;
 mod nav_recovery;
 mod retention;
@@ -213,16 +214,37 @@ fn no_console_window(cmd: &mut Command) {
 
 /// Append a line to <app_data>/dsh-desktop-session.log (persistent Rust-side
 /// log; complements manager.log on the JS side). Never fails the caller.
+///
+/// 体积有界（P2-2，2026-12-14）：先按大小轮转（2MiB，当前 + `.1`）再追加，
+/// 这样“最后一行”总落在当前文件里（崩溃取证的 tail 不会只剩空文件），
+/// 且正常单行日志下当前文件不超过上限。轮转失败只上报，绝不阻断记录。
 fn log_line(data_dir: &std::path::Path, msg: &str) {
     use std::io::Write;
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let path = data_dir.join("dsh-desktop-session.log");
+    // `+ 32` 覆盖 "[secs] " 与换行开销：用估算写入量判断，而不是“超了再说”。
+    // fail-open-ok: 轮转失败只上报到 stderr（见下），这一行照旧追加 —— 日志是现场，不是依赖。
+    let rotation = log_rotation::rotate_if_needed(
+        &path,
+        msg.len() as u64 + 32,
+        log_rotation::SESSION_LOG_MAX_BYTES,
+        log_rotation::SESSION_LOG_KEEP_BACKUPS,
+    );
+    if rotation.rotated {
+        eprintln!(
+            "[dsh-desktop] session log rotated at {} bytes (kept current + .1)",
+            rotation.bytes_before
+        );
+    } else if let Some(error) = rotation.error.as_deref() {
+        eprintln!("[dsh-desktop] session log rotation failed (continuing): {error}");
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(data_dir.join("dsh-desktop-session.log"))
+        .open(&path)
     {
         let _ = writeln!(f, "[{secs}] {msg}");
     }
@@ -1653,6 +1675,17 @@ fn cache_cleanup_json(app: &AppHandle) -> serde_json::Value {
         pruned.kept_bytes / (1024 * 1024)
     ));
 
+    // 2b) Node 崩溃报告（report.*.json）：份数 / 时间 / 总量三档（retention::NODE_REPORT_POLICY）。
+    // 与 dump 同目录但策略独立；此前这块没有任何清理，崩溃循环会无限堆报告。
+    let pruned_reports = web_dump::prune_node_reports(&reports);
+    log(&format!(
+        "pruned {} old node report(s) ({} MiB freed); kept {} ({} MiB)",
+        pruned_reports.removed,
+        pruned_reports.freed_bytes / (1024 * 1024),
+        pruned_reports.kept,
+        pruned_reports.kept_bytes / (1024 * 1024)
+    ));
+
     // 3) node_modules：可重建。删除失败（被占用）如实上报，不假装成功。
     let mut removed_node_modules = false;
     let mut blocked: Vec<String> = Vec::new();
@@ -1674,6 +1707,9 @@ fn cache_cleanup_json(app: &AppHandle) -> serde_json::Value {
         // UI 按数量渲染（shell-chrome.js：`String(res.prunedDumps ?? 0) + ' 份'`）⇒
         // 这里必须保持数字；字节数/保留数只进日志。
         "prunedDumps": pruned.removed,
+        // 报告清理只进日志/JSON，不占 UI 行（历史 dump 才是用户能理解的“缓存”）；
+        // 数字保留给诊断与回归断言。
+        "prunedReports": pruned_reports.removed,
         "removedNodeModules": removed_node_modules,
         "blocked": blocked,
         // 明确告知调用方：清理后首次启动需要联网重装依赖。
@@ -6475,6 +6511,27 @@ pub fn run() {
             // identifier 已统一为 dsh.smoothly.desktop；老版本（dev.dsh.desktop
             // 系）已装用户的旧数据目录在此整体迁入新目录，否则升级即"数据丢失"。
             migrate_legacy_data(app.handle());
+            // ── 取证目录体积上界（P2-2，2026-12-14）──────────────────────────
+            // Node 崩溃报告（report.*.json）由 dsh 子进程写进 <runtime>/reports，壳负责
+            // 有界留存：每次启动清一次（份数 / 时间 / 总量，见 retention::NODE_REPORT_POLICY）。
+            // hang dump 在抓取后 / 手动清理时清；两套策略前缀独立、互不覆盖。
+            {
+                let reports = runtime_dir(app.handle()).join("reports");
+                let pruned = web_dump::prune_node_reports(&reports);
+                if pruned.removed > 0 {
+                    let data = app_data_dir(app.handle());
+                    log_line(
+                        &data,
+                        &format!(
+                            "reports retention: removed {} node report(s) ({} MiB), kept {} ({} MiB)",
+                            pruned.removed,
+                            pruned.freed_bytes / (1024 * 1024),
+                            pruned.kept,
+                            pruned.kept_bytes / (1024 * 1024)
+                        ),
+                    );
+                }
+            }
             // ── 导航兜底守护线程：WebView2 冷启动时首次 server-url 的
             // navigate 会丢失（黑屏根因；launcher JS 轮询依赖 capability/
             // 时序不可靠）。Rust 侧每 2s 检查：主窗口仍在本地页（tauri:）

@@ -161,14 +161,16 @@ node_modules 符号链接树、写迁移标记、绝不上移覆盖已有新数�
 ## 本地验证（Linux 可跑的部分）
 
 ```bash
-npm test                 # 全量 53 套（51 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / product-analytics 隐私门禁 / 升级标记 /
+npm test                 # 全量 54 套（52 条 node 直接可跑 + 1 条 npm run + 1 条条件式）：清单一致性 / overlay 目标行 / product-analytics 隐私门禁 / 升级标记 /
                          #   通知插件 / 控制面 / 代理 / 代理e2e / 启动页设置 / 壳顶栏契约 / 壳不吞页面原生行为
                          #   （拖放与外链，见下）/ 壳引导桩（纯 Node，无浏览器）/ 启动器扫动 / 请求头预算 /
                          #   半截安装自愈 / 副本一致性 / **随包资源无本机路径**（scripts/test-no-personal-paths.mjs，
                          #   9 条注入对照 + 1 条正向对照）/ 版本比较 parity /
                          #   **自动化链路门禁自证**（scripts/test-automation-gates.mjs，见「维护者」小节）/
                          #   **工作树漂移守卫**（scripts/test-tree-guard.mjs，62 条断言）/ **logrotate 安装守卫**
-                         #   （scripts/test-install-logrotate.mjs，7 条断言 + 4 变异）/ **插件备份只挪不删**
+                         #   （scripts/test-install-logrotate.mjs，7 条断言 + 4 变异）/ **日志/取证留存上界**
+                         #   （scripts/test-log-rotation.mjs：manager.log 2MiB 轮转 + session.log 2MiB 轮转 +
+                         #   report.*.json 10 份/14 天/≤256MiB；真源自检 6/6 + 4 个接线变异 + 留存禁用对照）/ **插件备份只挪不删**
                          #   （scripts/test-plugin-backup-preserve.mjs，被打断/跑完但失败双场景 + 负向对照）
                          #   **挂起看护判据**（scripts/test-watchdog-policy.mjs 纯逻辑边界 + scripts/test-watchdog-recovery.mjs
                          #   八场景自测，含 8 个变异自证：启动宽限 5 miss/15s、宽限外 3 miss/9s、dump 前长窗口盘活、
@@ -466,7 +468,7 @@ Electron 壳一致。切换后**必须刷新页面**（注入前缀只在页面�
 - 启动清理：正常退出（托盘/菜单/启动页退出）会在 `runtime/.clean-shutdown` 留一个标记，下次启动**跳过**“上次崩溃残留服务树”的扫描；崩溃、强杀、系统关机或安装器结束进程没有标记，下次启动会先扫描清理（实测约 2s，历史冷扫 5–6s）再拉起服务。
 
 **数据出问题时的处理**：
-1. 先看 `dsh-desktop-session.log` 与 `runtime/manager.log`（壳菜单「打开数据目录」）；
+1. 先看 `dsh-desktop-session.log` 与 `runtime/manager.log`（壳菜单「打开数据目录」；两者都按 2MiB 轮转，旧档是同目录的 `.1`，见「日志与状态文件」）；
 2. 若怀疑"服务/应用被谁重启或退出了"：在 `manager.log` 里搜 `requested by`（退出/重启来源，tray / bridge / chrome / launcher）与 `watchdog:`（挂起看护：`recovered` = 已恢复未重启；`still UNRESPONSIVE` = 确实重启过）——每次退出/重启都有来源，不再只有"重启发生了"这一条；
 3. 若会话/配置异常：从 `%LOCALAPPDATA%\dsh-backup\` 按时间戳目录恢复
    （sessions/、settings.yaml、storages/ 拷回 `%APPDATA%\dsh.smoothly.desktop\runtime\dsh-home\` 同路径）；
@@ -572,7 +574,7 @@ MIT
   全量门禁（**跑链前先 sync 派生的 `Cargo.lock`**，与 CI 的 `test` 作业一致）。**任一步失败立即停**；
   `--runtime` 缺省时会尝试 dev 实例的固定 runtime 路径，**路径不存在且未显式给出 ⇒ 直接 exit 2**（不发车）。
   第 7 步（全量门禁）按 `package.json` 的 `test` 链**逐条直接跑 `node`**（不经 npm，与 `npm test` 是同一条链），
-  当前这条链 50 条里 48 条是 `node …` ⇒ 本机 48/48 真跑；剩下 1 条是 `npm run test:cargo-lock-sync`，另 1 条是条件式
+  当前这条链 54 条里 52 条是 `node …` ⇒ 本机 52/52 真跑；剩下 1 条是 `npm run test:cargo-lock-sync`，另 1 条是条件式
   （`[ -f scripts/test-version-compare-parity.mjs ] && …`，parity 套件尚未提供时只跳过自己）——
   这两条都不匹配 `^node`，因此本机会把它们**跳过并逐条列出**（CI 上由 `npm test` 真跑）。
   将来链上若出现别的非 node 条目（如 cargo），处理方式相同：默认容忍这种覆盖缺口，
@@ -1034,10 +1036,24 @@ MIT
     看护协议行：请壳抓 dump / 等 dump-done / 重启），所以"manager 管 dump"是误解 —— 它只发协议。
     插件升级备份 `.plugin-backup` + `.plugin-backup.prev` 至多两份（`server-manager.mjs:763-774`），
     天然有界，无需清理。
+    **自身日志的体积上界（2026-12-14，P2-2）**：`<runtime>/manager.log`（manager 的 `log()`）与
+    `<应用数据目录>/dsh-desktop-session.log`（`log_line`）此前都只 append、没有任何轮转。现在两者都按
+    **2MiB 轮转：保留当前 + `.1`**（`scripts/lib/log-rotation.mjs` / `src-tauri/src/log_rotation.rs`；
+    数字由 `node scripts/test-log-rotation.mjs` 与 `cargo test --lib` 钉住）。轮转在**追加之前**发生；
+    轮转失败 fail-open（这一行照旧写入，manager 不会因轮转失败而停摆）。**取证连带修正**：崩溃证据包的
+    `manager.log.tail` / `shell-session.log.tail` 跨 `.1` + 当前文件取尾部 —— 否则「轮转后立刻崩溃」
+    的现场会只剩轮转之后写的那一行。
+    **Node 崩溃报告（2026-12-14 起补齐）**：manager 用 `--report-on-fatalerror` 等把
+    `report.<date>.<time>.<pid>.<seq>.json` 写进同一个 `reports` 目录，此前**没有任何留存策略**。
+    现在 `NODE_REPORT_POLICY` = **最新 10 份 + 14 天 + 总量 ≤256MiB**，由 `web_dump::prune_node_reports`
+    在**壳启动**与「清理缓存」时执行；排序按 **mtime**（文件名尾部是进程内序号，不是时间）。
+    它与 hang dump 的前缀/策略相互独立：`dshweb-hang-*.dmp` 仍归 `HANG_DUMP_POLICY`。
   - **清理命令速查**：`rm -rf ~/.dsh/logs/*.log.*`（只删轮转出来的旧档）、
     `du -sh ~/.dsh/logs ~/.dsh/state <应用数据目录>/runtime/reports`（先看谁在长）、
     `find <应用数据目录>/runtime/reports -name 'dshweb-hang-*.dmp' -mtime +14 -print`（**先 print 再 -delete**，
-    删除取证文件前确认真的是旧档）。
+    删除取证文件前确认真的是旧档）、
+    `find <应用数据目录>/runtime/reports -name 'report.*.json' -mtime +14 -print`（同上；
+    报告由壳在启动/清理缓存时按 10 份/14 天/≤256MiB 自动收敛，这里是手动兜底）。
 - **另三个定时工作流**：`dsh-sla-report.yml`（每周一 01:00 UTC 出 SLA 报表；门禁是独立一步 `--check`，
   只有它红才代表"有版本超 6h 或根本没量出来"）与 `preinstalled-sync.yml`（每周一 02:00 UTC 检测四个预装
   bundle 与 npm `dist-tags.latest` 的漂移，**有漂移才**同步 → 过 `copy-consistency` + `plugin-dsh-compat`

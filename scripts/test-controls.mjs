@@ -227,6 +227,24 @@ const controls = [
     suite: 'scripts/test-shell-chrome.mjs',
   },
   {
+    // 2026-12-14（P2-2）：manager.log 的 2MiB 轮转是“磁盘占用有界”的唯一入口。
+    // 退回裸 append（= 本缺陷的原状）⇒ 日志留存套件必须立刻红。
+    name: '禁用 manager.log 轮转（模块忽略体积上限）⇒ 日志留存门禁必须红',
+    target: 'scripts/lib/log-rotation.mjs',
+    mutate: (s) => s.replace(
+      '  return current > 0 && current + incoming > maxBytes',
+      '  return false // mutation-control: 忽略体积上限',
+    ),
+    suite: 'scripts/test-log-rotation.mjs',
+  },
+  {
+    // 报告留存被“关掉”（份数改大）时，源码契约必须红 —— 否则这份策略只是名义上的。
+    name: '把 Node 报告留存份数改大（等于禁用）⇒ 日志留存门禁必须红',
+    target: 'src-tauri/src/retention.rs',
+    mutate: (s) => s.replace('NODE_REPORT_KEEP: usize = 10', 'NODE_REPORT_KEEP: usize = 10_000'),
+    suite: 'scripts/test-log-rotation.mjs',
+  },
+  {
     // SEC-4（2026-12-06）：随包 dsh-kanban 的 README/SKILL 曾带着作者本机 HOME 路径与内部
     // 工作区名，安装包把这些发给了每个用户。往**真实随包资源**里注入一条本机路径，
     // no-personal-paths 门禁必须立刻红（不是只检查源码里有没有那条正则）。注入值用虚构

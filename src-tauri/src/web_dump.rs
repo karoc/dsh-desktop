@@ -155,6 +155,14 @@ pub(crate) fn prune_dumps(dir: &Path, prefix: &str) -> retention::RetentionOutco
     retention::prune(dir, prefix, &retention::HANG_DUMP_POLICY, SystemTime::now())
 }
 
+/// 清理 Node 崩溃报告（`report.*.json`）：份数 / 时间 / 总量三档，策略与排序单一定义在
+/// `retention::NODE_REPORT_POLICY` + `Recency::Mtime`（报告名尾部是序号，不是时间）。
+/// 与 hang dump 共用 `reports` 目录，但前缀与策略相互独立：本函数绝不动 `.dmp` /
+/// `manager-*` 证据（它们各有自己的策略或人工处理）。
+pub(crate) fn prune_node_reports(dir: &Path) -> retention::RetentionOutcome {
+    retention::prune_node_reports(dir, SystemTime::now())
+}
+
 
 /// 忙卡顿判定阈值：单核 CPU 占用 ≥ 10% 视为「进程仍在推进，只是忙不过来」。
 /// 与 manager 的 `STALL_MIN_BUSY_RATIO`（#290）保持同一口径：忙卡顿不该被当成死锁，
