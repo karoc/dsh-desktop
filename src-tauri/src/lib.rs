@@ -21,6 +21,7 @@ use tauri::{AppHandle, Emitter, Listener, Manager, State};
 mod job_object;
 mod manager_guard;
 mod retention;
+mod startup_cleanup;
 mod web_dump;
 use manager_guard::{MgrPhase, ManagerExit, ManagerGuard};
 
@@ -227,6 +228,13 @@ static BRIDGE_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16:
 /// service. Windows-only: on other platforms the field does not exist.
 #[cfg(windows)]
 static SERVICE_JOB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// True when the job exists AND the current manager was assigned to it. Only
+/// then does a clean quit mean "the tree is gone" (kill-on-close), so only then
+/// may `quit_app_from` write the clean-shutdown marker (see startup_cleanup.rs).
+#[cfg(windows)]
+static SERVICE_JOB_ASSIGNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Session id of the most recent notification — a toast click re-opens it.
 static LAST_SESSION: Mutex<Option<String>> = Mutex::new(None);
@@ -3989,6 +3997,9 @@ mod manager_mirror_tests {
 
 /// Spawn the server-manager under the bundled Node and stream its events.
 fn start_server(app: &AppHandle) -> Result<(), String> {
+    // 本次启动默认不具备“干净退出”资格；只有下面的 job assign 成功才置 true。
+    #[cfg(windows)]
+    SERVICE_JOB_ASSIGNED.store(false, std::sync::atomic::Ordering::SeqCst);
     // 等启动期孤儿清理完成再拉起新服务树（防止后台 cleanup 误杀新起的
     // manager/web）。首启 boot 线程、托盘重启、launcher 重试都走这里。
     wait_for_startup_cleanup();
@@ -4052,13 +4063,16 @@ fn start_server(app: &AppHandle) -> Result<(), String> {
     {
         let job = SERVICE_JOB.load(std::sync::atomic::Ordering::SeqCst);
         if job != 0 {
-            if let Err(e) = job_object::assign(job, child.id()) {
-                let data = app
-                    .path()
-                    .app_data_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("."));
-                log_line(&data, &format!("job assign failed: {e}"));
-                eprintln!("[dsh-desktop] job assign failed: {e}");
+            match job_object::assign(job, child.id()) {
+                Ok(()) => SERVICE_JOB_ASSIGNED.store(true, std::sync::atomic::Ordering::SeqCst),
+                Err(e) => {
+                    let data = app
+                        .path()
+                        .app_data_dir()
+                        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                    log_line(&data, &format!("job assign failed: {e}"));
+                    eprintln!("[dsh-desktop] job assign failed: {e}");
+                }
             }
         }
     }
@@ -5927,6 +5941,24 @@ fn quit_app_from(app: &AppHandle, source: &str, path: &str) -> Result<(), String
     log_lifecycle_request(app, "quit", source, path);
     manager_guard::mark_shutting_down();
     stop_child(&app.state::<ServerState>());
+    // 干净退出标记：下一次启动据此跳过启动期孤儿扫描（P1-2）。只在服务树确实
+    // 被 job 的 kill-on-close 兜住时写；job 未建/assign 失败 ⇒ 不写，下次照旧扫描。
+    #[cfg(windows)]
+    {
+        let data = app_data_dir(app);
+        if SERVICE_JOB_ASSIGNED.load(std::sync::atomic::Ordering::SeqCst) {
+            match startup_cleanup::write(
+                &runtime_dir(app),
+                manager_guard::now_unix(),
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                Ok(()) => log_line(&data, "clean-shutdown marker written"),
+                Err(e) => log_line(&data, &format!("clean-shutdown marker write failed: {e}")),
+            }
+        } else {
+            log_line(&data, "clean-shutdown marker skipped (service job inactive)");
+        }
+    }
     app.exit(0);
     Ok(())
 }
@@ -6923,22 +6955,49 @@ pub fn run() {
                 }
             }
 
-            // 清理上次异常退出残留的 dsh 服务树（孤儿防驻留）：壳被强杀/
-            // 崩溃时 manager/web 的 node 树无父死子清机制会残留（多个 dsh
-            // web 并存干扰导航、占端口）。按本身份 runtime 路径精确清理
-            // （dev/正式各自只清自己；taskkill /T /F 连树）；幂等。
-            // 2026-09-07 修复：从 setup 主线程移入后台线程——PowerShell
-            // 全进程扫描冷启动可达 5-6 秒（WMI 冷 + Defender 扫 powershell.exe），
-            // 阻塞主线程会让 WebView2 首帧延迟 → 启动页前黑屏（10:29 启动
-            // backup→bridge 间隔 6s 实锤）。清理完成置 STARTUP_CLEANUP_DONE；
-            // start_server 通过 wait_for_startup_cleanup() 保证新树不被误杀。
+            // 清理上次异常退出残留的 dsh 服务树（孤儿防驻留）。按本身份 runtime
+            // 路径精确清理（dev/正式各自只清自己；taskkill /T /F 连树）。
+            //
+            // 2026-12-12（P1-2）：不再每次都扫。正常退出（tray/bridge/launcher）在
+            // quit_app_from() 里写 <runtime>/.clean-shutdown；下次启动消费到它就跳过
+            // 扫描。崩溃/强杀/关机/安装器结束进程没有标记，仍按原路径先扫后起。只有
+            // SERVICE_JOB_ASSIGNED（job 建好且 manager 已 assign）才写标记——job 的
+            // kill-on-close 才是“干净退出 = 树已清”的保证。
+            // 历史：全进程扫描冷启动 5-6 秒（WMI 冷 + Defender），2026-12-11 实测约
+            // 2.05s；干净启动现在不再付这笔成本。
             #[cfg(windows)]
             {
-                let c_app = app.handle().clone();
-                std::thread::spawn(move || {
-                    cleanup_stale_service_tree(&c_app);
-                    STARTUP_CLEANUP_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
-                });
+                let runtime = runtime_dir(app.handle());
+                let data = app_data_dir(app.handle());
+                match startup_cleanup::take(&runtime) {
+                    Some(content) => {
+                        log_line(
+                            &data,
+                            &format!(
+                                "startup-cleanup: skipped (clean shutdown marker: {})",
+                                content.trim()
+                            ),
+                        );
+                        STARTUP_CLEANUP_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    None => {
+                        log_line(&data, "startup-cleanup: scanning (no clean shutdown marker)");
+                        let c_app = app.handle().clone();
+                        std::thread::spawn(move || {
+                            let started = std::time::Instant::now();
+                            cleanup_stale_service_tree(&c_app);
+                            let data = app_data_dir(&c_app);
+                            log_line(
+                                &data,
+                                &format!(
+                                    "startup-cleanup: scan finished in {}ms",
+                                    started.elapsed().as_millis()
+                                ),
+                            );
+                            STARTUP_CLEANUP_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+                        });
+                    }
+                }
             }
             #[cfg(not(windows))]
             STARTUP_CLEANUP_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
