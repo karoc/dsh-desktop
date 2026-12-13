@@ -650,13 +650,18 @@ function findStaleNestedDshPackages(runtimeDir) {
   if (!existsSync(scopeRoot)) return []
   const stale = []
   for (const parent of readdirSync(scopeRoot)) {
+    // Cheap gate FIRST (2026-12-13 perf port). Only a package that actually has a
+    // nested @deepseek-ai copy can contribute a stale entry, but the old order read
+    // *every* parent manifest before asking. On the production runtime (380 packages,
+    // 0 nested copies) that was 2.45 s cold / 9.58 s after idle per boot — synchronously,
+    // before dsh is even spawned — versus 0.06 s with this order (same result set).
+    const nestedRoot = join(scopeRoot, parent, 'node_modules', '@deepseek-ai')
+    if (!existsSync(nestedRoot)) continue
     const parentPkg = join(scopeRoot, parent, 'package.json')
     if (!existsSync(parentPkg)) continue
     let parentVersion = null
     try { parentVersion = JSON.parse(readFileSync(parentPkg, 'utf8')).version ?? null } catch { continue }
     if (!parentVersion) continue
-    const nestedRoot = join(scopeRoot, parent, 'node_modules', '@deepseek-ai')
-    if (!existsSync(nestedRoot)) continue
     for (const nested of readdirSync(nestedRoot)) {
       const dir = join(nestedRoot, nested)
       const nestedPkg = join(dir, 'package.json')
