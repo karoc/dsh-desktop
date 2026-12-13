@@ -26,6 +26,24 @@ export function bakeBridgePortSource(raw, port) {
 }
 
 /**
+ * 把已烘焙的端口归一化回占位符，供 `sameTree` 比较客户端插件。
+ *
+ * 端口每次启动都变，不能拿“当前端口”去归一化上一轮的副本；这里匹配真实
+ * fallback 表达式 `globalThis.__DSH_BRIDGE_PORT__ || '<任意端口>'`，把任意端口
+ * 归一化回占位符。两边都归一化后：只有端口变化 ⇒ 相等（跳过整树拷贝）；
+ * 源码其他改动 ⇒ 仍不等（照旧拷贝）。
+ *
+ * @param {string} source 已烘焙或未烘焙的 client.js 内容
+ * @returns {string} 端口被归一化回占位符的内容
+ */
+export function normalizeBakedBridgePort(source) {
+  return source.replace(
+    /globalThis\.__DSH_BRIDGE_PORT__\s*\|\|\s*'[^']*'/g,
+    "globalThis.__DSH_BRIDGE_PORT__ || '__DSH_BRIDGE_PORT__'",
+  )
+}
+
+/**
  * 判定一段源码是否为**合法脚本**（与浏览器 `<script src>` 同语义）。
  *
  * 用 `node:vm` 的 `Script` 编译：它按**脚本**解析，与浏览器一致。

@@ -467,7 +467,8 @@ Electron 壳一致。切换后**必须刷新页面**（注入前缀只在页面�
 2. 若怀疑"服务/应用被谁重启或退出了"：在 `manager.log` 里搜 `requested by`（退出/重启来源，tray / bridge / chrome / launcher）与 `watchdog:`（挂起看护：`recovered` = 已恢复未重启；`still UNRESPONSIVE` = 确实重启过）——每次退出/重启都有来源，不再只有"重启发生了"这一条；
 3. 若会话/配置异常：从 `%LOCALAPPDATA%\dsh-backup\` 按时间戳目录恢复
    （sessions/、settings.yaml、storages/ 拷回 `%APPDATA%\dsh.smoothly.desktop\runtime\dsh-home\` 同路径）；
-4. 恢复后重启壳；仍有问题请保留 `dsh-backup` 与两份日志再求助。
+4. 启动慢：在 `manager.log` 搜 `startup phase=`（proxy / client-plugins / preinstalled … 各阶段耗时）与 `startup phase=total`；`launching dsh web` → `dsh web: http` 的间隔是 dsh 本体启动。
+5. 恢复后重启壳；仍有问题请保留 `dsh-backup` 与两份日志再求助。
 
 ## 注入原理（为什么更新 dsh 不会冲掉通知）
 
