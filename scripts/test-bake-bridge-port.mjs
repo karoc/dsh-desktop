@@ -11,7 +11,7 @@
 //   ② 把 bakeBridgePortSource 改回"替换全部出现"（连不带引号的读取路径一起换）→ 第 1 条必红。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { bakeBridgePortSource, checkScriptSyntax, PORT_PLACEHOLDER } from './bake-port.mjs'
+import { bakeBridgePortSource, checkScriptSyntax, normalizeBakedBridgePort, PORT_PLACEHOLDER } from './bake-port.mjs'
 
 let failures = 0
 const check = (label, fn) => {
@@ -64,12 +64,38 @@ check('顶层 return 这类「函数体/ CJS 合法但脚本非法」的写法�
   assert.equal(r.ok, false, 'new Function 会放过它；node --check 必须拦住')
 })
 
+// 与真实 client.js 同形：烘焙只改引号里的端口，不改 globalThis 读取路径。
+const REAL_SAMPLE = [
+  '// real client plugin shape',
+  '(function () {',
+  "  const BRIDGE_PORT = globalThis.__DSH_BRIDGE_PORT__ || '__DSH_BRIDGE_PORT__'",
+  "  window.__ModuleLoader__.load({ id: 'demo', port: BRIDGE_PORT })",
+  '})();',
+  '',
+].join('\n')
+
+check('归一化：上一轮烘进的任意端口都能与占位符源比平', () => {
+  const bakedOld = bakeBridgePortSource(REAL_SAMPLE, 57360).source
+  const bakedNew = bakeBridgePortSource(REAL_SAMPLE, 61001).source
+  assert.equal(normalizeBakedBridgePort(bakedOld), normalizeBakedBridgePort(REAL_SAMPLE))
+  assert.equal(normalizeBakedBridgePort(bakedNew), normalizeBakedBridgePort(REAL_SAMPLE))
+})
+
+check('归一化不会掩盖其他改动', () => {
+  const baked = bakeBridgePortSource(REAL_SAMPLE, 57360).source
+  const changed = baked.replace("id: 'demo'", "id: 'changed'")
+  assert.notEqual(normalizeBakedBridgePort(changed), normalizeBakedBridgePort(REAL_SAMPLE))
+})
+
 check('接线断言：manager 在写盘前真的调用了校验，且失败时保留原文件', () => {
   const src = readFileSync(new URL('./server-manager.mjs', import.meta.url), 'utf8')
   assert.ok(/bakeBridgePortSource\(raw, args\.bridgePort\)/.test(src), '应使用可测的纯函数生成候选')
   assert.ok(/const verdict = checkScriptSyntax\(next\)/.test(src), '写盘前必须校验候选')
   assert.ok(/if \(!verdict\.ok\) \{[\s\S]{0,400}?return\s*\}/.test(src), '校验失败必须直接 return（不写盘）')
   assert.ok(/bridge port bake ABORTED/.test(src), '失败路径必须留下可检索日志')
+  assert.ok(/normalizeBakedBridgePort/.test(src), 'ensurePlugin 必须用端口归一化比较，否则每次启动都重拷')
+  assert.ok(/rel === 'client\.js'/.test(src), '归一化只能作用于 client.js')
+  assert.ok(/sameTree\([\s\S]{0,160}?normalizeBakedBridgePort/.test(src), 'sameTree 调用必须接上归一化')
 })
 
 if (failures > 0) { console.error(`\nFAILED: ${failures} 项`); process.exit(1) }

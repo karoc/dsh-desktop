@@ -35,7 +35,7 @@ import { createForwardProxy, providerHostsFromProfileDocument, providerHostsFrom
 import { allowsVersionSwitch, nextUpgradeMarker, upgradeMarkerPath } from './upgrade-marker.mjs'
 import { parsePatchOverlay, planPatchPluginGuard, planPluginGuard, stripPatchPlugins } from './plugin-floor.mjs'
 import { planShellPluginCleanup } from './shell-plugins.mjs'
-import { bakeBridgePortSource, checkScriptSyntax } from './bake-port.mjs'
+import { bakeBridgePortSource, checkScriptSyntax, normalizeBakedBridgePort } from './bake-port.mjs'
 import {
   decidePatienceExtension, decideWatchdogRestart, PRE_DUMP_PATIENCE_MS, STARTUP_MUTE_MS,
   STALL_BUSY_CEILING_MS, STALL_PROBE_TIMEOUT_MS, STALL_SAMPLE_MS, WATCHDOG_TICK_MS,
@@ -1246,14 +1246,25 @@ function ensurePlugin(runtimeDir, resourceDir) {
     const dest = join(runtimeDir, 'node_modules', pkgName)
     // Copy (and upgrade) whenever source differs: an old runtime copy must
     // not pin the app to outdated client code forever.
-    const updating = existsSync(dest) && !sameTree(src, dest)
+    // The only expected difference is the baked bridge port in client.js; normalize
+    // that one file back to the placeholder so a port change does not force a full
+    // recopy every boot. Any other byte difference still means "copy".
+    const updating = existsSync(dest) && !sameTree(
+      src,
+      dest,
+      (rel, buf) => (rel === 'client.js'
+        ? Buffer.from(normalizeBakedBridgePort(buf.toString('utf8')))
+        : buf),
+    )
     if (!existsSync(dest) || updating) {
       mkdirSync(dirname(dest), { recursive: true })
       cpSync(src, dest, { recursive: true })
       log(updating ? `updated client plugin ${pkgName}` : `installed client plugin ${pkgName}`)
     }
     // Bake the live bridge port into the served client.js (idempotent: skips
-    // the write when the port is unchanged, so sameTree stays stable).
+    // the write when the port is unchanged). sameTree cannot compare the baked
+    // copy byte-for-byte against the placeholder source; ensurePlugin passes a
+    // normalizer for exactly this file.
     bakeBridgePort(dest)
     shippedShellPlugins.push(pkgName)
   }
@@ -1651,13 +1662,21 @@ function bakeBridgePort(dest) {
 // Cheap tree comparison: same file set, byte-identical contents. (Plugin is a
 // few small files, so content compare is fine; mtimes are NOT usable because
 // cpSync stamps dest with the copy time.)
-function sameTree(a, b) {
+// `normalize(rel, buffer)` is for trees the shell mutates after copying: the
+// client plugin's `client.js` gets the live bridge port baked in, so a raw byte
+// compare against the placeholder source is always false (and recopied every
+// boot). Only the caller that knows about that mutation passes a normalizer.
+function sameTree(a, b, normalize = null) {
   const fa = readdirRecursive(a)
   const fb = readdirRecursive(b)
   if (fa.length !== fb.length) return false
   for (const rel of fa.keys()) {
     if (!fb.has(rel)) return false
-    if (!readFileSync(join(a, rel)).equals(readFileSync(join(b, rel)))) return false
+    const left = readFileSync(join(a, rel))
+    const right = readFileSync(join(b, rel))
+    if (left.equals(right)) continue
+    if (!normalize) return false
+    if (!normalize(rel, left).equals(normalize(rel, right))) return false
   }
   return true
 }
@@ -2632,11 +2651,20 @@ function delimiter() {
 
 // ── main ───────────────────────────────────────────────────────────────────
 async function main() {
+  const startupT0 = Date.now()
+  let startupLast = startupT0
+  /** 启动阶段计时（P2-1，2026-12-13）：每段一行，供启动慢归因；不改行为。 */
+  function startupPhase(name) {
+    const now = Date.now()
+    log(`startup phase=${name} ms=${now - startupLast}`)
+    startupLast = now
+  }
   ensureRuntimeDir(args.runtimeDir)
   // 顺序契约：先迁移历史 manager.log（旧版本原样落盘的 ?token=），再写第一条
   // 日志；整段早于 supervise()/spawn。见 --self-test-log-redact。
   startupLogPrelude()
   shellManifest = readShellManifest(args.runtimeDir)
+  startupPhase('runtime')
   // The built-in forward proxy must be up BEFORE the first npm/dsh child:
   // the fresh install/update and every later request ride the choke point.
   try {
@@ -2644,6 +2672,7 @@ async function main() {
   } catch (err) {
     log(`forward proxy start failed (continuing without it): ${err.message}`)
   }
+  startupPhase('proxy')
   // Auto-install dsh when missing OR broken (fresh install, the runtime copy
   // was removed, or a killed install left package.json without lib/bin.js) —
   // without this the launcher hangs on "dsh 服务已退出" forever.
@@ -2655,6 +2684,7 @@ async function main() {
       log(`auto-install dsh failed: ${err.message}`)
     }
   }
+  startupPhase('install')
   // 0.3.4 migration: 0.3.3 的 pnpm isolated 布局会让预装插件/host bundle 解析
   // dsh 内部包失败（黑屏）。检测到该布局就删掉 node_modules 并全新安装为
   // hoisted（warm store 下 ~6s；原地 re-link 反而慢且可能留半转换状态）。
@@ -2667,6 +2697,7 @@ async function main() {
       log(`isolated→hoisted 布局迁移失败：${err.message}`)
     }
   }
+  startupPhase('layout')
   // 兼容闸门：壳依赖 dsh 0.1.6-alpha.2 起的自带插件管理（壳内自建管理已移除）。
   // 已装版本低于地板时先升到地板（npm latest 仍是 0.1.5-rc.2，全新安装/老用户
   // 都可能落在没有插件管理的版本上）。失败不阻塞启动——用户仍可用壳菜单的
@@ -2688,6 +2719,7 @@ async function main() {
     }
   }
 
+  startupPhase('floor')
   // 残留嵌套包修复：上一版升级可能留下旧版内部包（pnpm hoisted 不清理嵌套目录），
   // 而 Node 解析时嵌套副本优先 → dsh 启动即 ERR_PACKAGE_PATH_NOT_EXPORTED（黑屏）。
   // 已经在装上的用户不该等到下次升级才被修好，所以启动时也检查一次；修复只是删掉
@@ -2699,11 +2731,14 @@ async function main() {
     }
   }
 
+  startupPhase('stale-scan')
   // Launch dsh FIRST; the update check runs in the background (it must never
   // delay the UI — a slow registry lookup used to block dsh startup for
   // seconds behind a dark/white launcher). It reports via update-status events.
   void checkDshUpdate({ frozen: shellManifest.devMode === true }).catch(() => {})
+  startupPhase('update-kickoff')
   ensurePlugin(args.runtimeDir, args.resourceDir)
+  startupPhase('client-plugins')
   // Recover a plugin backup left by a killed install (user retried mid-install,
   // or the app was closed): restore the protected plugins before they are
   // re-ensured, so user-updated versions are not lost.
@@ -2731,10 +2766,14 @@ async function main() {
       log(`plugin backup recovery failed: ${err.message}`)
     }
   }
+  startupPhase('backup-recovery')
   ensurePreinstalled(args.runtimeDir, args.resourceDir)
+  startupPhase('preinstalled')
   shellManifest = readShellManifest(args.runtimeDir)
+  startupPhase('manifest')
 
   const cwd = args.cwd && existsSync(args.cwd) ? args.cwd : process.env.HOME ?? process.cwd()
+  log(`startup phase=total ms=${Date.now() - startupT0}`)
   log(`launching dsh web (runtime=${args.runtimeDir})`)
   setupCommandChannel()
 
