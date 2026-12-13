@@ -242,6 +242,43 @@ pub(crate) fn tail_bytes(path: &Path, max: usize) -> String {
     text
 }
 
+/// 轮转感知的 tail（manager.log / dsh-desktop-session.log 都按 2MiB 轮转成 `.1`）。
+///
+/// 两份日志都在**追加之前**轮转（见 `log_rotation.rs` 与 manager 的 log()）：
+/// 轮转刚发生就崩溃时，崩溃前的现场在 `.1`、当前文件里只有轮转后写的那一行 ——
+/// 只读当前文件会让证据包里的 tail 几乎为空。这里把 `.1` 与当前文件视作同一条
+/// 时间流（`.1` 在前）取尾部；没有 `.1` 时与 `tail_bytes` 完全一致。
+pub(crate) fn tail_bytes_with_rotation(path: &Path, max: usize) -> String {
+    let mut backup_name = path.as_os_str().to_os_string();
+    backup_name.push(".1");
+    let backup = PathBuf::from(backup_name);
+    if !backup.is_file() {
+        // 没轮转过：与 tail_bytes 完全一致（seek 读尾部，不把整个文件读进内存）。
+        return tail_bytes(path, max);
+    }
+    let mut combined: Vec<u8> = Vec::new();
+    if let Ok(bytes) = std::fs::read(&backup) {
+        combined.extend_from_slice(&bytes);
+    }
+    if let Ok(bytes) = std::fs::read(path) {
+        combined.extend_from_slice(&bytes);
+    }
+    if combined.is_empty() {
+        return String::new();
+    }
+    let start = combined.len().saturating_sub(max);
+    let truncated = start > 0;
+    let text = String::from_utf8_lossy(&combined[start..]).to_string();
+    if truncated {
+        // 从文件中间开始：丢掉不完整的第一行（与 tail_bytes 同一规则）。
+        return match text.find('\n') {
+            Some(idx) => text[idx + 1..].to_string(),
+            None => text,
+        };
+    }
+    text
+}
+
 /// Keep the newest `keep` `manager-crash-*` directories under `reports`.
 /// Returns how many were removed. Directory names embed a zero-padded unix
 /// timestamp, so lexicographic order is chronological order.
@@ -347,14 +384,15 @@ pub(crate) fn collect_evidence(input: &EvidenceInput<'_>) -> Option<PathBuf> {
         &serde_json::to_string_pretty(&summary).unwrap_or_default(),
     );
 
-    // Logs (tails only — manager.log is never rotated).
+    // Logs: tails only. 两份日志都按 2MiB 轮转（当前 + .1），所以必须跨 `.1` 读 ——
+    // 否则轮转后立刻崩溃时，证据包里只剩轮转之后写的那几行。
     write_text(
         &dir.join("manager.log.tail"),
-        &tail_bytes(&input.runtime.join("manager.log"), TAIL_LIMIT as usize),
+        &tail_bytes_with_rotation(&input.runtime.join("manager.log"), TAIL_LIMIT as usize),
     );
     write_text(
         &dir.join("shell-session.log.tail"),
-        &tail_bytes(&input.data_dir.join("dsh-desktop-session.log"), TAIL_LIMIT as usize),
+        &tail_bytes_with_rotation(&input.data_dir.join("dsh-desktop-session.log"), TAIL_LIMIT as usize),
     );
 
     // Orphans: a TerminateProcess kill leaves the manager's children alive.
@@ -552,6 +590,29 @@ mod tests {
         // Whole-file read when it fits, and missing files are empty.
         assert_eq!(tail_bytes(&path, 1 << 20), body);
         assert_eq!(tail_bytes(&dir.join("nope.txt"), 16), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tail_bytes_with_rotation_spans_the_backup_and_keeps_chronology() {
+        let dir = tmp_base("tail-rotated");
+        let path = dir.join("dsh-desktop-session.log");
+        std::fs::write(&path, "new-1\nnew-2\n").unwrap();
+        std::fs::write(dir.join("dsh-desktop-session.log.1"), "old-1\nold-2\n").unwrap();
+        let tail = tail_bytes_with_rotation(&path, 1 << 20);
+        assert!(tail.contains("old-1") && tail.contains("new-2"), "must span .1 and current: {tail:?}");
+        assert!(
+            tail.find("old-1").unwrap() < tail.find("new-2").unwrap(),
+            ".1 在时间序里必须排在当前文件之前：{tail:?}"
+        );
+        // 小上限：仍以最后一行结尾。
+        let small = tail_bytes_with_rotation(&path, 12);
+        assert!(small.ends_with("new-2\n"), "small tail keeps the last line: {small:?}");
+        // 没有备份时与 tail_bytes 完全一致（不改变未轮转现场的取证口径）。
+        let plain = dir.join("plain.log");
+        std::fs::write(&plain, "only\n").unwrap();
+        assert_eq!(tail_bytes_with_rotation(&plain, 1 << 20), tail_bytes(&plain, 1 << 20));
+        assert_eq!(tail_bytes_with_rotation(&dir.join("missing.log"), 64), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

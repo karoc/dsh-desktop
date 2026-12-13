@@ -42,6 +42,7 @@ import {
   watchdogGivesUp,
 } from './lib/watchdog-policy.mjs'
 import { classifyInstallError, errorText } from './lib/install-error.mjs'
+import { appendWithRotation } from './lib/log-rotation.mjs'
 
 const PACKAGE = '@deepseek-ai/dsh'
 
@@ -161,6 +162,11 @@ function emit(obj) {
 // must stay byte-identical.
 const TOKEN_QUERY_RE = /([?&])token=[^&#\s"'<>]*/gi
 const BEARER_RE = /(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi
+// manager.log 的体积上界：2MiB 轮转一次，保留当前 + .1。此前没有轮转（只增不减），
+// 长期运行 + 子进程 stderr 全量落盘会把磁盘吃满，随后所有写入连锁失败（与 reports
+// 1381MB 事故同一形态）。轮转实现与语义见 scripts/lib/log-rotation.mjs。
+const MANAGER_LOG_MAX_BYTES = 2 * 1024 * 1024
+const MANAGER_LOG_KEEP_BACKUPS = 1
 function redactSecrets(line) {
   return String(line ?? '')
     .replace(TOKEN_QUERY_RE, '$1<redacted>')
@@ -174,7 +180,12 @@ function log(line) {
   // never reach the UI, so remote debugging works after the fact.
   try {
     if (args.runtimeDir) {
-      appendFileSync(join(args.runtimeDir, 'manager.log'), `${new Date().toISOString()} ${s}\n`)
+      // 体积有界（2MiB + 1 份备份）；轮转/追加错误只进返回值，
+      // fail-open-ok: 日志落盘失败必须让 manager 继续跑（日志是现场，不是依赖）。
+      appendWithRotation(join(args.runtimeDir, 'manager.log'), `${new Date().toISOString()} ${s}\n`, {
+        maxBytes: MANAGER_LOG_MAX_BYTES,
+        keep: MANAGER_LOG_KEEP_BACKUPS,
+      })
     }
   } catch { /* logging must never break the manager */ }
 }
@@ -2298,12 +2309,20 @@ function runLogRedactSelfTest() {
       writeFileSync(rt.logPath, big)
       usePreludeRuntime(rt)
       const migration = startupLogPrelude()
+      // 8MiB > 2MiB 轮转阈值 ⇒ 第一条日志落盘时该文件已被轮转换成 `.1`（只改名，不改字节）。
+      // 判据仍是“逐字节保留”：旧内容的完整副本要么在当前文件头部、要么在 `.1`。
+      const backup = rt.logPath + '.1'
+      const preserved = existsSync(backup) ? readFileSync(backup) : null
       const final = readFileSync(rt.logPath)
       equal(migration.changed, false, '超过 8MiB 的文件不得被读取/重写（无需重写却报告 changed）')
       equal(migration.skipped, 'oversized', '超限必须显式标记 skipped=oversized')
       equal(migration.size, big.length, '上报的字节数不等于文件大小')
-      expect(final.subarray(0, big.length).equals(big), '超限文件的字节被改动（截断/部分改写 = 证据丢失）')
-      const appended = final.subarray(big.length).toString('utf8')
+      expect(
+        preserved ? preserved.equals(big) : final.subarray(0, big.length).equals(big),
+        '超限文件的字节被改动（截断/部分改写 = 证据丢失；轮转只能改名，不能改字节）',
+      )
+      expect(preserved ? preserved.length === big.length : final.length >= big.length, '超限文件的长度变了')
+      const appended = (preserved ? final : final.subarray(big.length)).toString('utf8')
       expect(appended.includes('历史脱敏跳过'), `超限必须在 manager.log 里显式上报，实际追加：${JSON.stringify(appended)}`)
       expect(appended.includes(String(big.length)), '上报必须带上文件大小')
     })
@@ -2354,6 +2373,114 @@ function runLogRedactSelfTest() {
     } catch { /* fail-open-ok: 自检临时目录清理失败不影响已独立完成的逐场景论断 */ }
   }
   if (failed) console.error(`log-redact self-test: ${failed}/${total} 场景失败`)
+  return { failed, total }
+}
+
+// ── manager.log rotation self-test (--self-test-log-rotation) ───────────────
+// Exercises the REAL log() → appendWithRotation wiring (no second implementation of
+// the judgement). scripts/test-log-rotation.mjs calls this, then injects mutations
+// into a temporary copy (disable rotation / ignore the size bound / drop the backup
+// shift / drop fail-open); every mutant must turn this self-test red.
+function runLogRotationSelfTest() {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-log-rotation-'))
+  const savedRuntimeDir = args.runtimeDir
+  // 一行 ~256KiB：8 行必然跨过 2MiB，轮转会真的发生，但自检本身只有几十毫秒。
+  const PAYLOAD_BYTES = 256 * 1024
+  const expect = (condition, message) => { if (!condition) throw new Error(message) }
+  const equal = (actual, expected, message) => {
+    if (actual !== expected) throw new Error(`${message}（实际 ${JSON.stringify(actual)}，期望 ${JSON.stringify(expected)}）`)
+  }
+  const runtimeFor = (name) => {
+    const dir = join(root, name)
+    mkdirSync(dir, { recursive: true })
+    return { dir, logPath: join(dir, 'manager.log') }
+  }
+  let total = 0
+  let failed = 0
+  const scenario = (name, fn) => {
+    total += 1
+    console.log(`log-rotation self-test: ${name}`)
+    try {
+      args.runtimeDir = null
+      fn()
+      console.log('  PASS')
+    } catch (err) {
+      failed += 1
+      console.error(`  FAIL ${err?.message ?? err}`)
+    }
+  }
+  try {
+    scenario('预存文件超过 2MiB：写第一条新日志之前轮转成 .1，当前文件从空开始', () => {
+      const rt = runtimeFor('rotate-existing')
+      writeFileSync(rt.logPath, Buffer.alloc(MANAGER_LOG_MAX_BYTES + 1024, 0x40))
+      args.runtimeDir = rt.dir
+      log('first-after-rotation')
+      expect(existsSync(rt.logPath + '.1'), '超过 2MiB 的 manager.log 没有轮转出 .1（禁用轮转 ⇒ 本条必须红）')
+      equal(statSync(rt.logPath + '.1').size, MANAGER_LOG_MAX_BYTES + 1024, '备份不是轮转前的完整文件（证据丢失）')
+      expect(statSync(rt.logPath).size < 64 * 1024, `当前文件没有从空开始（实际 ${statSync(rt.logPath).size} 字节）`)
+      expect(readFileSync(rt.logPath, 'utf8').includes('first-after-rotation'), '新日志没有落在当前文件')
+    })
+    scenario('跨过阈值自动轮转：当前文件不超过 2MiB，最新一行在当前文件里', () => {
+      const rt = runtimeFor('bound')
+      args.runtimeDir = rt.dir
+      for (let i = 0; i < 8; i += 1) log(`gen1-${i} ${'x'.repeat(PAYLOAD_BYTES)}`)
+      const current = statSync(rt.logPath).size
+      expect(current <= MANAGER_LOG_MAX_BYTES, `当前文件 ${current} 字节超过 2MiB（忽略上限 ⇒ 本条必须红）`)
+      expect(existsSync(rt.logPath + '.1'), '没有产生 .1 备份')
+      expect(readFileSync(rt.logPath, 'utf8').includes('gen1-7'), '最新一行不在当前文件（先追加后轮转 ⇒ 顺序契约被破坏）')
+      expect(readFileSync(rt.logPath + '.1', 'utf8').includes('gen1-0'), '第一代内容不在 .1（备份内容错了）')
+      const backups = readdirSync(rt.dir).filter((n) => /^manager\.log\.\d+$/.test(n))
+      equal(backups.length, 1, `备份份数不是 1（实际 ${backups.join(',')}）`)
+    })
+    scenario('只保留当前 + .1：第二次轮转丢弃更老的一代', () => {
+      const rt = runtimeFor('generations')
+      args.runtimeDir = rt.dir
+      for (let i = 0; i < 16; i += 1) log(`gen${i} ${'x'.repeat(PAYLOAD_BYTES)}`)
+      expect(!existsSync(rt.logPath + '.2'), '留下了 .2 备份（备份份数没有收敛到 1）')
+      const backup = readFileSync(rt.logPath + '.1', 'utf8')
+      expect(backup.includes('gen8'), '第二轮的 .1 不是上一代内容（备份后移缺失 ⇒ 本条必须红）')
+      expect(!backup.includes('gen0 '), '最老的一代仍留在 .1（没有被替换）')
+      expect(readFileSync(rt.logPath, 'utf8').includes('gen15'), '最新内容不在当前文件')
+    })
+    scenario('恰好填满不轮转、多一个字节才轮转（边界含等号）', () => {
+      const rt = runtimeFor('boundary')
+      const first = appendWithRotation(rt.logPath, 'a'.repeat(64), { maxBytes: 64 })
+      equal(first.rotated, false, '正好等于上限时就轮转了（边界写错成 >=）')
+      equal(statSync(rt.logPath).size, 64, '第一次写入的大小不对')
+      const second = appendWithRotation(rt.logPath, 'b', { maxBytes: 64 })
+      equal(second.rotated, true, '越过上限没有轮转')
+      equal(readFileSync(rt.logPath, 'utf8'), 'b', '轮转后的当前文件内容不对')
+      equal(readFileSync(rt.logPath + '.1', 'utf8'), 'a'.repeat(64), '轮转前的文件没有完整进 .1')
+    })
+    scenario('轮转失败不阻断写入（fail-open：日志写入优先）', () => {
+      const rt = runtimeFor('fail-open')
+      writeFileSync(rt.logPath, 'y'.repeat(128))
+      mkdirSync(rt.logPath + '.1') // 备份目标被目录占住 ⇒ 删除/改名失败
+      const line = 'AFTER-FAILURE\n'
+      const outcome = appendWithRotation(rt.logPath, line, { maxBytes: 64 })
+      equal(outcome.rotated, false, '轮转失败却报告 rotated=true（假成功）')
+      expect(typeof outcome.error === 'string' && outcome.error.length > 0, '轮转失败必须给出 error（不能静默）')
+      equal(statSync(rt.logPath).size, 128 + line.length, '轮转失败后这一行没有被写入（fail-open 被破坏）')
+      expect(readFileSync(rt.logPath, 'utf8').endsWith('AFTER-FAILURE\n'), '轮转失败后写入的内容不对')
+    })
+    scenario('禁用轮转 ⇒ 同一断言形态必然越界（负向对照）', () => {
+      const rt = runtimeFor('negative-control')
+      for (let i = 0; i < 3; i += 1) {
+        const outcome = appendWithRotation(rt.logPath, 'z'.repeat(64), { maxBytes: Infinity })
+        equal(outcome.rotated, false, 'Infinity 上限（显式禁用）不应轮转')
+      }
+      const size = statSync(rt.logPath).size
+      // 第 2 个场景的判据是 `current <= maxBytes`；这里证明它在轮转被禁用时必然为假：
+      // 谁把轮转从 log() 里摘掉/关掉，第 2 条的 expect 就会抛错 ⇒ 自检变红。
+      expect(size > 64, `负向对照失效：禁用轮转后文件仍被限制在 ${size} 字节`)
+    })
+  } finally {
+    args.runtimeDir = savedRuntimeDir
+    try {
+      rmSync(root, { recursive: true, force: true })
+    } catch { /* fail-open-ok: 自检临时目录清理失败不影响已经独立完成的逐场景论断 */ }
+  }
+  if (failed) console.error(`log-rotation self-test: ${failed}/${total} 场景失败`)
   return { failed, total }
 }
 
@@ -2869,6 +2996,19 @@ if (process.argv.includes('--self-test-watchdog')) {
     process.exit(0)
   } catch (err) {
     console.error(`log-redact self-test crashed: ${err?.stack ?? err}`)
+    process.exit(1)
+  }
+} else if (process.argv.includes('--self-test-log-rotation')) {
+  try {
+    const { failed, total } = runLogRotationSelfTest()
+    if (failed) {
+      console.error(`log-rotation self-test: ${total - failed}/${total} 场景通过，${failed} FAILED`)
+      process.exit(1)
+    }
+    console.log(`log-rotation self-test: ${total}/${total} passed`)
+    process.exit(0)
+  } catch (err) {
+    console.error(`log-rotation self-test crashed: ${err?.stack ?? err}`)
     process.exit(1)
   }
 } else {

@@ -19,6 +19,13 @@
 //! - **永不清空目录**：无论规则怎么叠加，最新的一份永远保留。取证目录被清空是不可逆的，
 //!   而一份陈旧 dump 的代价只是磁盘。时钟跳变 / `mtime` 异常时这条边界是唯一兜底。
 //! - 删除失败**不中断**其余删除，只如实少记一次（`removed` 是实际删掉的份数，不是"打算删"）。
+//!
+//! 两套产物、两种"新旧"排序（2026-12-14 起）：
+//! - 挂起 dump（`dshweb-hang-<pid>-<epoch>.dmp`）按**文件名尾部 epoch 秒**排序（`Recency::EmbeddedEpoch`）；
+//! - Node 崩溃报告（`report.<date>.<time>.<pid>.<seq>.json`）按 **mtime** 排序（`Recency::Mtime`）——
+//!   文件名尾部是进程内序号（同一进程内递增、跨进程归零），名字序/序号序都不等于时间序，
+//!   按内嵌序号排序会把新报告当成旧的删掉。`plan` / `prune` 是 `*_with(..., EmbeddedEpoch)` 的别名，
+//!   保持既有调用方（hang dump）语义不变；`NODE_REPORT_POLICY` 是报告三档策略的单一定义点。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,6 +47,33 @@ pub(crate) const HANG_DUMP_POLICY: RetentionPolicy = RetentionPolicy {
     max_age: Duration::from_secs(HANG_DUMP_MAX_AGE_DAYS * 24 * 60 * 60),
     max_total_bytes: HANG_DUMP_TOTAL_CAP_BYTES,
 };
+
+/// Node 崩溃报告（Node `--report-on-fatalerror` / `--report-uncaught-exception` 写出的
+/// `report.<date>.<time>.<pid>.<seq>.json`）的文件名前缀。manager 用 `--report-dir`
+/// 把它们指向 `<runtime>/reports`（与 hang dump 同目录，但策略独立）。
+pub(crate) const NODE_REPORT_PREFIX: &str = "report.";
+/// 保留最近 10 份崩溃报告：单份 compact JSON 通常几 MB，10 份足以覆盖最近事故。
+pub(crate) const NODE_REPORT_KEEP: usize = 10;
+/// 时间维度：超过 14 天的报告不再保留（与 hang dump 同一口径）。
+pub(crate) const NODE_REPORT_MAX_AGE_DAYS: u64 = 14;
+/// 总量维度：256MiB —— 单份报告可能很大（模块/句柄/堆摘要），只靠份数会留下百 MB 级目录。
+pub(crate) const NODE_REPORT_TOTAL_CAP_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Node 崩溃报告的保留策略（单一定义点：调用方只引用这一个常量）。
+pub(crate) const NODE_REPORT_POLICY: RetentionPolicy = RetentionPolicy {
+    keep_newest: NODE_REPORT_KEEP,
+    max_age: Duration::from_secs(NODE_REPORT_MAX_AGE_DAYS * 24 * 60 * 60),
+    max_total_bytes: NODE_REPORT_TOTAL_CAP_BYTES,
+};
+
+/// "从旧到新"的排序维度。两套产物各有正确的排序键，不能混用：
+/// - `EmbeddedEpoch`：文件名尾部内嵌 epoch 秒（hang dump）；
+/// - `Mtime`：只看文件修改时间（Node 崩溃报告；名字尾部是进程内序号，不是时间）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recency {
+    EmbeddedEpoch,
+    Mtime,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RetentionPolicy {
@@ -87,9 +121,13 @@ pub(crate) fn embedded_timestamp(name: &str) -> Option<u64> {
     tail.parse().ok()
 }
 
-/// 从旧到新的稳定排序键：内嵌时间戳 → mtime → 文件名（同级时按名字兜底）。
-fn recency_key(c: &Candidate) -> (u64, u64, &str) {
-    let ts = embedded_timestamp(&c.name).unwrap_or(0);
+/// 从旧到新的稳定排序键：时间分量（按 `recency` 选内嵌 epoch 秒或 0）→ mtime → 文件名。
+/// 同级时按名字兜底，保证同样的集合永远得到同样的顺序（幂等）。
+fn recency_key(c: &Candidate, recency: Recency) -> (u64, u64, &str) {
+    let ts = match recency {
+        Recency::EmbeddedEpoch => embedded_timestamp(&c.name).unwrap_or(0),
+        Recency::Mtime => 0,
+    };
     let mtime_ms = c
         .mtime
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
@@ -107,17 +145,30 @@ pub(crate) fn is_older_than(mtime: Option<SystemTime>, now: SystemTime, max_age:
     }
 }
 
-/// 把"该删哪些"算出来（纯函数，不碰文件系统）。`candidates` 里的顺序不影响结果。
-///
-/// 返回 `(删除列表按从旧到新, 保留列表按从旧到新)`。
+/// 测试入口：挂起 dump 的既有语义（按内嵌 epoch 秒排序）。
+/// 生产路径统一走 `plan_with`（`prune` 走 `prune_with`），所以这里只给单测用 —— 不加 `pub(crate)`
+/// 的“兼容别名”会让 clippy 的 dead_code 在 `-D warnings` 下判红（2026-12-14 实测）。
+#[cfg(test)]
 pub(crate) fn plan(
     candidates: &[Candidate],
     policy: &RetentionPolicy,
     now: SystemTime,
 ) -> (Vec<Candidate>, Vec<Candidate>) {
+    plan_with(candidates, policy, now, Recency::EmbeddedEpoch)
+}
+
+/// 把"该删哪些"算出来（纯函数，不碰文件系统）。`candidates` 里的顺序不影响结果。
+///
+/// 返回 `(删除列表按从旧到新, 保留列表按从旧到新)`。`recency` 决定"新旧"的排序键：
+/// 文件名里没有时间语义的产物（Node 崩溃报告）必须用 `Recency::Mtime`。
+pub(crate) fn plan_with(
+    candidates: &[Candidate],
+    policy: &RetentionPolicy,
+    now: SystemTime,
+    recency: Recency,
+) -> (Vec<Candidate>, Vec<Candidate>) {
     let mut sorted: Vec<Candidate> = candidates.to_vec();
-    // 从旧到新：先比文件名内嵌的 epoch 秒（pid 在前，名字序不可靠），再比 mtime。
-    sorted.sort_by(|a, b| recency_key(a).cmp(&recency_key(b)));
+    sorted.sort_by(|a, b| recency_key(a, recency).cmp(&recency_key(b, recency)));
 
     let keep_newest = policy.keep_newest.max(1);
     let mut victims: Vec<Candidate> = Vec::new();
@@ -154,7 +205,7 @@ pub(crate) fn plan(
     // （规则叠加后理论上仍可能把最新一份算进 victims：例如它的 mtime 也很旧。）
     let newest_name = candidates
         .iter()
-        .max_by(|a, b| recency_key(a).cmp(&recency_key(b)))
+        .max_by(|a, b| recency_key(a, recency).cmp(&recency_key(b, recency)))
         .map(|c| c.name.clone());
     if let Some(newest_name) = newest_name {
         let newest_is_a_victim = victims.iter().any(|v| v.name == newest_name);
@@ -168,20 +219,44 @@ pub(crate) fn plan(
     }
 
     // 两个列表都按从旧到新返回（调用方据此从最旧开始删、日志/测试也可复现）。
-    victims.sort_by(|a, b| recency_key(a).cmp(&recency_key(b)));
-    rest.sort_by(|a, b| recency_key(a).cmp(&recency_key(b)));
+    victims.sort_by(|a, b| recency_key(a, recency).cmp(&recency_key(b, recency)));
+    rest.sort_by(|a, b| recency_key(a, recency).cmp(&recency_key(b, recency)));
     (victims, rest)
+}
+
+/// `prune` 的既有语义（挂起 dump：按内嵌 epoch 秒排序）。保持签名不变。
+pub(crate) fn prune(
+    dir: &Path,
+    prefix: &str,
+    policy: &RetentionPolicy,
+    now: SystemTime,
+) -> RetentionOutcome {
+    prune_with(dir, prefix, policy, now, Recency::EmbeddedEpoch)
+}
+
+/// Node 崩溃报告（`report.*.json`）的留存：三档规则与 hang dump 相同，但按 **mtime** 排序。
+/// 报告名尾部是进程内序号（`.0.001`），按内嵌序号排序会把新报告当旧的删掉（见 `Recency`）。
+/// 目录读不到 ⇒ 全 0（尽力而为的清理，不能影响调用方主流程）。
+pub(crate) fn prune_node_reports(dir: &Path, now: SystemTime) -> RetentionOutcome {
+    prune_with(
+        dir,
+        NODE_REPORT_PREFIX,
+        &NODE_REPORT_POLICY,
+        now,
+        Recency::Mtime,
+    )
 }
 
 /// 扫目录 + 算规则 + 删除。只处理文件名以 `prefix` 开头的**普通文件**（子目录不动）。
 ///
 /// 目录读不到 ⇒ 当作"没有候选"（`removed = 0`），不 panic —— 保留策略是尽力而为的清理，
 /// 不能因为它自己失败而影响 dump 主流程。
-pub(crate) fn prune(
+pub(crate) fn prune_with(
     dir: &Path,
     prefix: &str,
     policy: &RetentionPolicy,
     now: SystemTime,
+    recency: Recency,
 ) -> RetentionOutcome {
     let Ok(entries) = fs::read_dir(dir) else {
         return RetentionOutcome::default();
@@ -207,7 +282,7 @@ pub(crate) fn prune(
         });
     }
 
-    let (victims, kept) = plan(&candidates, policy, now);
+    let (victims, kept) = plan_with(&candidates, policy, now, recency);
     let mut outcome = RetentionOutcome {
         kept: kept.len(),
         kept_bytes: kept.iter().map(|c| c.len).sum(),
@@ -455,5 +530,114 @@ mod tests {
             Duration::from_secs(14 * 24 * 60 * 60)
         );
         assert_eq!(HANG_DUMP_POLICY.max_total_bytes, 1024 * 1024 * 1024);
+    }
+
+    // ── Node 崩溃报告（report.*.json）：按 mtime 的份数 / 时间 / 总量 ────────
+    #[test]
+    fn node_report_policy_matches_the_documented_numbers() {
+        // README / CONTRIBUTING / scripts/test-log-rotation.mjs 写「10 份 + 14 天 + 总量 ≤256MiB」。
+        assert_eq!(NODE_REPORT_PREFIX, "report.");
+        assert_eq!(NODE_REPORT_POLICY.keep_newest, 10);
+        assert_eq!(
+            NODE_REPORT_POLICY.max_age,
+            Duration::from_secs(14 * 24 * 60 * 60)
+        );
+        assert_eq!(NODE_REPORT_POLICY.max_total_bytes, 256 * 1024 * 1024);
+    }
+
+    // 报告名尾部是进程内序号（`.0.001`），没有时间语义：embedded_timestamp 解析不出时间戳。
+    // 因此 report 留存显式选 `Recency::Mtime`，而不是靠“解析失败退回 mtime”的巧合。
+    #[test]
+    fn node_report_ordering_is_explicitly_mtime() {
+        let n = now();
+        let older_name = "report.20260101.000000.111.0.999.json";
+        let newer_name = "report.20261201.000000.111.0.001.json";
+        assert_eq!(embedded_timestamp(older_name), None);
+        assert_eq!(embedded_timestamp(newer_name), None);
+        let all = vec![
+            cand(older_name, 10, Some(n - Duration::from_secs(3600))),
+            cand(newer_name, 10, Some(n - Duration::from_secs(60))),
+        ];
+        let keep_one = policy(1, 14, u64::MAX);
+        let (victims, kept) = plan_with(&all, &keep_one, n, Recency::Mtime);
+        assert_eq!(names(&kept), vec![newer_name.to_string()], "按 mtime 必须留下更新的一份");
+        assert_eq!(names(&victims), vec![older_name.to_string()]);
+        // 同一份输入即使走内嵌时间戳维度也不会误删新的（解析不出 ⇒ 退回 mtime），
+        // 但策略必须显式声明 mtime：命名格式一旦带上数字尾巴，排序键不能靠巧合。
+        let (epoch_victims, epoch_kept) = plan_with(&all, &keep_one, n, Recency::EmbeddedEpoch);
+        assert_eq!(names(&epoch_kept), vec![newer_name.to_string()]);
+        assert_eq!(names(&epoch_victims), vec![older_name.to_string()]);
+    }
+
+    #[test]
+    fn node_report_age_rule_removes_old_reports_but_never_the_newest_one() {
+        let n = now();
+        let old = Some(n - Duration::from_secs(20 * 86400));
+        let all = vec![
+            cand("report.20261101.000000.1.0.001.json", 10, old),
+            cand("report.20261102.000000.1.0.002.json", 10, old),
+            cand("report.20261213.000000.1.0.003.json", 10, Some(n)),
+        ];
+        let (victims, kept) = plan_with(&all, &NODE_REPORT_POLICY, n, Recency::Mtime);
+        assert_eq!(victims.len(), 2, "两份超过 14 天的报告必须被清掉");
+        assert_eq!(names(&kept), vec!["report.20261213.000000.1.0.003.json".to_string()]);
+    }
+
+    #[test]
+    fn node_report_retention_bounds_a_real_directory() {
+        let dir = tmp_base("node-reports");
+        for i in 0..12 {
+            write_file(&dir, &format!("report.202611{:02}.000000.1.0.00{i}.json", i + 1), 8);
+        }
+        // 同目录的其它取证产物不归这条策略管。
+        write_file(&dir, "dshweb-hang-1-2.dmp", 8);
+        write_file(&dir, "manager-report-1-2.json", 8);
+        write_file(&dir, "manager-exception-1.txt", 8);
+        fs::create_dir_all(dir.join("manager-crash-1-gen1")).unwrap();
+
+        let outcome = prune_node_reports(&dir, now());
+        assert_eq!(outcome.removed, 2, "12 份报告应只删最旧的 2 份：{outcome:?}");
+        assert_eq!(outcome.kept, 10);
+        assert_eq!(outcome.freed_bytes, 16);
+        assert!(!dir.join("report.20261101.000000.1.0.000.json").exists());
+        assert!(!dir.join("report.20261102.000000.1.0.001.json").exists());
+        assert!(dir.join("report.20261112.000000.1.0.0011.json").exists());
+        assert!(dir.join("dshweb-hang-1-2.dmp").exists(), "hang dump 不归报告策略删");
+        assert!(dir.join("manager-report-1-2.json").exists());
+        assert!(dir.join("manager-exception-1.txt").exists());
+        assert!(dir.join("manager-crash-1-gen1").is_dir());
+        // 再跑一次幂等：没有可删的，也不报错。
+        let again = prune_node_reports(&dir, now());
+        assert_eq!(again.removed, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 负向对照：把策略“关掉”（keep 无限大）后，同一批 12 份报告会全部留下 ——
+    // 上面 `kept <= 10` 形态的断言必须因此变红。它证明这份单测能区分启用/禁用留存。
+    #[test]
+    fn negative_control_disabled_report_retention_would_break_the_bound() {
+        let n = now();
+        let all: Vec<Candidate> = (0..12)
+            .map(|i| {
+                cand(
+                    &format!("report.20261210.000000.1.0.00{i}.json"),
+                    8,
+                    Some(n - Duration::from_secs(60 * i as u64)),
+                )
+            })
+            .collect();
+        let enabled = plan_with(&all, &NODE_REPORT_POLICY, n, Recency::Mtime);
+        assert!(enabled.1.len() <= NODE_REPORT_KEEP, "启用策略后保留份数必须 ≤ 10");
+        let disabled = RetentionPolicy {
+            keep_newest: usize::MAX,
+            max_age: Duration::from_secs(u64::MAX / 2),
+            max_total_bytes: u64::MAX,
+        };
+        let kept_all = plan_with(&all, &disabled, n, Recency::Mtime);
+        assert_eq!(kept_all.1.len(), 12, "禁用留存后 12 份都该留下（负向对照的形态）");
+        assert!(
+            kept_all.1.len() > NODE_REPORT_KEEP,
+            "负向对照失效：禁用留存后仍满足“≤10 份”这个判据"
+        );
     }
 }
