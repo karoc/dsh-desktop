@@ -38,7 +38,7 @@ import { planShellPluginCleanup } from './shell-plugins.mjs'
 import { bakeBridgePortSource, checkScriptSyntax, normalizeBakedBridgePort } from './bake-port.mjs'
 import {
   decidePatienceExtension, decideWatchdogRestart, PRE_DUMP_PATIENCE_MS, STARTUP_MUTE_MS,
-  STALL_BUSY_CEILING_MS, STALL_PROBE_TIMEOUT_MS, STALL_SAMPLE_MS, WATCHDOG_TICK_MS,
+  stallBusyCeilingMs, STALL_PROBE_TIMEOUT_MS, STALL_SAMPLE_MS, WATCHDOG_TICK_MS,
   watchdogGivesUp,
 } from './lib/watchdog-policy.mjs'
 import { classifyInstallError, errorText } from './lib/install-error.mjs'
@@ -1875,13 +1875,19 @@ async function watchdogTick(hooks = {}) {
     // 2026-11-17 正式版实测 22.5s+，进程仍在烧 CPU）；死锁/真挂起则 CPU 空闲。
     // 每 5s 采样子进程 CPU + 再探一次：忙且未到 ceiling ⇒ 继续等；空闲/采样不可用/
     // 到顶 ⇒ 立即走原 dump+restart（真挂起检测不退化）。
+    // ceiling 按相位取值（stallBusyCeilingMs）：启动宽限内 180s —— 冷启动建索引/插件状态
+    // 时 dsh 可 112-123% CPU 持续 70s+（2026-12-14 02:30 实测 74s），旧的恒定 60s 会在
+    // warmup 中途请求 dump + 重启，把一次正常启动打断成 boot/restart 循环；宽限外仍是 60s。
     while (true) {
       const waited = now() - firstMissAt
-      if (waited >= STALL_BUSY_CEILING_MS) {
-        writeLog(`watchdog: dsh web stalled ${Math.round(waited / 1000)}s — reached the ${Math.round(STALL_BUSY_CEILING_MS / 1000)}s ceiling — asking the shell for a dump`)
+      // 相位按"URL 被 arm 以来"算（恢复时会重新 arm，与 miss 阈值的相位同源）；
+      // 长卡顿跨过宽限边界时下一拍自动切到 steady ceiling。
+      const ceilingMs = stallBusyCeilingMs(now() - watchdogArmedAt)
+      if (waited >= ceilingMs) {
+        writeLog(`watchdog: dsh web stalled ${Math.round(waited / 1000)}s — reached the ${Math.round(ceilingMs / 1000)}s ceiling — asking the shell for a dump`)
         break
       }
-      const windowMs = Math.min(STALL_SAMPLE_MS, STALL_BUSY_CEILING_MS - waited)
+      const windowMs = Math.min(STALL_SAMPLE_MS, ceilingMs - waited)
       const beforeCpu = await sampleCpu(currentChildPid)
       const [probeResult] = await Promise.all([
         probe(stuckUrl, Math.min(STALL_PROBE_TIMEOUT_MS, windowMs)),
@@ -1899,19 +1905,23 @@ async function watchdogTick(hooks = {}) {
         writeLog(`watchdog: dsh web slow but alive after ${missCount} miss(es) + ${Math.round((now() - firstMissAt) / 1000)}s busy stall (probe ${probeResult.status}) — no dump, no restart`)
         return
       }
+      // 采样期间可能跨过启动宽限边界：判定与日志用**当下**的 ceiling（最多一个 5s
+      // 窗口的越界，下一拍起点就会按 steady 收口），避免"66s/180s"紧接着"60s ceiling"。
+      const verdictCeilingMs = stallBusyCeilingMs(now() - watchdogArmedAt)
       const verdict = decidePatienceExtension({
         waitedMs: now() - firstMissAt,
         cpuDeltaMs: beforeCpu === null || afterCpu === null ? null : Math.max(0, afterCpu - beforeCpu),
         sampleWindowMs: windowMs,
+        ceilingMs: verdictCeilingMs,
       })
       if (verdict.action === 'extend') {
-        writeLog(`watchdog: stalled but busy — extending patience (cpu ${Math.round((verdict.cpuRatio ?? 0) * 100)}%, ${Math.round(verdict.waitedMs / 1000)}s/${Math.round(STALL_BUSY_CEILING_MS / 1000)}s since first miss) (${logSafeUrl(stuckUrl)})`)
+        writeLog(`watchdog: stalled but busy — extending patience (cpu ${Math.round((verdict.cpuRatio ?? 0) * 100)}%, ${Math.round(verdict.waitedMs / 1000)}s/${Math.round(verdictCeilingMs / 1000)}s since first miss) (${logSafeUrl(stuckUrl)})`)
         continue
       }
       if (verdict.action === 'idle') {
         writeLog(`watchdog: dsh web stalled but IDLE (cpu ${Math.round((verdict.cpuRatio ?? 0) * 100)}% of one core) — treating it as dead`)
       } else if (verdict.action === 'ceiling') {
-        writeLog(`watchdog: dsh web stalled ${Math.round(verdict.waitedMs / 1000)}s — reached the ${Math.round(STALL_BUSY_CEILING_MS / 1000)}s ceiling — asking the shell for a dump`)
+        writeLog(`watchdog: dsh web stalled ${Math.round(verdict.waitedMs / 1000)}s — reached the ${Math.round(verdictCeilingMs / 1000)}s ceiling — asking the shell for a dump`)
       } else if (verdict.action === 'unknown') {
         writeLog('watchdog: dsh web child CPU unavailable on this platform — falling back to the dump+restart boundary')
       }
@@ -1980,6 +1990,8 @@ function killTree(pid) {
 // ⑥ 忙 25s 后应答（CPU-aware 扩展）⇒ 不得 dump/重启；
 // ⑦ 空闲 25s ⇒ 立即按原边界 dump+restart（真挂起检测不退化）；
 // ⑧ 忙过 60s ceiling ⇒ 仍然 dump + restart。
+// ⑨ 启动宽限内忙过 60s（62s+）后应答 ⇒ 按 startup ceiling 180s 继续等，不得 dump/重启
+//    （把 ceiling 写成恒定 60s，本条必红 —— 负向对照见 test-watchdog-recovery.mjs）。
 // 由 scripts/test-watchdog-recovery.mjs 调用，并对本文件做变异自证（见该脚本）。
 async function runWatchdogSelfTest() {
   const saved = {
@@ -2078,6 +2090,23 @@ async function runWatchdogSelfTest() {
       wantDumps: 1,
       wantLog: /reached the 60s ceiling/,
       wantRearmed: false,
+    },
+    {
+      // ⑨ 启动阶段（URL 刚 arm 30s）的冷启动忙卡顿：5 次 miss 后 patient 失败，随后
+      // 7 个 5s 窗口一直 busy（= 62s > steady 的 60s ceiling），第 8 个窗口内应答。
+      // 期望：startup ceiling 180s ⇒ 全程 extend、不 dump、不 kill、重新 arm；
+      // 恒定 60s 的实现在 waited=62s 处就会走 ceiling ⇒ dump+restart（负向对照）。
+      // probes = 5 ticks + 1 patient + 7 扩展窗口 的 miss，最后 1 个 ok。
+      name: 'startup busy stall outlives the steady ceiling and answers',
+      probes: [...new Array(13).fill(miss), { ok: true, status: 303 }],
+      cpu: new Array(20).fill(0).map((_, index) => 1000 + index * 4000),
+      ticks: 5,
+      armedAtAgoMs: 30000,
+      wantKills: 0,
+      wantDumps: 0,
+      wantLog: /watchdog: dsh web slow but alive after 5 miss\(es\) \+ 6\d+s busy stall/,
+      wantAlso: /watchdog: stalled but busy — extending patience \(cpu \d+%, \d+s\/180s since first miss\)/,
+      wantRearmed: true,
     },
     {
       name: 'second stall skips the dump',
