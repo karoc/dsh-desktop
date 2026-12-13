@@ -7,7 +7,7 @@
 // 再探一次 URL；2xx–4xx ⇒ 记 recovered、清零、不杀不重启；仍无响应 ⇒ 照旧杀。
 //
 // 本套件跑 manager 内置的 `--self-test-watchdog`（用桩把探活结果按顺序喂给**真实的
-// watchdogTick**），并做八个**变异自证**——证明这些断言真的会失败：
+// watchdogTick**），并做九个**变异自证**——证明这些断言真的会失败：
 //   ① 把 `if (recheck.ok)` 改成 `if (false)` ⇒ 场景 1（已恢复）必红；
 //   ② 改成 `if (true)` ⇒ 场景 2（真挂起）必红；
 //   ③ 把日志里的 `recovered` 改掉 ⇒ 场景 1 的日志断言必红（防"日志只是摆设"）；
@@ -103,7 +103,7 @@ check('场景 ⑧：忙过 60s ceiling ⇒ 仍然 dump + restart', () => {
   assert.match(real.stdout, /reached the 60s ceiling/)
   assert.match(real.stdout, /PASS \(kill=1, dump=1\)/)
 })
-check('self-test 汇总 8/8', () => assert.match(real.stdout, /watchdog self-test: 8\/8 passed/))
+check('self-test 汇总 10/10', () => assert.match(real.stdout, /watchdog self-test: 10\/10 passed/))
 check('日志不含 token / 完整 URL（探针 URL 带 ?token=…）', () => {
   assert.ok(!real.stdout.includes('SELF-TEST-SECRET'), '日志泄露了探针 URL 里的 token')
   assert.ok(!/token=/.test(real.stdout), '日志出现了 token= 参数')
@@ -169,9 +169,29 @@ check('变异 ⑧ 扩展循环的应答分支永不执行 ⇒ 场景 ⑥ 必红'
   assert.match(r.stdout + r.stderr, /dump-web 应发 0 次，实际 1/)
 })
 
+check('场景 ⑨：第二次 unresponsive 不再请求 dump（只保留首次现场）', () => {
+  assert.match(real.stdout, /watchdog self-test: second stall skips the dump/)
+  assert.match(real.stdout, /dump already captured for this manager run/)
+  assert.match(real.stdout, /PASS \(kill=1, dump=0\)/)
+})
+check('场景 ⑩：连续 2 次重启后不再重启（give up，交给壳的启动页）', () => {
+  assert.match(real.stdout, /watchdog self-test: two restarts then give up/)
+  assert.match(real.stdout, /giving up; manual recovery required/)
+  assert.match(real.stdout, /PASS \(kill=1, dump=0\)/)
+})
+
+check('变异 ⑨ 熔断判定恒假 ⇒ 场景 ⑩ 必红（无限重启回归）', () => {
+  const r = runMutation('never-give-up', (s) => s.replace(
+    'return Number.isFinite(restarts) && restarts >= MAX_WATCHDOG_RESTARTS',
+    'return false',
+  ), join('lib', 'watchdog-policy.mjs'))
+  assert.notEqual(r.status, 0, '熔断失效后 self-test 仍然通过 = 假门禁')
+  assert.match(r.stdout + r.stderr, /缺少期望日志|kill 次数|dump-web/)
+})
+
 rmSync(work, { recursive: true, force: true })
 if (failures) {
   console.error(`\nFAILED: watchdog 恢复再探门禁 ${failures} 项`)
   process.exit(1)
 }
-console.log('\nPASS: watchdog 判据（启动宽限 5 miss/15s、宽限外 3 miss/9s、dump 前长窗口盘活、CPU-aware 有界扩展 / 真挂起仍重启 + 8 个变异自证）')
+console.log('\nPASS: watchdog 判据（启动宽限 5 miss/15s、宽限外 3 miss/9s、dump 前长窗口盘活、CPU-aware 有界扩展 / 真挂起仍重启 + 9 个变异自证）')
