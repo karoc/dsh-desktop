@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.34.6](https://github.com/karoc/dsh-desktop/compare/v0.34.5...v0.34.6) (2026-12-13)
+
+
+### Bug Fixes
+
+* **shell:** bound cross-URL hang dumps with a per-process budget ([#19](https://github.com/karoc/dsh-desktop/issues/19)) ([06698c1](https://github.com/karoc/dsh-desktop/commit/06698c18f1f9151c92ff36a7429b3abab41835cb))
+
 ## [0.34.5](https://github.com/karoc/dsh-desktop/compare/v0.34.4...v0.34.5) (2026-12-13)
 
 
