@@ -2012,13 +2012,13 @@ mod nav_guard_tests {
             nav_guard_decision(DEAD, Some(LIVE), Some((LIVE, 3_000, 0))),
             NavGuard::Navigate(LIVE.to_string())
         );
-        // 连续失败按 3/3/6/12/24/30s 曲线放大，封顶 30s（5 次仍在守卫预算内）
+        // 连续失败按 3/3/6/12/24/30s 曲线放大，封顶 30s（6 次 = 30s 档，仍在守卫预算内）
         assert_eq!(
-            nav_guard_decision(DEAD, Some(LIVE), Some((LIVE, 29_999, 5))),
+            nav_guard_decision(DEAD, Some(LIVE), Some((LIVE, 29_999, 6))),
             NavGuard::Skip
         );
         assert_eq!(
-            nav_guard_decision(DEAD, Some(LIVE), Some((LIVE, 30_000, 5))),
+            nav_guard_decision(DEAD, Some(LIVE), Some((LIVE, 30_000, 6))),
             NavGuard::Navigate(LIVE.to_string())
         );
         // 目标变了（live 端口又漂移）→ 不受旧目标窗口约束
