@@ -29,7 +29,7 @@ mod web_dump;
 use manager_guard::{MgrPhase, ManagerExit, ManagerGuard};
 use nav_recovery::{
     nav_fallback_interval_secs, nav_fallback_terminal_message, nav_fallback_terminal_notice,
-    nav_guard_exhausted, NavFallbackState, NavFallbackStep,
+    nav_guard_exhausted, NavFallbackState, NavFallbackStep, TargetState,
 };
 
 /// The shell chrome (custom title bar + menu bar), injected into the MAIN
@@ -6592,39 +6592,62 @@ pub fn run() {
                         // 目标可用性探测（2026-12-14 死胡同）：目标进程没起来/不应答时
                         // 导航会创建一个永远 pending 的请求，下一轮 navigate 又把它取消，
                         // 页面永远停在原文档上（线上复现：dsh 健康但页面停在启动页）。
-                        // 只在退避窗口已过时探测，避免每 1.5s 打一次；探测复用挂起看护
-                        // 的 probe_url（任意 HTTP 状态都算可达，401/403 也算）。
+                        // 但 2026-12-15 回归证明"探测超时"不等于"目标死了"：线上 dsh 健康，
+                        // 401 首字节实测 1.19s，800ms 探测预算把它判成 not answering，先
+                        // 逃逸再永久停导航（TargetDown 不消耗 attempts，探测不恢复就永远
+                        // 不再导航），页面永远进不了 dsh。现在用三态探测（3s 预算，与挂起
+                        // 看护/manager 看齐）：Answered=任意 HTTP 状态（含 401/403）正常走
+                        // 状态机；Slow=TCP 通但超时（忙，不是 down）不逃逸、首轮 fail-open
+                        // 导航一次、之后等待 pending 导航完成；Unreachable=连接被拒/解析
+                        // 失败，保留原有"逃逸一次 + TargetDown"的有界探测门。
+                        // 只在退避窗口已过时探测，避免每 1.5s 打一次。
                         let due = {
                             let state = NAV_FALLBACK.lock().unwrap();
                             !state.terminal
                                 && last_nav.elapsed().as_secs()
                                     >= nav_fallback_interval_secs(state.attempts)
                         };
-                        let target_ready = ready
-                            || !due
-                            || web_dump::probe_url(&live, std::time::Duration::from_millis(800));
-                        if !target_ready && target_was_ready {
-                            log_line(
-                                &nav_data_dir,
-                                "nav-fallback: live target not answering HTTP; not navigating until it does",
-                            );
+                        let target = if ready || !due {
+                            TargetState::Responding
+                        } else {
+                            match web_dump::probe_liveness(
+                                &live,
+                                std::time::Duration::from_millis(3000),
+                            ) {
+                                web_dump::ProbeOutcome::Answered => TargetState::Responding,
+                                web_dump::ProbeOutcome::Ambiguous => TargetState::Slow,
+                                web_dump::ProbeOutcome::Unreachable => TargetState::Unreachable,
+                            }
+                        };
+                        if target_was_ready {
+                            match target {
+                                TargetState::Unreachable => log_line(
+                                    &nav_data_dir,
+                                    "nav-fallback: live target not answering HTTP; not navigating until it does",
+                                ),
+                                TargetState::Slow => log_line(
+                                    &nav_data_dir,
+                                    "nav-fallback: live target probe timed out (target busy); holding navigation, not escaping",
+                                ),
+                                TargetState::Responding => {}
+                            }
                         }
-                        target_was_ready = target_ready;
+                        target_was_ready = target == TargetState::Responding;
                         let step = {
                             let mut state = NAV_FALLBACK.lock().unwrap();
-                            state.tick(
+                            state.tick_with_target(
                                 ready,
                                 last_nav.elapsed().as_secs(),
                                 launcher.is_some(),
-                                target_ready,
+                                target,
                             )
                         };
                         match step {
                             NavFallbackStep::Ready => clear_nav_fallback_error(&nav_app),
                             NavFallbackStep::Wait | NavFallbackStep::Terminal => {}
                             NavFallbackStep::TargetDown => {
-                                // 目标没应答：这次不导航，只把退避基准前移，避免制造
-                                // 一个永远 pending 的导航请求（死胡同的直接成因）。
+                                // 目标没应答或忙：这次不导航，只把退避基准前移，避免制造/
+                                // 取消一个 pending 的导航请求（死胡同的直接成因）。
                                 last_nav = std::time::Instant::now();
                             }
                             NavFallbackStep::Navigate => {

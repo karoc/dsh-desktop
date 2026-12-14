@@ -16,27 +16,53 @@ use crate::retention;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+/// Result of probing the live dsh URL. The navigation fallback must tell
+/// "nothing is listening" apart from "listening but busy": a healthy dsh
+/// answering 401 in ~1.2s was judged dead by the 800ms nav probe and the page
+/// was locked out of the fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    /// Any HTTP status line (2xx-5xx; 401/404 included) arrived: the server's
+    /// event loop answered.
+    Answered,
+    /// TCP connect timed out, or connected but no HTTP response arrived before
+    /// the deadline. Inconclusive/busy — not proof that the target is down.
+    Ambiguous,
+    /// Malformed URL, DNS failure, or TCP connect refused: nothing is listening.
+    Unreachable,
+}
+
 /// Probe the live dsh URL. Any HTTP status counts as alive (a 401/404 still
 /// proves the server's event loop answers); only connect failure, timeout or an
 /// empty response counts as a miss.
 pub(crate) fn probe_url(url: &str, timeout: Duration) -> bool {
+    matches!(probe_liveness(url, timeout), ProbeOutcome::Answered)
+}
+
+/// Tri-state probe used by the navigation fallback. Reads until five bytes
+/// arrive so a fragmented first TCP segment cannot look like a non-HTTP reply.
+pub(crate) fn probe_liveness(url: &str, timeout: Duration) -> ProbeOutcome {
     let Ok(parsed) = tauri::Url::parse(url) else {
-        return false;
+        return ProbeOutcome::Unreachable;
     };
     let Some(host) = parsed.host_str() else {
-        return false;
+        return ProbeOutcome::Unreachable;
     };
     let Some(port) = parsed.port_or_known_default() else {
-        return false;
+        return ProbeOutcome::Unreachable;
     };
     let Ok(addr) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) else {
-        return false;
+        return ProbeOutcome::Unreachable;
     };
     let Some(addr) = addr.into_iter().next() else {
-        return false;
+        return ProbeOutcome::Unreachable;
     };
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
+    let mut stream = match std::net::TcpStream::connect_timeout(&addr, timeout) {
+        Ok(stream) => stream,
+        // Loopback connect timeout is ambiguous (accept backlog full / host slow),
+        // so fail open into the busy bucket instead of declaring the target down.
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return ProbeOutcome::Ambiguous,
+        Err(_) => return ProbeOutcome::Unreachable,
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -45,12 +71,31 @@ pub(crate) fn probe_url(url: &str, timeout: Duration) -> bool {
     );
     use std::io::{Read as _, Write as _};
     if stream.write_all(request.as_bytes()).is_err() {
-        return false;
+        return ProbeOutcome::Ambiguous;
     }
     let mut buf = [0u8; 64];
-    match stream.read(&mut buf) {
-        Ok(n) => n > 0 && buf.starts_with(b"HTTP/"),
-        Err(_) => false,
+    let mut total = 0usize;
+    loop {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => {
+                return if total >= 5 && buf[..total].starts_with(b"HTTP/") {
+                    ProbeOutcome::Answered
+                } else {
+                    ProbeOutcome::Unreachable
+                };
+            }
+            Ok(n) => {
+                total += n;
+                if total >= 5 {
+                    return if buf[..total].starts_with(b"HTTP/") {
+                        ProbeOutcome::Answered
+                    } else {
+                        ProbeOutcome::Unreachable
+                    };
+                }
+            }
+            Err(_) => return ProbeOutcome::Ambiguous,
+        }
     }
 }
 
@@ -311,6 +356,37 @@ mod tests {
     fn probe_rejects_unparseable_and_dead_urls() {
         assert!(!probe_url("not a url", Duration::from_millis(200)));
         assert!(!probe_url("http://127.0.0.1:1/", Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn probe_liveness_classifies_answered_busy_and_unreachable() {
+        use std::io::{Read as _, Write as _};
+        assert_eq!(probe_liveness("not a url", Duration::from_millis(200)), ProbeOutcome::Unreachable);
+        assert_eq!(probe_liveness("http://127.0.0.1:1/", Duration::from_millis(300)), ProbeOutcome::Unreachable);
+
+        // 401 within budget = alive (dsh's auth wall); response may be fragmented.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"H");
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = s.write_all(b"TTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        });
+        let url = format!("http://{addr}/");
+        assert_eq!(probe_liveness(&url, Duration::from_millis(1000)), ProbeOutcome::Answered);
+
+        // Connected but no answer before the deadline = Ambiguous, never Unreachable.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((_s, _)) = listener.accept() else { return };
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let url = format!("http://{addr}/");
+        assert_eq!(probe_liveness(&url, Duration::from_millis(100)), ProbeOutcome::Ambiguous);
     }
 
     fn hang_facts(misses: u32, cpu: Option<CpuWindow>) -> HangFacts {
