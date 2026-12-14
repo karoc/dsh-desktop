@@ -5063,9 +5063,10 @@ fn dump_dsh_web(app: &AppHandle, url: &str, source: &str) {
     // CPU-busy 闸门：目标 ≥10% 单核就跳过 dump，只让 manager 重启；真正死锁
     // （CPU≈0）才抓。watchdog 路径在 hang_facts 里已有同一道闸门。
     if source == "manager" && web_dump::busy_gate_enabled() {
-        if let Some(window) =
-            web_dump::sample_cpu_window(pid, std::time::Duration::from_millis(HANG_BUSY_SAMPLE_MS))
-        {
+        if let Some(window) = web_dump::sample_cpu_window(
+            pid,
+            std::time::Duration::from_millis(HANG_BUSY_SAMPLE_MS),
+        ) {
             if let Some(ratio) = window.ratio() {
                 if ratio >= web_dump::BUSY_STALL_MIN_RATIO {
                     log_line(
