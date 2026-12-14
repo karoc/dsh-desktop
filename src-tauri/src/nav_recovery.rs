@@ -254,6 +254,7 @@ impl NavFallbackState {
     /// 上限判断放在恢复决策与导航之前 —— 达到上限的那一次**不再**执行任何重试
     /// （否则等于多发一次），并只宣布一次终态。`target_ready=false` 不消耗
     /// attempts：目标没起来不算"页面加载失败"，否则上限会被一段长故障吃掉。
+    #[allow(dead_code)] // legacy bool API kept for existing tests; production uses tick_with_target
     pub(crate) fn tick(
         &mut self,
         client_ready: bool,
