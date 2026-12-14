@@ -113,7 +113,11 @@ check('场景 ⑨：启动宽限内忙过 60s（62s+）⇒ startup ceiling 180s 
   assert.match(block, /PASS \(kill=0, dump=0\)/)
   assert.ok(!/reached the 60s ceiling/.test(block), '启动阶段走到了 steady 的 60s ceiling（相位选择失效）')
 })
-check('self-test 汇总 11/11', () => assert.match(real.stdout, /watchdog self-test: 11\/11 passed/))
+check('self-test 汇总 12/12', () => assert.match(real.stdout, /watchdog self-test: 12\/12 passed/))
+check('探活剥掉 ?token=（否则每次探活都签发新 device-credential）', () => {
+  assert.match(real.stdout, /watchdog self-test: probe strips the launch token from the URL/)
+  assert.match(real.stdout, /PASS \(status=401, url=\/\)/)
+})
 check('日志不含 token / 完整 URL（探针 URL 带 ?token=…）', () => {
   assert.ok(!real.stdout.includes('SELF-TEST-SECRET'), '日志泄露了探针 URL 里的 token')
   assert.ok(!/token=/.test(real.stdout), '日志出现了 token= 参数')
@@ -134,6 +138,11 @@ function runMutation(label, transform, relativeTarget = 'server-manager.mjs') {
   rmSync(dir, { recursive: true, force: true })
   return result
 }
+
+check('变异 ⓪ 探活保留 ?token= ⇒ 必红', () => {
+  const r = runMutation('probe-keeps-token', (s) => s.replace("probe.search = ''", "probe.search = 'token=SELF-TEST-SECRET'"))
+  assert.notEqual(r.status, 0, '探活保留 token 后 self-test 仍然通过 = 假门禁')
+})
 
 check('变异 ① 恢复分支永不执行 ⇒ 场景 ① 必红', () => {
   const r = runMutation('no-recovery', (s) => s.replace('if (recheck.ok) {', 'if (false) {'))
