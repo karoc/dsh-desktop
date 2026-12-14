@@ -181,6 +181,19 @@ pub(crate) enum NavFallbackStep {
     Terminal,
 }
 
+/// 目标可用性探测结果（由 `web_dump::probe_liveness` 映射）。
+/// 关键区分：`Slow`（TCP 可达但 HTTP 超时）不是 down —— 据此逃逸或永久停导航
+/// 正是 2026-12-15 线上失败（dsh 忙但健康，401 首字节 1.19s > 800ms 探测预算）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetState {
+    /// 收到任意 HTTP 状态码应答（含 401/403/4xx/5xx）：正常走重载/逃逸状态机。
+    Responding,
+    /// TCP 连通/连接超时但超时内无 HTTP 应答：目标存在但忙，不是 down。
+    Slow,
+    /// URL 解析/DNS 失败或 TCP 连接被拒：端口确实无人监听，保留有界探测门。
+    Unreachable,
+}
+
 /// 导航兜底的进程级状态机（`lib.rs` 的 `NAV_FALLBACK` 持有）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct NavFallbackState {
@@ -241,12 +254,33 @@ impl NavFallbackState {
     /// 上限判断放在恢复决策与导航之前 —— 达到上限的那一次**不再**执行任何重试
     /// （否则等于多发一次），并只宣布一次终态。`target_ready=false` 不消耗
     /// attempts：目标没起来不算"页面加载失败"，否则上限会被一段长故障吃掉。
+    #[allow(dead_code)] // legacy bool API kept for existing tests; production uses tick_with_target
     pub(crate) fn tick(
         &mut self,
         client_ready: bool,
         since_last_secs: u64,
         launcher_available: bool,
         target_ready: bool,
+    ) -> NavFallbackStep {
+        // 旧布尔接口保留给纯状态机测试：true = 收到 HTTP 应答，false = 连接被拒。
+        let target = if target_ready {
+            TargetState::Responding
+        } else {
+            TargetState::Unreachable
+        };
+        self.tick_with_target(client_ready, since_last_secs, launcher_available, target)
+    }
+
+    /// 三态探测版本（`lib.rs` 的导航兜底使用）。`Slow` 不逃逸：逃逸会取消
+    /// in-flight 的文档加载；首轮（attempts == 0）fail-open 先导航一次（覆盖冷
+    /// 启动首次 navigate 丢失），已有导航在途时返回 `TargetDown` 保持等待，让
+    /// pending 导航有机会完成。`Unreachable` 沿用 `plan_recovery` 的有界门。
+    pub(crate) fn tick_with_target(
+        &mut self,
+        client_ready: bool,
+        since_last_secs: u64,
+        launcher_available: bool,
+        target: TargetState,
     ) -> NavFallbackStep {
         if client_ready {
             self.reset();
@@ -266,10 +300,19 @@ impl NavFallbackState {
                 self.attempts_at_last_escape,
                 launcher_available,
                 true,
-                target_ready,
+                target != TargetState::Unreachable,
             ) == NavRecoveryPlan::ParkOnLauncher;
             return NavFallbackStep::GiveUp { park_on_launcher: park };
         }
+        if target == TargetState::Slow {
+            // 目标存在但忙：不逃逸；首轮 fail-open 先发起一次导航，之后等待。
+            if self.attempts == 0 {
+                self.attempts = self.attempts.saturating_add(1);
+                return NavFallbackStep::Navigate;
+            }
+            return NavFallbackStep::TargetDown;
+        }
+        let target_ready = target == TargetState::Responding;
         match plan_recovery(
             self.attempts,
             self.escapes,
@@ -580,6 +623,46 @@ mod tests {
         }
         assert_eq!(state.escapes, 0);
         assert_eq!(state.attempts, 0);
+    }
+
+    /// 2026-12-15 回归（忙但健康的 dsh）：HTTP 探测超时（TCP 通）必须归类为
+    /// Slow —— 首轮 fail-open 导航一次，之后保持等待且**不得**逃逸；探测恢复
+    /// 应答后回到正常有界状态机。
+    #[test]
+    fn slow_target_fails_open_once_then_holds_without_escaping() {
+        let mut state = fresh();
+        assert_eq!(
+            state.tick_with_target(false, 30, true, TargetState::Slow),
+            NavFallbackStep::Navigate,
+            "没有在途导航时 fail-open，先发起首轮导航"
+        );
+        for _ in 0..10 {
+            assert_eq!(
+                state.tick_with_target(false, 30, true, TargetState::Slow),
+                NavFallbackStep::TargetDown,
+                "已有导航在途时保持等待，不再取消 pending 导航"
+            );
+        }
+        assert_eq!(state.attempts, 1, "Slow 等待不消耗重载额度");
+        assert_eq!(state.escapes, 0, "Slow 不是 down，不得逃逸到启动页");
+        assert!(!state.terminal, "Slow 不是失败，不得进入终态");
+        assert_eq!(
+            state.tick_with_target(false, 30, true, TargetState::Responding),
+            NavFallbackStep::Navigate,
+            "探测恢复应答后恢复正常重试"
+        );
+        assert_eq!(state.attempts, 2);
+    }
+
+    /// Slow 在已有 attempts（比如服务刚变忙）时也不能触发逃逸。
+    #[test]
+    fn slow_target_never_triggers_escape_after_navigations() {
+        let mut state = fresh();
+        for _ in 0..NAV_ESCAPE_AFTER_ATTEMPTS {
+            assert_eq!(state.tick_with_target(false, 30, true, TargetState::Responding), NavFallbackStep::Navigate);
+        }
+        assert_eq!(state.tick_with_target(false, 30, true, TargetState::Slow), NavFallbackStep::TargetDown);
+        assert_eq!(state.escapes, 0, "Slow 不得把页面导回启动页（会取消 pending 加载）");
     }
 
     /// nav-guard 的同目标重试上界（避免 30s 一次无限重试）。
