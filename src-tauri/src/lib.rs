@@ -5057,6 +5057,35 @@ fn dump_dsh_web(app: &AppHandle, url: &str, source: &str) {
         finish(app);
         return;
     };
+    // manager 的 dump 请求在「忙卡顿」时也会到达（它的 60s ceiling 优先于忙判据），
+    // 而忙卡顿不是死锁：目标仍在推进时抓 dump 只会把页面/磁盘拖垮——2026-12-14
+    // 16:40 实测单份 1.27GB，随后 WebView2 页面崩溃。壳侧在 manager 路径补同一道
+    // CPU-busy 闸门：目标 ≥10% 单核就跳过 dump，只让 manager 重启；真正死锁
+    // （CPU≈0）才抓。watchdog 路径在 hang_facts 里已有同一道闸门。
+    if source == "manager" && web_dump::busy_gate_enabled() {
+        if let Some(window) = web_dump::sample_cpu_window(
+            pid,
+            std::time::Duration::from_millis(HANG_BUSY_SAMPLE_MS),
+        ) {
+            if let Some(ratio) = window.ratio() {
+                if ratio >= web_dump::BUSY_STALL_MIN_RATIO {
+                    log_line(
+                        &data,
+                        &format!(
+                            "dsh web hang: dump SKIPPED for manager source — target busy (cpu {:.0}%), restart only",
+                            ratio * 100.0
+                        ),
+                    );
+                    *app.state::<ServerState>().last_error.lock().unwrap() = Some(
+                        "dsh web 无响应（目标进程仍在忙，未抓 dump）——若服务未自行恢复，点「重启服务」"
+                            .to_string(),
+                    );
+                    finish(app);
+                    return;
+                }
+            }
+        }
+    }
     let reports = runtime.join("reports");
     // fail-open-ok: 测试夹具清理临时目录（失败无副作用，不影响被验行为）
     let _ = std::fs::create_dir_all(&reports);

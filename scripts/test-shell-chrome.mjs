@@ -426,6 +426,7 @@ assert.ok(webDumpRs.includes('MiniDumpWithFullMemory'), 'hang dumps are full-mem
 assert.ok(webDumpRs.includes('OpenProcess') && webDumpRs.includes('PROCESS_VM_READ'), 'dump opens the process with VM_READ only')
 assert.ok(libRs.includes('HANG_STARTUP_GRACE_SECS'), 'hang probing has a startup grace (no false hang during boot)')
 assert.ok(libRs.includes('"dump-web"'), 'manager protocol line dump-web is handled by the shell')
+assert.ok(libRs.includes('dump SKIPPED for manager source'), 'manager dump is skipped when the target is CPU-busy (no 1GB dump on a busy stall)')
 const mgrRs = readFileSync(join(root, 'scripts', 'server-manager.mjs'), 'utf8')
 const mgrCopy = readFileSync(join(root, 'src-tauri', 'resources', 'manager', 'server-manager.mjs'), 'utf8')
 for (const [name, src] of [['scripts/server-manager.mjs', mgrRs], ['resources/manager copy', mgrCopy]]) {
