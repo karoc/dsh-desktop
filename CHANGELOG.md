@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.35.6](https://github.com/karoc/dsh-desktop/compare/v0.35.5...v0.35.6) (2026-12-14)
+
+
+### Bug Fixes
+
+* **watchdog:** strip the launch token from the liveness probe ([#36](https://github.com/karoc/dsh-desktop/issues/36)) ([32fc48d](https://github.com/karoc/dsh-desktop/commit/32fc48d3da69bf9ac58f48e659b09169456e3b9c))
+
 ## [0.35.5](https://github.com/karoc/dsh-desktop/compare/v0.35.4...v0.35.5) (2026-12-14)
 
 
