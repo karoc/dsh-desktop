@@ -1773,7 +1773,14 @@ function watchdogStart() {
  */
 async function probeLiveness(url, timeoutMs = 1500) {
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
+    // 探活绝不能带 ?token=：dsh 0.3.0 的 browser auth 对每个带 launch token
+    // 且无 cookie 的请求签发新的 device-credential 并整文件重写
+    // .credentials.yaml（2026-12-15 实测每 3s 一条 → 2.77MB/1.37 万条 → 100%
+    // CPU 自旋）。探活只关心可达性：剥掉 query/hash，任何 2xx–4xx 仍算活着。
+    const probe = new URL(url)
+    probe.search = ''
+    probe.hash = ''
+    const res = await fetch(probe, { signal: AbortSignal.timeout(timeoutMs) })
     return { ok: res.status >= 200 && res.status < 500, status: res.status }
   } catch (err) {
     return { ok: false, error: err?.name ?? 'fetch-failed' }
@@ -2183,7 +2190,40 @@ async function runWatchdogSelfTest() {
     restartRequested = saved.restartRequested
     watchdogRestarts = saved.watchdogRestarts
   }
-  return { failed, total: scenarios.length }
+  let total = scenarios.length
+  // ⑩ probeLiveness 必须剥掉 ?token=（否则每次探活都让 dsh 签发新的
+  // device-credential 并整文件重写 .credentials.yaml → 100% CPU 自旋）。
+  total += 1
+  console.log('watchdog self-test: probe strips the launch token from the URL')
+  {
+    const { createServer } = await import('node:http')
+    const seen = []
+    const server = createServer((req, res) => {
+      seen.push(req.url)
+      res.writeHead(401, { 'content-type': 'text/plain' })
+      res.end('no')
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const port = server.address().port
+      const result = await probeLiveness(`http://127.0.0.1:${port}/?token=SELF-TEST-SECRET&lang=zh`)
+      const problems = []
+      if (!(result.ok && result.status === 401)) problems.push(`probe result ${JSON.stringify(result)}，期望 ok:true/status:401`)
+      if (seen.length !== 1 || seen[0] !== '/') problems.push(`探活请求应剥掉 query（实际 ${JSON.stringify(seen)}）`)
+      if (problems.length) {
+        failed += 1
+        for (const problem of problems) console.error(`  FAIL ${problem}`)
+      } else {
+        console.log('  PASS (status=401, url=/)')
+      }
+    } catch (err) {
+      failed += 1
+      console.error(`  FAIL ${err?.message ?? err}`)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }
+  return { failed, total }
 }
 
 /** Ask the supervisor to re-spawn dsh (kill the current child if any). */
