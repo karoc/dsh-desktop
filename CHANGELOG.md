@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.35.4](https://github.com/karoc/dsh-desktop/compare/v0.35.3...v0.35.4) (2026-12-14)
+
+
+### Bug Fixes
+
+* **watchdog:** skip manager dump when dsh web is CPU-busy (full-memory dump retained for real deadlocks) ([#32](https://github.com/karoc/dsh-desktop/issues/32)) ([8d0bb89](https://github.com/karoc/dsh-desktop/commit/8d0bb89f706701a60ce39ec6eb53332bee369389))
+
 ## [0.35.3](https://github.com/karoc/dsh-desktop/compare/v0.35.2...v0.35.3) (2026-12-14)
 
 
