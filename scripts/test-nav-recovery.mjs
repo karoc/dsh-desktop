@@ -45,10 +45,15 @@ function audit(src) {
 
   // ── 兜底线程：探测门 + 逃逸 + 终态停车都接了线 ──
   need(
-    /state\.tick\(\s*ready,\s*last_nav\.elapsed\(\)\.as_secs\(\),\s*launcher\.is_some\(\),\s*target_ready,?\s*\)/s.test(src.lib),
-    'tick 必须收到 launcher 可用性与 target_ready（否则逃逸/探测门形同虚设）'
+    /state\.tick_with_target\(\s*ready,\s*last_nav\.elapsed\(\)\.as_secs\(\),\s*launcher\.is_some\(\),\s*target,?\s*\)/s.test(src.lib),
+    'tick_with_target 必须收到 launcher 可用性与三态 target（否则逃逸/探测门形同虚设）'
   )
-  need(/web_dump::probe_url\(&live,/.test(src.lib), '导航前必须探测 live URL 是否应答 HTTP')
+  need(/web_dump::probe_liveness\(\s*&live,/.test(src.lib), '导航前必须探测 live URL 是否应答 HTTP')
+  need(/Duration::from_millis\(3000\)/.test(src.lib), '导航探测预算必须是 3000ms（线上 401 首字节实测 1.19s，800ms 会误判 down）')
+  need(/TargetState::Slow/.test(src.lib), 'Slow 探测结果必须被映射接线（忙目标不得当 down）')
+  need(/fn tick_with_target\(/.test(src.mod), 'nav_recovery 必须提供三态 tick_with_target')
+  need(/if target == TargetState::Slow \{/.test(src.mod), 'Slow 必须单独处理（不得走 Unreachable 的逃逸路径）')
+  need(/fn slow_target_fails_open_once_then_holds_without_escaping/.test(src.mod), 'Slow 回归测试必在')
   need(/NavFallbackStep::TargetDown => \{/.test(src.lib), 'TargetDown 必须有调用点（不导航、只前移退避）')
   const targetDownArm = src.lib.split('NavFallbackStep::TargetDown => {')[1] || ''
   need(/last_nav = std::time::Instant::now\(\)/.test(targetDownArm.split('}')[0] || ''), 'TargetDown 调用点必须前移退避基准，否则每 1.5s 探测一次')
@@ -96,7 +101,8 @@ report('真实源码：导航恢复接线完整', audit(FILES))
 // ── mutation 负向对照：每个注入的缺陷都必须让 audit 变红 ──
 const mutations = [
   ['删掉逃逸臂', 'lib', (s) => s.replace(/NavFallbackStep::EscapeToLauncher => \{[\s\S]*?\n\s*\}/, 'NavFallbackStep::EscapeToLauncher => {}')],
-  ['删掉目标探测', 'lib', (s) => s.replace(/\|\| web_dump::probe_url\(&live,[\s\S]*?\)/, '|| true')],
+  ['删掉目标探测', 'lib', (s) => s.replace(/web_dump::probe_liveness\(\s*&live,\s*std::time::Duration::from_millis\(3000\),?\s*\)/, 'web_dump::ProbeOutcome::Answered')],
+  ['Slow 当 down 处理', 'mod', (s) => s.replace('if target == TargetState::Slow {', 'if false { // mutation-control')],
   ['调换停车顺序（先导航后写横幅）', 'lib', (s) => {
     // 把横幅写行挪到停车导航之后：启动页 chrome 注入时读不到横幅，会漏一帧。
     const setErr = /set_nav_fallback_error\(&nav_app, attempts\);\n/
@@ -119,4 +125,4 @@ if (failures > 0) {
   console.error(`\n导航恢复门禁失败：${failures} 项`)
   process.exit(1)
 }
-console.log('\n导航恢复门禁通过（含 5 个 mutation 负向对照）')
+console.log('\n导航恢复门禁通过（含 6 个 mutation 负向对照）')
