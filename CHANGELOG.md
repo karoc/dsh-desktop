@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.35.5](https://github.com/karoc/dsh-desktop/compare/v0.35.4...v0.35.5) (2026-12-14)
+
+
+### Bug Fixes
+
+* **nav:** do not treat a slow-but-alive dsh probe timeout as down ([#34](https://github.com/karoc/dsh-desktop/issues/34)) ([46a471d](https://github.com/karoc/dsh-desktop/commit/46a471d5bf50b4bd1995cf1d38ee160e7b2624d4))
+
 ## [0.35.4](https://github.com/karoc/dsh-desktop/compare/v0.35.3...v0.35.4) (2026-12-14)
 
 
