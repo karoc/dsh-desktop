@@ -362,7 +362,13 @@ mod tests {
     fn probe_liveness_classifies_answered_busy_and_unreachable() {
         use std::io::{Read as _, Write as _};
         assert_eq!(probe_liveness("not a url", Duration::from_millis(200)), ProbeOutcome::Unreachable);
-        assert_eq!(probe_liveness("http://127.0.0.1:1/", Duration::from_millis(300)), ProbeOutcome::Unreachable);
+        // Loopback closed port: Linux returns ConnectionRefused -> Unreachable;
+        // Windows connect_timeout returns TimedOut -> Ambiguous (the busy bucket
+        // by design). Either is acceptable; a dead target is never Answered.
+        assert!(matches!(
+            probe_liveness("http://127.0.0.1:1/", Duration::from_millis(300)),
+            ProbeOutcome::Unreachable | ProbeOutcome::Ambiguous
+        ));
 
         // 401 within budget = alive (dsh's auth wall); response may be fragmented.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
