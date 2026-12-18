@@ -21,6 +21,7 @@
 //        {"t":"url","url":"http://127.0.0.1:<port>"}
 //        {"t":"log","line":"..."}
 //        {"t":"update-status","current":...,"latest":...,"updateAvailable":bool}
+//          （检查失败/进行中也发：current = 本地已安装版本，latest = null）
 //   6. read JSON-line commands on stdin from the Rust shell:
 //        {"cmd":"check-update"} / {"cmd":"update-dsh"} / {"cmd":"restart-dsh"}
 //   7. on signal, kill the whole dsh tree (taskkill /T /F on Windows).
@@ -831,6 +832,10 @@ async function checkDshUpdate({ frozen = false } = {}) {
     if (frozen) log('dev mode: dsh 更新已冻结')
     return
   }
+  // 先上报本地已安装版本：npm 查询最长 60s，不能让它挡住关于弹窗/托盘看到当前版本。
+  latestVersion = null
+  nextVersion = null
+  emitUpdateStatus(false)
   try {
     await resolveRemoteVersions()
     log(`npm latest ${PACKAGE}: ${latestVersion ?? 'unknown'}${nextVersion ? ` (${nextTag ?? '?'} ${nextVersion})` : ''}`)
@@ -838,6 +843,9 @@ async function checkDshUpdate({ frozen = false } = {}) {
     latestVersion = null
     nextVersion = null
     log(`update check failed (offline?): ${err.message}`)
+    // 查询失败也要上报：current 是本地已安装版本（emitUpdateStatus 自己读），
+    // 否则壳的 update-status 停在默认空 current → 关于弹窗显示 v—。
+    emitUpdateStatus(false)
     return
   }
   const available = latestVersion !== null && versionGt(latestVersion, current)
