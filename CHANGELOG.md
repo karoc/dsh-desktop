@@ -21,6 +21,13 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.35.7](https://github.com/karoc/dsh-desktop/compare/v0.35.6...v0.35.7) (2026-12-18)
+
+
+### Bug Fixes
+
+* **shell:** show installed dsh version in About even when update check fails ([#42](https://github.com/karoc/dsh-desktop/issues/42)) ([ca88c4c](https://github.com/karoc/dsh-desktop/commit/ca88c4c356fb6a6739e3e6df41ca612ec303694e))
+
 ## [0.35.6](https://github.com/karoc/dsh-desktop/compare/v0.35.5...v0.35.6) (2026-12-14)
 
 
