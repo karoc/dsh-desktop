@@ -1475,8 +1475,11 @@
   }
 
   // 「关于」弹窗：软件名称 / 版本 / 构建日期 / dsh 本体版本 / 预装插件 + 确定。
+  // dsh 本体版本以 shell-state 的 dshVersion（直接读已安装 runtime）为准，
+  // updateInfo.current（更新检查状态）仅兜底 —— 更新检查失败/进行中时不再显示 v—。
   function openAboutDialog() {
-    const cur = updateInfo.current || '—';
+    const fmtDshVersion = (v) => (v ? `v${v}` : '—');
+    let dshVersion = updateInfo.current || '';
     const dev = PRODUCT_NAME.indexOf('Dev') >= 0 ? '（开发版）' : '';
     openDialog((card, close) => {
       card.appendChild(el('div', `关于 ${PRODUCT_NAME}`, 'dialog-title'));
@@ -1485,20 +1488,26 @@
       body.appendChild(dlgRow('软件名称', PRODUCT_NAME));
       body.appendChild(dlgRow('版本', `v${SHELL_VERSION}${dev}`));
       body.appendChild(dlgRow('构建日期', BUILD_DATE));
-      body.appendChild(dlgRow('dsh 本体', `v${cur}`));
+      const dshRow = dlgRow('dsh 本体', fmtDshVersion(dshVersion));
+      body.appendChild(dshRow);
       appendPreinstalledRows(body);
-      if (preinstalledVersions === null) {
-        // 首次打开时补拉一次（失败静默：只影响展示）。
-        // 必须用 shell-state：它带 preinstalled 字段（/shell/status 的 JSON 没有，
-        // 真机上用错端点会导致这几行完全不渲染）。
-        call('shell-state').then((r) => {
-          if (!r || !r.preinstalled || typeof r.preinstalled !== 'object') return;
+      // 补拉一次（失败静默：只影响展示）。
+      // 必须用 shell-state：它带 preinstalled / dshVersion 字段（/shell/status 的 JSON 没有，
+      // 真机上用错端点会导致这几行完全不渲染）。
+      call('shell-state').then((r) => {
+        if (!r) return;
+        if (typeof r.dshVersion === 'string' && r.dshVersion) {
+          dshVersion = r.dshVersion;
+          const cell = dshRow.querySelector('.dlg-v');
+          if (cell) cell.textContent = fmtDshVersion(dshVersion);
+        }
+        if (r.preinstalled && typeof r.preinstalled === 'object' && preinstalledVersions === null) {
           preinstalledVersions = r.preinstalled;
           appendPreinstalledRows(body);
-        // fail-open-ok: 桥调用 fire-and-forget，失败无后续依赖（下一轮探测会重试）
-        }).catch(() => {});
-      }
-      body.appendChild(el('div', 'DeepSeek Harness 桌面壳 —— 自带 Node 运行时，自动更新 dsh 官方 npm 包。', 'dlg-note'));
+        }
+      // fail-open-ok: 桥调用 fire-and-forget，失败无后续依赖（下一轮探测会重试）
+      }).catch(() => {});
+      body.appendChild(el('div', 'DeepSeek Harness 桌面壳 —— 自带 Node 运行时，自动检查 dsh 官方 npm 包更新，由你决定是否安装。', 'dlg-note'));
       card.appendChild(body);
       const actions = document.createElement('div');
       actions.className = 'dialog-actions';

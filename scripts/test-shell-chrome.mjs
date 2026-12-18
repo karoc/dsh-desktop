@@ -247,6 +247,33 @@ assert.ok(/fn preinstalled_versions\(/.test(libRs), 'lib.rs reads preinstalledVe
   assert.ok(/call\('shell-state'\)/.test(aboutBody), 'About dialog must fetch preinstalled via shell-state (the endpoint that carries it)')
   assert.ok(!/call\('shell-status'\)/.test(aboutBody), 'About dialog must NOT use shell-status (it has no preinstalled field)')
 }
+// 2026-12-18（card-7f367306）：关于弹窗 dsh 本体 v—。dsh 版本不能只依赖 updateInfo.current
+// （更新检查失败/进行中时为空 → v—），必须以 shell-state 的 dshVersion（直接读已安装 runtime）为准；
+// 描述不能把"检查更新 + 用户决定"写成"自动更新"。
+{
+  const aboutStart = chromeSrc.indexOf('function openAboutDialog')
+  const aboutBody = chromeSrc.slice(aboutStart, chromeSrc.indexOf('// 旧版接管双通道', aboutStart))
+  assert.ok(/r\.dshVersion/.test(aboutBody), 'About dialog reads installed dsh version from shell-state dshVersion')
+  assert.ok(/fmtDshVersion/.test(aboutBody), 'About dialog formats an empty dsh version as — (no v—)')
+  assert.ok(!/`v\${cur}`/.test(aboutBody), 'About dialog must not render v— when the version is missing')
+  assert.ok(!/自动更新 dsh 官方 npm 包/.test(aboutBody), 'About description must not claim auto-update (the check only reports; user decides)')
+  assert.ok(/自动检查/.test(aboutBody) && /由你决定/.test(aboutBody), 'About description says it checks and leaves the decision to the user')
+}
+// 2026-12-18（card-7f367306）：manager 的 checkDshUpdate 在 npm 查询失败时提前 return 过，没发
+// update-status。现在失败/查询前都要用本地 installedVersion 发一次（current 不依赖 npm）。
+{
+  const start = managerSrc.indexOf('async function checkDshUpdate')
+  const end = managerSrc.indexOf('\n}\n', start)
+  const body = managerSrc.slice(start, end > start ? end + 3 : start + 4000)
+  const catchIdx = body.indexOf('catch (err)')
+  assert.ok(catchIdx >= 0, 'checkDshUpdate has a catch for the registry failure')
+  assert.ok(/emitUpdateStatus\(false\)/.test(body.slice(catchIdx)), 'checkDshUpdate emits update-status on registry failure (current = installed version)')
+  assert.ok(/emitUpdateStatus\(false\)/.test(body.slice(0, body.indexOf('try {'))), 'checkDshUpdate emits local current before awaiting the registry')
+}
+// Rust：两处 shell-state JSON（桥 /shell/state + IPC get_shell_state）都要带 dshVersion。
+assert.ok(/fn installed_dsh_version\(/.test(libRs), 'lib.rs reads installed dsh version from runtime package.json')
+assert.equal((libRs.match(/"dshVersion": installed_dsh_version\(/g) || []).length, 2,
+  'both shell-state JSON sites expose dshVersion (bridge /shell/state + IPC get_shell_state)')
 
 // ── 升级单向性与回滚纪律（S3）──────────────────────────────────────────
 // dsh ≥0.1.7-alpha.1 把会话写成 v4，旧读取器拒读；迁移是"旁挂新代文件"，所以

@@ -278,6 +278,24 @@ const controls = [
     ),
     suite: 'scripts/test-shell-chrome.mjs',
   },
+  {
+    // 2026-12-18（card-7f367306）：关于弹窗 dsh 本体 v—。删掉 checkDshUpdate catch 里的
+    // emitUpdateStatus(false) ⇒ 关于弹窗 dsh 版本门禁必须红。
+    name: '更新检查失败不再 emitUpdateStatus ⇒ 关于弹窗 dsh 版本门禁必须红',
+    target: 'scripts/server-manager.mjs',
+    mutate: (s) => s.replace(
+      /(log\(`update check failed[^\n]*`\)\n)\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*emitUpdateStatus\(false\)\n/,
+      '$1',
+    ),
+    suite: 'scripts/test-shell-chrome.mjs',
+  },
+  {
+    // 2026-12-18（card-7f367306）：关于弹窗不读 shell-state 的 dshVersion ⇒ 门禁必须红。
+    name: '关于弹窗不读 shell-state dshVersion ⇒ 门禁必须红',
+    target: 'src-tauri/resources/ui/shell-chrome.js',
+    mutate: (s) => s.replace(/r\.dshVersion/g, 'updateInfo.current'),
+    suite: 'scripts/test-shell-chrome.mjs',
+  },
 ]
 
 let failures = 0

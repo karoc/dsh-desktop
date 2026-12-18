@@ -2567,6 +2567,49 @@ fn preinstalled_versions(runtime: &std::path::Path) -> serde_json::Value {
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
+/// `<runtime>/node_modules/@deepseek-ai/dsh/package.json` 的 `version`
+/// （关于弹窗显示已安装 dsh 本体版本用；直接读盘，不依赖 update-status 状态）。
+/// 缺失/损坏时返回 None —— 只影响展示，不影响任何行为。
+fn installed_dsh_version(runtime: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(
+        runtime.join("node_modules").join("@deepseek-ai").join("dsh").join("package.json"),
+    )
+    .ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    parsed.get("version").and_then(|v| v.as_str()).map(String::from)
+}
+
+#[cfg(test)]
+mod installed_dsh_version_tests {
+    use super::installed_dsh_version;
+
+    fn runtime_with_pkg(contents: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-about-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let pkg_dir = dir.join("node_modules").join("@deepseek-ai").join("dsh");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(pkg_dir.join("package.json"), contents).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reads_version_and_tolerates_missing_or_malformed() {
+        let good = runtime_with_pkg(r#"{"name":"@deepseek-ai/dsh","version":"0.3.0-rc.3"}"#);
+        assert_eq!(installed_dsh_version(&good), Some("0.3.0-rc.3".to_string()));
+        std::fs::remove_dir_all(&good).ok(); // fail-open-ok: 测试临时目录清理，失败不影响断言
+
+        let bad = runtime_with_pkg("{not json");
+        assert_eq!(installed_dsh_version(&bad), None);
+        std::fs::remove_dir_all(&bad).ok(); // fail-open-ok: 测试临时目录清理，失败不影响断言
+
+        let missing = std::env::temp_dir().join(format!("dsh-about-test-missing-{}", std::process::id()));
+        assert_eq!(installed_dsh_version(&missing), None);
+    }
+}
+
 // ── dev mode (P3) ───────────────────────────────────────────────────────────
 // dsh.json `devMode`: freezes dsh updates in the manager and unlocks the
 // WebView2 devtools. Module-level HMR roots are NOT available in production
@@ -3647,6 +3690,7 @@ fn handle_bridge_conn(stream: &mut TcpStream, app: &AppHandle) {
                     "gpu": gpu_accel(&runtime_dir(app)),
                     "titlebarContract": titlebar_contract(&runtime_dir(app)),
                     "preinstalled": preinstalled_versions(&runtime_dir(app)),
+                    "dshVersion": installed_dsh_version(&runtime_dir(app)),
                     "update": {
                         "current": upd.current,
                         "latest": upd.latest,
@@ -6096,6 +6140,7 @@ fn get_shell_state(app: AppHandle, state: State<'_, ServerState>) -> serde_json:
         "gpu": gpu_accel(&runtime_dir(&app)),
         "titlebarContract": titlebar_contract(&runtime_dir(&app)),
         "preinstalled": preinstalled_versions(&runtime_dir(&app)),
+        "dshVersion": installed_dsh_version(&runtime_dir(&app)),
         "update": {
             "current": upd.current,
             "latest": upd.latest,

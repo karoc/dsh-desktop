@@ -241,7 +241,7 @@ node scripts/smoke-windows.mjs
 mkdir -p /tmp/dshrt && cd /tmp/dshrt \
   && printf 'allowBuilds:\n  "@deepseek-ai/dsh-subprocess-local": true\n  koffi: true\n  node-pty: true\n  "@google/genai": true\n  protobufjs: true\n' > pnpm-workspace.yaml \
   && pnpm install @deepseek-ai/dsh --node-linker=hoisted --registry https://registry.npmmirror.com
-# 2) 用内置/本机 node 跑 manager（自动更新 dsh -> 注入插件 -> 拉起服务 -> 上报 URL）
+# 2) 用内置/本机 node 跑 manager（检查 dsh 更新，有更新时提示、由用户决定 -> 注入插件 -> 拉起服务 -> 上报 URL）
 node scripts/server-manager.mjs \
   --runtime-dir /tmp/dshrt \
   --resource-dir src-tauri/resources \
