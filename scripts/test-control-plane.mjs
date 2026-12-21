@@ -8,7 +8,8 @@
 // stays alive) so no real install / network is involved. DSH_DESKTOP_NO_UPDATE=1
 // keeps the registry check off.
 import { spawn } from 'node:child_process'
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -362,6 +363,121 @@ assert.ok(
 staleChild.kill('SIGTERM')
 await new Promise((resolvePromise) => staleChild.on('exit', resolvePromise))
 
-console.log('PASS — manager control plane (12 scenarios)')
+// ── scenario 10: preinstalled 资源目录里的备份/重复包不得覆盖真包或重复入册 ──
+// 2026-12-14 实测：resources/preinstalled 下出现 `dsh-kanban.bak-<stamp>` 时，
+// ensurePreinstalled 会把旧副本当第二个 dsh-kanban 再 copy 一遍，runtime 变旧且
+// manifest.preinstalled 出现重复项。修法：跳过隐藏/.bak- 目录，并按 package name
+// 去重（首个胜出）。本场景同时放 `.bak-` 备份和一个「真实目录名但同名 package」
+// 的重复包；若退回旧实现，备份/重复内容会覆盖安装结果并污染名单。
+const backupResources = join(work, 'resources-preinstalled-guard')
+cpSync(resources, backupResources, { recursive: true })
+const kanbanSrc = join(backupResources, 'preinstalled', 'dsh-kanban')
+const kanbanRealPkg = JSON.parse(readFileSync(join(kanbanSrc, 'package.json'), 'utf8'))
+const kanbanBak = join(backupResources, 'preinstalled', 'dsh-kanban.bak-123')
+cpSync(kanbanSrc, kanbanBak, { recursive: true })
+writeFileSync(join(kanbanBak, 'BACKUP_MARKER'), 'backup')
+const kanbanBakPkg = JSON.parse(readFileSync(join(kanbanBak, 'package.json'), 'utf8'))
+kanbanBakPkg.version = '0.0.0-bak'
+writeFileSync(join(kanbanBak, 'package.json'), JSON.stringify(kanbanBakPkg, null, 2) + '\n')
+const kanbanDup = join(backupResources, 'preinstalled', 'dsh-kanban-dup')
+cpSync(kanbanSrc, kanbanDup, { recursive: true })
+writeFileSync(join(kanbanDup, 'DUP_MARKER'), 'duplicate')
+const kanbanDupPkg = JSON.parse(readFileSync(join(kanbanDup, 'package.json'), 'utf8'))
+kanbanDupPkg.version = '0.0.0-dup'
+writeFileSync(join(kanbanDup, 'package.json'), JSON.stringify(kanbanDupPkg, null, 2) + '\n')
+
+const backupRuntime = join(work, 'runtime-preinstalled-guard')
+const backupDsh = join(backupRuntime, 'node_modules', '@deepseek-ai', 'dsh')
+mkdirSync(join(backupDsh, 'lib'), { recursive: true })
+writeFileSync(join(backupDsh, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.9-test' }))
+writeFileSync(join(backupDsh, 'lib', 'bin.js'), `
+process.stdout.write(JSON.stringify({ t: 'url', url: 'http://127.0.0.1:19997' }) + '\\n')
+setInterval(() => {}, 1000)
+`)
+mkdirSync(join(backupRuntime, 'node_modules', 'pnpm', 'bin'), { recursive: true })
+writeFileSync(join(backupRuntime, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'), '// pnpm stub\n')
+
+const backupChild = spawn(process.execPath, [
+  manager,
+  '--runtime-dir', backupRuntime,
+  '--resource-dir', backupResources,
+  '--patch', join(work, 'patch.yml'),
+  '--cwd', work,
+], {
+  stdio: ['pipe', 'pipe', 'pipe'],
+  env: { ...process.env, DSH_DESKTOP_NO_UPDATE: '1' },
+  windowsHide: true,
+})
+const backupLog = join(backupRuntime, 'manager.log')
+const backupLogText = () => (existsSync(backupLog) ? readFileSync(backupLog, 'utf8') : '')
+gateDeadline = Date.now() + 60_000
+assert.ok(
+  await until(() => {
+    const manifestPath = join(backupRuntime, 'dsh.json')
+    if (!existsSync(manifestPath)) return false
+    try { return JSON.parse(readFileSync(manifestPath, 'utf8')).preinstalled?.includes('dsh-kanban') } catch { return false }
+  }),
+  `preinstalled guard scenario writes manifest (manager.log: ${backupLogText().slice(0, 600)})`,
+)
+const guardManifest = JSON.parse(readFileSync(join(backupRuntime, 'dsh.json'), 'utf8'))
+assert.equal(
+  guardManifest.preinstalled.filter((n) => n === 'dsh-kanban').length, 1,
+  'backup/duplicate preinstalled dirs must not add duplicate dsh-kanban entries',
+)
+const guardPkg = JSON.parse(readFileSync(join(backupRuntime, 'node_modules', 'dsh-kanban', 'package.json'), 'utf8'))
+assert.equal(guardPkg.version, kanbanRealPkg.version, 'real preinstalled dsh-kanban wins over backup/duplicate copies')
+assert.ok(!existsSync(join(backupRuntime, 'node_modules', 'dsh-kanban', 'BACKUP_MARKER')), 'backup dir is not copied')
+assert.ok(!existsSync(join(backupRuntime, 'node_modules', 'dsh-kanban', 'DUP_MARKER')), 'duplicate dir is not copied')
+assert.match(backupLogText(), /skip duplicate preinstalled dsh-kanban/, 'duplicate package name is skipped and logged')
+backupChild.kill('SIGTERM')
+await new Promise((resolvePromise) => backupChild.on('exit', resolvePromise))
+
+// ── scenario 11: --home 指向 runtime 之外时镜像客户端插件到外部 home 共享解析层 ──
+// 默认 home 位于 runtime 之下，ESM 祖先链能到 runtime/node_modules；外部 home 的
+// 解析链不经过 runtime，若不镜像，patch 注入的 @dsh-desktop/client-notifications 与
+// client-preinstalled 会在 dsh boot audit 报 Cannot find package（card-17f79e12）。
+const extHome = join(work, 'external-dsh-home')
+const extRuntime = join(work, 'runtime-external-home')
+const extDsh = join(extRuntime, 'node_modules', '@deepseek-ai', 'dsh')
+mkdirSync(join(extDsh, 'lib'), { recursive: true })
+writeFileSync(join(extDsh, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.9-test' }))
+writeFileSync(join(extDsh, 'lib', 'bin.js'), `
+process.stdout.write(JSON.stringify({ t: 'url', url: 'http://127.0.0.1:19998' }) + '\\n')
+setInterval(() => {}, 1000)
+`)
+mkdirSync(join(extRuntime, 'node_modules', 'pnpm', 'bin'), { recursive: true })
+writeFileSync(join(extRuntime, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'), '// pnpm stub\n')
+const extChild = spawn(process.execPath, [
+  manager,
+  '--runtime-dir', extRuntime,
+  '--resource-dir', resources,
+  '--patch', join(work, 'patch.yml'),
+  '--home', extHome,
+  '--cwd', work,
+], {
+  stdio: ['pipe', 'pipe', 'pipe'],
+  env: { ...process.env, DSH_DESKTOP_NO_UPDATE: '1' },
+  windowsHide: true,
+})
+const extLog = join(extRuntime, 'manager.log')
+const extLogText = () => (existsSync(extLog) ? readFileSync(extLog, 'utf8') : '')
+gateDeadline = Date.now() + 60_000
+assert.ok(
+  await until(() => existsSync(join(extHome, 'profiles', 'node_modules', '@dsh-desktop', 'client-notifications', 'package.json'))),
+  `external DSH_HOME mirrors client plugins (manager.log: ${extLogText().slice(0, 600)})`,
+)
+assert.ok(
+  existsSync(join(extHome, 'profiles', 'node_modules', '@dsh-desktop', 'client-preinstalled', 'package.json')),
+  'external DSH_HOME mirrors client-preinstalled as well',
+)
+const extResolve = createRequire(join(extHome, 'profiles', 'web', 'cordis.yml'))
+for (const pkg of ['@dsh-desktop/client-notifications', '@dsh-desktop/client-preinstalled']) {
+  assert.ok(extResolve.resolve(pkg), `external DSH_HOME profile can resolve ${pkg}`)
+}
+assert.match(extLogText(), /external DSH_HOME client plugins mirrored/, 'manager logs the external-home mirror')
+extChild.kill('SIGTERM')
+await new Promise((resolvePromise) => extChild.on('exit', resolvePromise))
+
+console.log('PASS — manager control plane (14 scenarios)')
 rmSync(work, { recursive: true, force: true })
 process.exit(0)
