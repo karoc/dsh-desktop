@@ -26,7 +26,7 @@
 //               `statusCheckRollup` 恒为空，这不是本脚本能改的。这里的替代门禁是三条同时成立：
 //                 ① MERGEABLE（冲突即停）；② 若真有 check 上报，必须全绿/非失败；③ 变更文件必须全部落在
 //                 release-please 的合法写域（package.json / tauri.conf.json / Cargo.toml / Cargo.lock /
-//                 CHANGELOG.md / .release-please-manifest.json / 看板），否则拒绝合并。零 check 时日志会
+//                 src-tauri/resources/diagnostics/package.json / CHANGELOG.md / .release-please-manifest.json / 看板），否则拒绝合并。零 check 时日志会
 //                 明写「按 bot PR 例外合并」，不会假装 checks 是绿的。
 //   ⑦ 发版      从版本 PR 标题解析 X.Y.Z → 等 tag/Release 出现 → 若该 tag 尚无构建运行则
 //               `gh workflow run build.yml --ref vX.Y.Z`（已有运行则**不重复派发**：build 的 concurrency 是
@@ -1442,6 +1442,7 @@ const RELEASE_PR_ALLOWED_FILES = new Set([
   'src-tauri/tauri.conf.json',
   'src-tauri/Cargo.toml',
   'src-tauri/Cargo.lock',
+  'src-tauri/resources/diagnostics/package.json',
   'CHANGELOG.md',
   '.release-please-manifest.json',
 ])

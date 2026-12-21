@@ -386,10 +386,12 @@ dsh 页面以纯远程页面加载，只授予 loopback 权限
 `core:event` 的 listen/emit/unlisten，无文件/系统/网络 IPC）。
 端口只绑定 `127.0.0.1`。
 
-**数据位置**：默认 `DSH_HOME = <runtime>/dsh-home`（桌面端自包含，不碰浏览器版共用的
-`~/.dsh`）——这也是必要设计：插件包藏在 `<runtime>/node_modules` 里，profile 的模块解析
-沿目录链向上能找到它。想与浏览器版共享数据的用户，可自行在系统环境里放
-`DSH_HOME=~/.dsh`（需先把插件装进该 profile，见"注入原理"）。
+**数据位置**：默认 `DSH_HOME = <runtime>/dsh-home`（桌面端自包含，不继承系统环境的
+`DSH_HOME`，也不碰浏览器版共用的 `~/.dsh`）——这也是必要设计：壳自有的客户端插件包藏在
+`<runtime>/node_modules/@dsh-desktop/` 里，profile 的模块解析沿目录链向上能找到它。用
+`--home <dir>` 指向 runtime 之外的目录时，manager 会把 `@dsh-desktop/client-*` 镜像到
+`<dir>/profiles/node_modules/@dsh-desktop/`（只动该命名空间）；手工启动 dsh（不经 manager）时
+须自行设 `DSH_HOME=<runtime>/dsh-home`，或把插件放进对应 profile 的解析链。
 
 **外链能力边界（2026-10-23 起）**：页面（含被注入的第三方内容）**只能交出一个 URL 字符串**，
 "打开哪个程序、传什么参数"这类 shell 执行能力永不下放。壳在 Rust 侧用 `validate_external_url`
@@ -508,7 +510,7 @@ Electron 壳一致。切换后**必须刷新页面**（注入前缀只在页面�
 - **分支/合并**：功能走短分支 + PR，**squash merge** 进 main（一提交一功能）；main 有分支保护（需 PR + CI 快层通过）。
 - **提交规范**：Conventional Commits（`feat/fix/docs/ci/refactor/test/chore` + 中文描述），规范直接驱动版本发布。详见 `CONTRIBUTING.md`。
 - **CI 分层**：PR 只跑快层（check：`cargo check` + `clippy -D warnings` + `cargo test --lib` + `cargo test --lib --features webview-debug`；test：`npm test` 全量，~5min）；main push / `v*` tag 跑全量（windows NSIS 打包 + 布局断言 + runtime smoke、linux 打包、linux-smoke canary）。Ubuntu 系统依赖统一走 `scripts/ci-apt.sh`（apt `.deb` 缓存 + 有界重试；缓存 key 含 Ubuntu 版本与脚本哈希），慢源不再把 PR 卡在 `check=pending`。
-- **发布**：release-please 自动 bump 三处版本（Cargo.toml / tauri.conf.json / package.json）→ CHANGELOG.md → release PR → admin 合并 → 打 tag + 建 Release → **在 tag 上派发一次 `build.yml` 才有安装包**（见下）。
+- **发布**：release-please 自动 bump 版本文件（Cargo.toml / tauri.conf.json / package.json / src-tauri/resources/diagnostics/package.json）→ CHANGELOG.md → release PR → admin 合并 → 打 tag + 建 Release → **在 tag 上派发一次 `build.yml` 才有安装包**（见下）。
 
 ## 发布（release-please 自动出包 + GitHub Release）
 
@@ -522,8 +524,10 @@ Windows 安装包由 GitHub Actions（`.github/workflows/build.yml`）在 `windo
 
 ```text
 1) 功能合并进 main 后，release-please 依据 Conventional Commits 自动开 release PR
-   （版本 bump 三处：Cargo.toml / tauri.conf.json / package.json + CHANGELOG.md）
-2) 在发布分支上跑一遍本地门禁（四处版本一致 / CHANGELOG 有该版本段 / npm test / 预装审计），
+   （版本 bump：Cargo.toml / tauri.conf.json / package.json / resources/diagnostics/package.json + CHANGELOG.md）
+2) `.github/workflows/release-please.yml` 在同一 run 内解析版本 PR 分支 → `scripts/release-pr-sync.mjs`
+   同步派生 `Cargo.lock` → 复跑原始树门禁 → 提交/推送并校验远端（任一步失败 exit 1）。合并前仍建议
+   在发布分支做人工 backstop（四处版本一致 / diagnostics 资源版本 / CHANGELOG 有该版本段 / npm test / 预装审计），
    再用 `gh pr merge --squash --admin` 合并 —— 该 PR 由 bot 创建，它的 CI run 恒为
    `action_required`（GitHub 不自动跑 bot PR 的 workflow），所以 check/test 永不上报、
    分支保护恒为 BLOCKED，admin 合并是唯一路径（详见 CONTRIBUTING「发布」）。
@@ -572,7 +576,7 @@ MIT
   —— 依次做：地板两份 + 适配记录（写进注释块内部、按注释块缩进对齐，`node --check` 校验，不过则回滚）→
   **README 地板数值（只改地板语境行；历史叙述/示例原样保留并打印被跳过的行号）** →
   patch 夹具重采 → 预装 peer 兼容 → 探针非 RED（YELLOW 需显式 `--allow-yellow`，探针**没产出报告**也算失败）→
-  全量门禁（**跑链前先 sync 派生的 `Cargo.lock`**，与 CI 的 `test` 作业一致）。**任一步失败立即停**；
+  全量门禁（**跑链前先 sync 派生的 `Cargo.lock`**；CI 的 `test` 作业不再预同步，原始树漂移会直接红）。**任一步失败立即停**；
   `--runtime` 缺省时会尝试 dev 实例的固定 runtime 路径，**路径不存在且未显式给出 ⇒ 直接 exit 2**（不发车）。
   第 7 步（全量门禁）按 `package.json` 的 `test` 链**逐条直接跑 `node`**（不经 npm，与 `npm test` 是同一条链），
   当前这条链 54 条里 52 条是 `node …` ⇒ 本机 52/52 真跑；剩下 1 条是 `npm run test:cargo-lock-sync`，另 1 条是条件式
@@ -580,16 +584,16 @@ MIT
   这两条都不匹配 `^node`，因此本机会把它们**跳过并逐条列出**（CI 上由 `npm test` 真跑）。
   将来链上若出现别的非 node 条目（如 cargo），处理方式相同：默认容忍这种覆盖缺口，
   `--strict-chain` 则把"跳过"也算失败（跳过 ≠ 通过）。
-  第 7 步在跑链**之前**先执行 `node scripts/sync-cargo-lock-version.mjs`（与 CI `test` 作业在 `npm test`
-  前的那一步一致）：把 `src-tauri/Cargo.lock` 里的派生版本对齐到 `Cargo.toml`。**它只修"派生物落后/超前于
+  第 7 步在跑链**之前**先执行 `node scripts/sync-cargo-lock-version.mjs`：把 `src-tauri/Cargo.lock` 里的派生版本对齐到 `Cargo.toml`。**它只修"派生物落后/超前于
   真源"这一种漂移**：`package.json` / `tauri.conf.json` / `Cargo.toml` 三处若彼此不一致，sync 修不了，
   `test-manifest-consistency` 照常判红（2026-10-23 负向对照实测：把 `Cargo.toml` 也改成 9.9.9 ⇒ 门禁仍红）——
   所以它不是用来掩盖真不一致的。为什么需要这一步：干净 main 上这四处曾长期是 0.20.0 / 0.20.0 / 0.20.0 /
-  **0.19.0**，CI 靠 `npm test` 前的 sync 掩盖了它，本脚本不跑 sync 就在第 7 步**必红**、每次真实适配都被
-  误判成"适配失败"。sync 改动了 `Cargo.lock` 时明细会打印 `FIXED …` 并提示把该文件一起提交；sync 自身
-  失败（exit≠0）同样立即停在第 7 步。⚠️ 与 CI 相同的副作用：sync 真的改了 `Cargo.lock` 时，跑链期间工作树是
-  脏的 ⇒ `test-controls` 的三个「门禁可信度对照」会按既有规则 SKIP（它们只在干净树上跑；CI 在 sync 步骤之后
-  同理，属已知覆盖缺口，**跳过 ≠ 通过**）。
+  **0.19.0**；现在 CI 的 `test` 作业只跑原始树门禁（不再预同步），版本 PR 分支的同步由
+  `.github/workflows/release-please.yml` → `scripts/release-pr-sync.mjs` 在同一 run 内完成。本脚本在适配/演练
+  时仍临时 sync，否则第 7 步会因派生的 `Cargo.lock` 落后而**必红**、每次真实适配都被误判成"适配失败"。
+  sync 改动了 `Cargo.lock` 时明细会打印 `FIXED …` 并提示把该文件一起提交；sync 自身失败（exit≠0）同样立即停在第 7 步。
+  ⚠️ 副作用：sync 真的改了 `Cargo.lock` 时，跑链期间工作树是脏的 ⇒ `test-controls` 的三个「门禁可信度对照」
+  会按既有规则 SKIP（它们只在干净树上跑；属已知覆盖缺口，**跳过 ≠ 通过**）。
   `--dry-run` **只跳过写文件（地板/README/夹具那几步），只读门禁照样真跑**——插件门禁、探针、全量门禁
   都会实际执行（第 7 步会为门禁**临时** sync `Cargo.lock`，跑完立即还原 ⇒ 净写入仍为零），探针判 RED 时
   仍然 exit 1；所以它不是"只打印计划"，而是"不落盘地走一遍真实门禁"
@@ -634,7 +638,7 @@ MIT
      冲突/UNKNOWN 超时都停下，绝不 force）；
   ⑥ 等标题 `chore(main): release X.Y.Z` 的 release-please 版本 PR（≤15 分钟）→ MERGEABLE 后 `--admin` 合并。
      **该 PR 是 bot 创建的，GitHub 结构上不给它跑 workflow ⇒ checks 恒空**；此时用「MERGEABLE + head 必须是
-     release-please 分支 + 变更文件全在写域白名单（三处版本文件 / Cargo.lock / CHANGELOG /
+     release-please 分支 + 变更文件全在写域白名单（版本文件 / src-tauri/resources/diagnostics/package.json / Cargo.lock / CHANGELOG /
      .release-please-manifest.json）」替代，日志会明写「按 bot PR 无 check 例外」，不假装 checks 绿；
   ⑦ 从版本 PR 标题解析 tag → 等 Release 出现 → **该 tag 尚无构建运行才** `gh workflow run build.yml --ref <tag>`
      （已有运行不重复派发：build 的 `concurrency` 是 cancel-in-progress）→ 轮询 Release 资产 ≥3（≤30 分钟）；
