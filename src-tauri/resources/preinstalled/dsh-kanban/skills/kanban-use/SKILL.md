@@ -64,7 +64,7 @@ description: "Use when creating, updating, or closing kanban board cards (board_
 完成时再补（收尾三字段齐备）：
 
 > board_update(id: "card-…", status: "done",
->   summary: "角标改为优先取当前会话 cwd 并订阅 sessions/workspaces feed，切换即时更新；实测当前工作区计数正确、其它工作区隐藏、切回后恢复",
+>   summary: "角标改为优先取当前会话 cwd 并订阅 sessions/workspaces feed，切换即时更新；3080 实测工作区 A（4 卡）→工作区 B（隐藏）→切回 A（4 卡）",
 >   rationale: "……（如创建时已写则不必重写）",
 >   rejected: "……（如创建时已写则不必重写）",
 > )
