@@ -192,6 +192,11 @@ gh CLI 默认读全局 `~/.config/gh/hosts.yml`。本项目使用**项目专用 
 | **保留（A8 / A9）** | 自动化日志：模板 `scripts/logrotate.dsh.conf` + README 的用户级安装与 timer（**装不装是用户动作**，仓库不动你的 systemd）。壳自身日志（2026-12-14）：`<runtime>/manager.log` 与 `<app_data>/dsh-desktop-session.log` 按 **2MiB 轮转、当前 + `.1`**（`scripts/lib/log-rotation.mjs` / `src-tauri/src/log_rotation.rs`，纯函数单测；追加前轮转、失败 fail-open；证据包 tail 跨 `.1` 读）。hang dump：**最新 2 份 + 14 天 + 总量 ≤1GiB**（`src-tauri/src/retention.rs` 的 `HANG_DUMP_POLICY`，单测钉住这三个数；"**永不清空目录**"是硬边界）；抓取侧另有**跨 URL 预算**：每壳进程 ≤2 份、任意两份间隔 ≥10 分钟（`src-tauri/src/dump_budget.rs` 的 `HANG_DUMP_BUDGET`，纯策略单测 + `scripts/test-dump-budget.mjs` 接线门禁）。Node 崩溃报告 `report.*.json`：**最新 10 份 + 14 天 + 总量 ≤256MiB**（`NODE_REPORT_POLICY`，按 mtime 排序；启动 + 清理缓存时执行）。`.detail.log` 自带 128KB 截断 | `systemctl --user list-timers | grep logrotate`；`du -sh <应用数据目录>/runtime/reports`；`node scripts/test-log-rotation.mjs`（真源自检 + 变异对照）；Rust 侧由 CI `check` job 的 `cargo test --lib` 覆盖 |
 | **Actions `schedule` 不是时钟（A7）** | 官方明确 `schedule` 不保证准时（可延迟数小时，也可能丢弃）。`dsh-watch.yml` 的 `*/15` 是"本机没在跑时的兜底覆盖"，**不是 SLA 主时钟**；SLA 的检测段 T0 取同版本**最早** issue 的 `createdAt`（与哪个写者建的无关），检测延迟**不进门禁** | `./scripts/gh run list --workflow dsh-watch.yml --json createdAt,startedAt` 与本机 timer 日志时间对比 |
 
+**自动化主机环境（rehearse）**：`dsh-rehearse` 安装段需要热 runtime 目录（默认 `~/dsh-desktop-rehearse-warm-runtime`，
+公共树不写死绝对路径）；不在默认位置时给 `dsh-release-autopilot` 设 `DSH_REHEARSE_WARM_STORE=<热 runtime 目录>`，
+它会显式传给 rehearse 的 `--warm-store`。安装段超时默认 900s，可用 `DSH_AUTOPILOT_REHEARSE_TIMEOUT=<秒>` 覆盖。
+换机或清理 home 后没有准备该目录会让 ② 预检失败；判据：`node scripts/test-autopilot-release-resume.mjs` 的 rehearse 配置用例。
+
 **门禁侧的对应要求**：这七层里凡是"能失败"的判据都必须带负向对照。`scripts/test-automation-gates.mjs`
 新增的 **doctor 组**跑 `dsh-doctor --self-test`（内置 gh 桩，不碰真实仓库），并用 **2 条变异对照**证明
 「必需能力缺失（403）⇒ 退出码非零」与「`last-ok` 挪回"改正文"处 ⇒ 失败运行伪造心跳新鲜」这两条出口真的在判 —— 把它们改坏，整条套件变红。

@@ -661,7 +661,10 @@ MIT
   PAT（`GH_BIN` 缺省自动指向 `scripts/gh`；CI 的 `GITHUB_TOKEN` 不能 `--admin`）。**凭据纪律：脚本若走
   `GH_BIN`，必须默认指向 `scripts/gh`，禁止默认裸 `gh`（裸 gh 落到全局 `hosts.yml` 里的另一个 PAT，
   权限不同；CI 里显式 `GH_BIN=gh` 是唯一例外），门禁 `scripts/test-gh-bin-discipline.mjs` 守这条。
-  systemd 运行环境需能读 SSH key（`git push` 走 SSH）与网络。演练/测试注入点：`GH_BIN` / `GIT_BIN` / `NODE_BIN` 与
+  systemd 运行环境需能读 SSH key（`git push` 走 SSH）与网络。**自动化主机热 runtime**：`dsh-rehearse` 的默认目录是
+  `~/dsh-desktop-rehearse-warm-runtime`（公共树不写死绝对路径）；不在默认位置时在自动化的 systemd unit/环境里设
+  `DSH_REHEARSE_WARM_STORE=<热 runtime 目录>`，autopilot 会显式传 `--warm-store`。安装段默认超时 900s（慢网/新 major），
+  可用 `DSH_AUTOPILOT_REHEARSE_TIMEOUT=<秒>` 调整。演练/测试注入点：`GH_BIN` / `GIT_BIN` / `NODE_BIN` 与
   `DSH_AUTOPILOT_WATCH_JSON`（见脚本头注释）。
 - **运行时守卫：工作树漂移**（2026-10-31）：三个仓库脚本（`dsh-watch` / `dsh-release-autopilot` /
   `dsh-doctor`）在解析参数后、真正干活前，检查**这棵树**的 `scripts/` 与随包资源

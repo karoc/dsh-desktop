@@ -91,6 +91,11 @@
 //   DSH_AUTOPILOT_WATCH_JSON=<f>   跳过 dsh-watch，直接读一份探测 JSON（回放 target 用）
 //   GH_REPO=<o/r>                  同 --repo
 //
+// ── 本机配置（非敏感环境变量；自动化主机）─────────────────────────────────
+//   DSH_REHEARSE_WARM_STORE=<dir>        热 runtime 目录；传给 dsh-rehearse --warm-store
+//                                        （不设则用 dsh-rehearse 的默认路径；换机/清理 home 后需设置）
+//   DSH_AUTOPILOT_REHEARSE_TIMEOUT=<sec> dsh-rehearse 安装段超时（默认 900；慢网/新 major 可上调）
+//
 // ── A6：退避 + 三态（2026-10-24，与 dsh-watch 共用 scripts/lib/backoff-state.mjs）────
 //   定时器每 10–30 分钟一轮（本机 unit 是 10 分钟），旧行为是失败时**每轮重跑整条流水线 + 重印整段错误**。现在连续失败 3 次进入
 //   broken，按 5→10→20→40（封顶 60）分钟退避：退避期内**只输出一行** `still broken (attempt k, next
@@ -216,6 +221,7 @@ import {
 } from './lib/transport-retry.mjs'
 // AI-in-the-loop 升级（2026-11-28）：脚本修不了时把现场落成请求，由值班 agent 会话诊断。
 import { buildEscalation, lastHandledAt, shouldEscalate, writeEscalation } from './lib/escalation.mjs'
+import { rehearseInstallArgs, resolveRehearseConfig } from './lib/autopilot-rehearse-config.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
 const ROOT = join(dirname(SELF), '..')
@@ -256,6 +262,10 @@ const USAGE = `usage: node scripts/dsh-release-autopilot.mjs [--dry-run] [--stag
   --no-backoff       禁用退避/状态记录（只给演练与负向对照）
   --no-release-resume 关闭「无新版时仍合并停摆的 release-please 版本 PR」兜底（默认开）
   --strict-tree      ROOT 工作树偏离 origin/main 时停跑（exit 1）；默认只告警一行后照常干活
+
+环境变量（本机自动化主机；非敏感）：
+  DSH_REHEARSE_WARM_STORE=<dir>        热 runtime 目录（显式传给 dsh-rehearse --warm-store；缺省用 rehearse 默认路径）
+  DSH_AUTOPILOT_REHEARSE_TIMEOUT=<sec> 安装段超时（默认 900 秒）
 
 退出码：0 完成（含「另一实例持锁 ⇒ 本轮跳过」）/ 1 失败 / 2 用法 / 3 前置不满足。详见脚本头注释。`
 
@@ -347,6 +357,14 @@ try {
 if (opts.help) {
   process.stdout.write(USAGE + '\n')
   process.exit(0)
+}
+
+let REHEARSE
+try {
+  REHEARSE = resolveRehearseConfig(process.env)
+} catch (err) {
+  console.error(`dsh-release-autopilot: ${err.message}`)
+  process.exit(2)
 }
 
 // 测试/演练注入点（正常环境不设）。
@@ -1066,8 +1084,10 @@ function prepareRuntime(target) {
   // --floor target：manager 的启动期目标恒为 max(地板, registry latest)，装不到高于 latest 的
   // next/alpha 版本。rehearse 用临时 manager 副本把地板注入成 target（真实 scripts/ 不动），
   // 这样 ② 适配前就能把目标版本装进临时 runtime（2026-11-18 首轮 rc.4 适配的失败根因）。
-  const r = run(NODE, [join(ROOT, 'scripts', 'dsh-rehearse.mjs'), '--scenario', 'install',
-    '--version', target, '--floor', target, '--keep', '--json', jsonPath, '--timeout', '300'], { timeout: 15 * 60 * 1000 })
+  const rehearseArgs = rehearseInstallArgs({ target, jsonPath, warmStore: REHEARSE.warmStore, timeoutSec: REHEARSE.timeoutSec })
+  const r = run(NODE, [join(ROOT, 'scripts', 'dsh-rehearse.mjs'), ...rehearseArgs], {
+    timeout: Math.max(15 * 60 * 1000, (REHEARSE.timeoutSec + 120) * 1000),
+  })
   if (!existsSync(jsonPath)) {
     const detail = persistDetail('dsh-rehearse', r)
     fail(3, `dsh-rehearse install 没有产出 JSON（exit=${r.status}）：${tail(r.stderr || r.stdout)}${detail ? `（完整输出：${detail}）` : ''}`)
