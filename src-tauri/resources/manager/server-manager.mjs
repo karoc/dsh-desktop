@@ -27,7 +27,7 @@
 //   7. on signal, kill the whole dsh tree (taskkill /T /F on Windows).
 
 import { execFile, spawn } from 'node:child_process'
-import { appendFileSync, chmodSync, closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, dirname, delimiter as pathDelimiter, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1310,12 +1310,20 @@ function ensurePlugin(runtimeDir, resourceDir) {
  * 目录/含链接的目标先隔离，避免 cpSync/readdir 跟随符号链接写穿到安装目录。
  */
 function mirrorClientPluginsForExternalHome(runtimeDir, dshHome, shipped) {
-  const homeRoot = resolve(dshHome)
+  // 统一成真实路径，避免 --home 经符号链接/Junction 别名绕过 runtime 归属判断。
+  const homeRoot = resolvedPath(dshHome)
   if (isPathInsideRuntime(runtimeDir, homeRoot)) return
   const destScope = join(homeRoot, 'profiles', 'node_modules', '@dsh-desktop')
-  mkdirSync(dirname(destScope), { recursive: true })
+  const parentDir = dirname(destScope)
+  // profiles / profiles/node_modules 任一中间层是链接/文件时不穿越（否则 mkdir 会写进目标）。
+  const blockedAncestor = firstNonRealComponent(homeRoot, parentDir)
+  if (blockedAncestor) {
+    log(`external-home client plugin mirror skipped: ${blockedAncestor} is not a real directory`)
+    return
+  }
+  mkdirSync(parentDir, { recursive: true })
   // `profiles/node_modules` 本身若是 symlink/junction，不跟随写进目标；留日志跳过。
-  const parentStat = lstatOrNull(dirname(destScope))
+  const parentStat = lstatOrNull(parentDir)
   if (!parentStat || !isRealDirectory(parentStat)) {
     log(`external-home client plugin mirror skipped: ${dirname(destScope)} is not a real directory`)
     return
@@ -1336,7 +1344,7 @@ function mirrorClientPluginsForExternalHome(runtimeDir, dshHome, shipped) {
   if (lstatOrNull(destScope) === null) mkdirSync(destScope, { recursive: true })
   const shippedDirs = new Set()
   for (const pkgName of shipped) {
-    const dirName = pkgName.slice('@dsh-desktop/'.length)
+    const dirName = pkgName.slice(SHELL_PLUGIN_SCOPE.length)
     shippedDirs.add(dirName)
     const src = join(runtimeDir, 'node_modules', pkgName)
     if (!existsSync(src)) continue
@@ -1358,8 +1366,9 @@ function mirrorClientPluginsForExternalHome(runtimeDir, dshHome, shipped) {
       log(updating ? `updated external-home client plugin ${pkgName}` : `installed external-home client plugin ${pkgName}`)
     }
   }
+  const shippedKeys = new Set([...shippedDirs].map(shellEntryKey))
   for (const entry of readdirSync(destScope)) {
-    if (entry.includes('.bak-stale-') || shippedDirs.has(entry)) continue
+    if (entry.includes(BAK_STALE_MARK) || shippedKeys.has(shellEntryKey(entry))) continue
     const dir = join(destScope, entry)
     try {
       if (!statSync(dir).isDirectory()) continue
@@ -1372,16 +1381,63 @@ function mirrorClientPluginsForExternalHome(runtimeDir, dshHome, shipped) {
   log(`external DSH_HOME client plugins mirrored: ${shipped.join(', ')} -> ${destScope}`)
 }
 
-function isPathInsideRuntime(runtimeDir, target) {
-  const rel = relative(resolve(runtimeDir), resolve(target))
+function realPathOrNull(path) {
+  try { return realpathSync.native(path) } catch { return null }
+}
+
+// 尽量解析真实路径；路径尚不存在时解析最近的已存在祖先，再拼回余下部分。
+// 用于归属判断，避免 --home 是 runtime 的 symlink/junction 别名时漏判。
+function resolvedPath(path) {
+  const abs = resolve(path)
+  const direct = realPathOrNull(abs)
+  if (direct) return direct
+  let parent = dirname(abs)
+  while (parent !== dirname(parent)) {
+    const parentReal = realPathOrNull(parent)
+    if (parentReal) return join(parentReal, relative(parent, abs))
+    parent = dirname(parent)
+  }
+  return abs
+}
+
+function pathIsInside(root, target) {
+  const rel = relative(resolve(root), resolve(target))
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
-function lstatOrNull(path) {
-  try { return lstatSync(path) } catch (err) {
-    if (err && err.code === 'ENOENT') return null
-    throw err
+function isPathInsideRuntime(runtimeDir, target) {
+  return pathIsInside(resolvedPath(runtimeDir), resolvedPath(target))
+}
+
+// 逐级检查 rootDir → targetDir 的已存在组件是否都是真实目录（不跟随最终/中间链接）。
+// 返回第一个非真实目录的路径；全为真实目录，或尚不存在可由调用方创建时返回 null。
+function firstNonRealComponent(rootDir, targetDir) {
+  const root = resolve(rootDir)
+  const target = resolve(targetDir)
+  const rootStat = lstatOrNull(root)
+  if (!rootStat) return null
+  if (!isRealDirectory(rootStat)) return root
+  const rel = relative(root, target)
+  if (!rel) return null
+  if (rel.startsWith('..') || isAbsolute(rel)) return target
+  let cur = root
+  for (const part of rel.split(/[\\/]+/)) {
+    if (!part) continue
+    cur = join(cur, part)
+    const stat = lstatOrNull(cur)
+    if (!stat) return null
+    if (!isRealDirectory(stat)) return cur
   }
+  return null
+}
+
+// 与平台的文件名语义一致：Windows/macOS 默认大小写不敏感（Node 解析同样不敏感）。
+function shellEntryKey(name) {
+  return process.platform === 'win32' || process.platform === 'darwin' ? name.toLowerCase() : name
+}
+
+function lstatOrNull(path) {
+  try { return lstatSync(path) } catch { return null }
 }
 
 function isRealDirectory(stat) {
@@ -1468,41 +1524,58 @@ function samePath(a, b) {
 function quarantineProfileClientPluginShadows(runtimeDir, dshHome, shipped, { externalHome }) {
   const shippedDirs = shippedClientPluginDirNames(shipped)
   if (shippedDirs.size === 0) return
+  const shippedKeys = new Set([...shippedDirs].map(shellEntryKey))
   const stamp = Date.now()
-  for (const nodeModulesDir of profileShadowScopes(runtimeDir, resolve(dshHome), externalHome)) {
-    // node_modules 本身不是真实目录（例如被手工指向别处）：不穿越过去改名。
-    const nmStat = lstatOrNull(nodeModulesDir)
-    if (!nmStat) continue
-    if (!isRealDirectory(nmStat)) {
-      log(`profile client plugin shadow scan skipped: ${nodeModulesDir} is not a real directory`)
-      continue
-    }
-    const scopeDir = join(nodeModulesDir, '@dsh-desktop')
-    const scopeStat = lstatOrNull(scopeDir)
-    if (!scopeStat) continue
-    if (!isRealDirectory(scopeStat)) {
-      try {
-        const dst = movePathAside(scopeDir, stamp)
-        log(`stale profile client plugin scope moved aside: ${scopeDir} -> ${dst}`)
-      } catch (err) {
-        log(`stale profile client plugin scope move failed (${scopeDir}): ${err.message}`)
+  const homeRoot = resolvedPath(dshHome)
+  const runtimeNodeModulesReal = resolvedPath(join(runtimeDir, 'node_modules'))
+  for (const nodeModulesDir of profileShadowScopes(runtimeDir, homeRoot, externalHome)) {
+    try {
+      // profiles / profiles/web / node_modules 等中间层若被手工换成链接，绝不穿越
+      // 过去扫描或改名（避免把指向 runtime 自己的插件当阴影移走）。
+      const blockedAncestor = firstNonRealComponent(homeRoot, nodeModulesDir)
+      if (blockedAncestor) {
+        log(`profile client plugin shadow scan skipped: ${blockedAncestor} is not a real directory`)
+        continue
       }
-      continue
-    }
-    let entries
-    try { entries = readdirSync(scopeDir) } catch (err) {
-      log(`profile client plugin shadow scan failed (${scopeDir}): ${err.message}`)
-      continue
-    }
-    for (const entry of entries) {
-      if (!shippedDirs.has(entry)) continue
-      const entryPath = join(scopeDir, entry)
-      try {
-        const dst = movePathAside(entryPath, stamp)
-        log(`stale profile client plugin moved aside: @dsh-desktop/${entry} (${scopeDir} -> ${dst})`)
-      } catch (err) {
-        log(`stale profile client plugin move failed (@dsh-desktop/${entry} in ${scopeDir}): ${err.message}`)
+      const nmStat = lstatOrNull(nodeModulesDir)
+      if (!nmStat) continue
+      if (!isRealDirectory(nmStat)) {
+        log(`profile client plugin shadow scan skipped: ${nodeModulesDir} is not a real directory`)
+        continue
       }
+      if (pathIsInside(runtimeNodeModulesReal, resolvedPath(nodeModulesDir))) {
+        log(`profile client plugin shadow scan skipped: ${nodeModulesDir} resolves inside runtime node_modules`)
+        continue
+      }
+      const scopeDir = join(nodeModulesDir, '@dsh-desktop')
+      const scopeStat = lstatOrNull(scopeDir)
+      if (!scopeStat) continue
+      if (!isRealDirectory(scopeStat)) {
+        try {
+          const dst = movePathAside(scopeDir, stamp)
+          log(`stale profile client plugin scope moved aside: ${scopeDir} -> ${dst}`)
+        } catch (err) {
+          log(`stale profile client plugin scope move failed (${scopeDir}): ${err.message}`)
+        }
+        continue
+      }
+      let entries
+      try { entries = readdirSync(scopeDir) } catch (err) {
+        log(`profile client plugin shadow scan failed (${scopeDir}): ${err.message}`)
+        continue
+      }
+      for (const entry of entries) {
+        if (!shippedKeys.has(shellEntryKey(entry))) continue
+        const entryPath = join(scopeDir, entry)
+        try {
+          const dst = movePathAside(entryPath, stamp)
+          log(`stale profile client plugin moved aside: @dsh-desktop/${entry} (${scopeDir} -> ${dst})`)
+        } catch (err) {
+          log(`stale profile client plugin move failed (@dsh-desktop/${entry} in ${scopeDir}): ${err.message}`)
+        }
+      }
+    } catch (err) {
+      log(`profile client plugin shadow scan failed (${nodeModulesDir}): ${err.message}`)
     }
   }
 }

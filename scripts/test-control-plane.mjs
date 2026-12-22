@@ -477,6 +477,22 @@ const bakedPortOf = (clientJsPath) => {
 }
 const logBakEntries = (scopeDir) =>
   readdirSync(scopeDir).filter((entry) => entry.includes('.bak-stale-')).sort()
+const waitForProcessExit = (proc) => new Promise((resolvePromise) => {
+  if (proc.exitCode !== null || proc.signalCode !== null) { resolvePromise(proc.exitCode); return }
+  proc.once('exit', (code) => resolvePromise(code))
+})
+const prepareFakeRuntime = (runtimeDir, urlPort) => {
+  const dsh = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
+  mkdirSync(join(dsh, 'lib'), { recursive: true })
+  writeFileSync(join(dsh, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.9-test' }))
+  writeFileSync(join(dsh, 'lib', 'bin.js'), [
+    "process.stdout.write(JSON.stringify({ t: 'url', url: 'http://127.0.0.1:" + urlPort + "' }) + '\\n')",
+    'setInterval(() => {}, 1000)',
+    '',
+  ].join('\n'))
+  mkdirSync(join(runtimeDir, 'node_modules', 'pnpm', 'bin'), { recursive: true })
+  writeFileSync(join(runtimeDir, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'), '// pnpm stub\n')
+}
 
 // ── scenario 11: --home 指向 runtime 之外时镜像客户端插件到外部 home 共享解析层 ──
 // 默认 home 位于 runtime 之下，ESM 祖先链能到 runtime/node_modules；外部 home 的
@@ -521,12 +537,13 @@ const extChild = spawn(process.execPath, [
 const extLog = join(extRuntime, 'manager.log')
 const extLogText = () => (existsSync(extLog) ? readFileSync(extLog, 'utf8') : '')
 gateDeadline = Date.now() + 60_000
+const extReady = await until(() => extLogText().includes('startup phase=client-plugins'))
+extChild.kill('SIGTERM')
+await waitForProcessExit(extChild)
 assert.ok(
-  await until(() => extLogText().includes('startup phase=client-plugins')),
+  extReady,
   `external DSH_HOME mirrors client plugins (manager.log: ${extLogText().slice(0, 600)})`,
 )
-extChild.kill('SIGTERM')
-await new Promise((resolvePromise) => extChild.on('exit', resolvePromise))
 assert.ok(
   existsSync(join(extHome, 'profiles', 'node_modules', '@dsh-desktop', 'client-notifications', 'package.json')),
   'external DSH_HOME mirrors client-notifications',
@@ -558,20 +575,22 @@ assert.ok(normPath(extMirrorPkg).startsWith(normPath(join(extMirrorScope, 'clien
 // @dsh-desktop/<shipped> 都会遮蔽 <runtime>/node_modules 的烘焙副本。场景同时验证：
 // (a) 旧 symlink/junction 与旧副本都被改名成 .bak-stale-*、不跟随链接写穿、不误伤
 //     其他包；(b) 第一次启动烘端口 A，第二次启动在同一 runtime 上必须重烘成 B 且不整树重拷。
-async function runFixtureManagerOnce(runtimeDir, port) {
+async function runFixtureManagerOnce(runtimeDir, port, homeDir = null) {
   const logPath = join(runtimeDir, 'manager.log')
   const offset = existsSync(logPath) ? readFileSync(logPath, 'utf8').length : 0
   let out = ''
   let err = ''
   let urlSeen = false
-  const proc = spawn(process.execPath, [
+  const args = [
     manager,
     '--runtime-dir', runtimeDir,
     '--resource-dir', resources,
     '--patch', join(work, 'patch.yml'),
     '--bridge-port', String(port),
     '--cwd', work,
-  ], {
+  ]
+  if (homeDir) args.push('--home', homeDir)
+  const proc = spawn(process.execPath, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...process.env, DSH_DESKTOP_NO_UPDATE: '1' },
     windowsHide: true,
@@ -596,11 +615,14 @@ async function runFixtureManagerOnce(runtimeDir, port) {
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 100))
   }
   if (!ready) {
-    try { proc.kill('SIGTERM') } catch { /* ignore */ }
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try { proc.kill('SIGTERM') } catch { /* ignore */ }
+    }
+    await waitForProcessExit(proc)
     throw new Error('fixture manager did not reach client-plugins for port ' + port + ': ' + err + ' / ' + out.slice(-500))
   }
   proc.kill('SIGTERM')
-  const code = await new Promise((resolvePromise) => proc.on('exit', (c) => resolvePromise(c)))
+  const code = await waitForProcessExit(proc)
   assert.equal(code, 0, 'fixture manager exits 0 on SIGTERM; stderr=' + err)
   return snippet
 }
@@ -673,6 +695,36 @@ assert.ok(
   'second boot still resolves to the runtime baked copy: ' + resolvedAgain,
 )
 
-console.log('PASS — manager control plane (15 scenarios)')
+// ── scenario 13: 中间目录为链接时隔离必须跳过，不得穿越移走 runtime 插件 ──
+// 审计补充：lstat 只保证不跟随最终条目；profiles/web 或 profiles 若是链接，
+// 旧实现可能穿过它扫描并改名 runtime/node_modules/@dsh-desktop 自己的烘焙源。
+const guardRuntime = join(work, 'runtime-guard')
+prepareFakeRuntime(guardRuntime, 19997)
+const guardHome = join(guardRuntime, 'dsh-home')
+mkdirSync(join(guardHome, 'profiles'), { recursive: true })
+makeDirLink(guardRuntime, join(guardHome, 'profiles', 'web'))
+const guardSnippet = await runFixtureManagerOnce(guardRuntime, 61013)
+const guardScope = join(guardRuntime, 'node_modules', '@dsh-desktop')
+assert.match(guardSnippet, /profile client plugin shadow scan skipped:/, 'intermediate-link scan must be skipped with a log')
+for (const pkg of ['client-notifications', 'client-preinstalled']) {
+  assert.ok(lstatSync(join(guardScope, pkg)).isDirectory(), 'runtime baked plugin must survive the guarded scan: ' + pkg)
+}
+assert.ok(!readdirSync(guardScope).some((e) => e.includes('.bak-stale-')), 'no runtime backup entries were created')
+
+const mirrorGuardRuntime = join(work, 'runtime-mirror-guard')
+prepareFakeRuntime(mirrorGuardRuntime, 19997)
+const mirrorGuardHome = join(work, 'mirror-guard-home')
+mkdirSync(mirrorGuardHome, { recursive: true })
+makeDirLink(mirrorGuardRuntime, join(mirrorGuardHome, 'profiles'))
+const mirrorGuardSnippet = await runFixtureManagerOnce(mirrorGuardRuntime, 61014, mirrorGuardHome)
+const mirrorGuardScope = join(mirrorGuardRuntime, 'node_modules', '@dsh-desktop')
+assert.match(mirrorGuardSnippet, /external-home client plugin mirror skipped:/, 'mirror through an intermediate link must be skipped with a log')
+for (const pkg of ['client-notifications', 'client-preinstalled']) {
+  assert.ok(lstatSync(join(mirrorGuardScope, pkg)).isDirectory(), 'mirror guard must leave runtime plugins intact: ' + pkg)
+}
+assert.ok(!readdirSync(mirrorGuardScope).some((e) => e.includes('.bak-stale-')), 'mirror guard must not create backups inside runtime scope')
+assert.equal(lstatSync(join(mirrorGuardHome, 'profiles')).isSymbolicLink(), true, 'the fixture intermediate link itself is left untouched')
+
+console.log('PASS — manager control plane (16 scenarios)')
 rmSync(work, { recursive: true, force: true })
 process.exit(0)
