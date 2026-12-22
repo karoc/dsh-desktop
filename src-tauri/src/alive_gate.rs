@@ -61,6 +61,27 @@ pub(crate) struct AliveDecision {
     pub(crate) log_rejection: bool,
 }
 
+/// What `on_page_load` should do with the current page's nonce. Kept as a pure
+/// policy so tests can pin the lifecycle without Tauri's WebView events:
+/// only a Started dsh document rotates; a Started non-dsh document clears the
+/// old capability; Finished always reuses (never builds/rotates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageLoadPolicy {
+    Rotate,
+    Invalidate,
+    Reuse,
+}
+
+pub(crate) fn page_load_policy(event_is_started: bool, is_dsh_page: bool) -> PageLoadPolicy {
+    if !event_is_started {
+        PageLoadPolicy::Reuse
+    } else if is_dsh_page {
+        PageLoadPolicy::Rotate
+    } else {
+        PageLoadPolicy::Invalidate
+    }
+}
+
 /// Atomic `(nonce, ready, rejection_logged)` state shared by page loads, the
 /// bridge `/alive` handler, and the nav-fallback watchdog.
 #[derive(Debug)]
@@ -237,5 +258,21 @@ mod tests {
         assert!(!page.handle_alive(AliveBody::Nonce("n2".into())).log_rejection);
         page.begin_page_load("n3".into());
         assert!(page.handle_alive(AliveBody::Null).log_rejection);
+    }
+
+    #[test]
+    fn started_dsh_page_rotates_nonce() {
+        assert_eq!(page_load_policy(true, true), PageLoadPolicy::Rotate);
+    }
+
+    #[test]
+    fn started_non_dsh_page_invalidates_nonce() {
+        assert_eq!(page_load_policy(true, false), PageLoadPolicy::Invalidate);
+    }
+
+    #[test]
+    fn finished_never_rotates_or_rebuilds_nonce() {
+        assert_eq!(page_load_policy(false, true), PageLoadPolicy::Reuse);
+        assert_eq!(page_load_policy(false, false), PageLoadPolicy::Reuse);
     }
 }

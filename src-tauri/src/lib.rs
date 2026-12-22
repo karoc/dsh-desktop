@@ -27,7 +27,7 @@ mod nav_recovery;
 mod retention;
 mod startup_cleanup;
 mod web_dump;
-use alive_gate::{AliveBody, AliveGate};
+use alive_gate::{page_load_policy, AliveBody, AliveGate, PageLoadPolicy};
 use manager_guard::{MgrPhase, ManagerExit, ManagerGuard};
 use nav_recovery::{
     nav_fallback_interval_secs, nav_fallback_terminal_message, nav_fallback_terminal_notice,
@@ -6582,24 +6582,25 @@ pub fn run() {
                     .unwrap_or_else(|_| std::path::PathBuf::from("."));
                 let nonce_error = {
                     let mut gate = ALIVE_GATE.lock().unwrap();
-                    if page_event == tauri::webview::PageLoadEvent::Started {
-                        if !is_dsh_page {
+                    match page_load_policy(
+                        page_event == tauri::webview::PageLoadEvent::Started,
+                        is_dsh_page,
+                    ) {
+                        PageLoadPolicy::Rotate => match new_window_nonce() {
+                            Ok(nonce) => {
+                                gate.begin_page_load(nonce);
+                                None
+                            }
+                            Err(err) => {
+                                gate.invalidate();
+                                Some(err)
+                            }
+                        },
+                        PageLoadPolicy::Invalidate => {
                             gate.invalidate();
                             None
-                        } else {
-                            match new_window_nonce() {
-                                Ok(nonce) => {
-                                    gate.begin_page_load(nonce);
-                                    None
-                                }
-                                Err(err) => {
-                                    gate.invalidate();
-                                    Some(err)
-                                }
-                            }
                         }
-                    } else {
-                        None
+                        PageLoadPolicy::Reuse => None,
                     }
                 };
                 if let Some(err) = nonce_error {

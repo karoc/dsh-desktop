@@ -775,10 +775,12 @@ function auditAliveNonce({ lib, gate, client }) {
   need(/\{\{nonce_js\}const run=\(\)=>/.test(inject), 'nonce 赋值必须在 eval 顶层、早于延迟 DOMContentLoaded 的 run()')
   need(!/const run=\(\)=>\{[\s\S]*nonce_js/.test(inject), '不得把 nonce 赋值塞进 DOMContentLoaded/run 延迟块')
 
-  // 生命周期：只在 Started 轮换；Finished 复用；非 dsh 页不装 nonce；server-url / reload 作废。
-  need(/payload\.event\(\)/.test(lib) && /if page_event == tauri::webview::PageLoadEvent::Started \{/.test(lib), 'on_page_load 必须按 event 只在 Started 轮换（不在 Finished 补建/轮换）')
-  need(lib.includes('let is_dsh_page = is_dsh_loopback_page(payload.url());') && lib.includes('if !is_dsh_page {'), '非 dsh 启动页不得安装 nonce（必须 invalidate）')
-  need(lib.includes('gate.begin_page_load(nonce)'), '新文档必须调用 begin_page_load 轮换并清 ready')
+  // 生命周期：只在 Started 的 dsh 页轮换；Finished 只复用（绝不补建/轮换）；非 dsh 页只 invalidate。
+  need(/payload\.event\(\)/.test(lib) && /page_load_policy\(\s*page_event == tauri::webview::PageLoadEvent::Started,\s*is_dsh_page,\s*\)/.test(lib), 'on_page_load 必须把 Started 判定交给 page_load_policy（只有 Started 可轮换）')
+  need(lib.includes('let is_dsh_page = is_dsh_loopback_page(payload.url());'), '必须用 is_dsh_loopback_page 判定 dsh 页（非 dsh 页不装 nonce）')
+  need(gate.includes('fn page_load_policy('), 'alive_gate 必须提供可单测的 page_load_policy')
+  need((lib.match(/gate\.begin_page_load\(/g) || []).length === 1 && lib.includes('PageLoadPolicy::Rotate =>'), 'begin_page_load 只允许在 Rotate 分支调用一次（Finished/非 dsh 不得补建）')
+  need(lib.includes('PageLoadPolicy::Invalidate => {') && lib.includes('PageLoadPolicy::Reuse => None'), '非 dsh Started 只 invalidate，Finished 只复用')
   need(lib.includes('ALIVE_GATE.lock().unwrap().invalidate()'), '新 server-url / reload 必须 invalidate 旧 nonce 与 ready')
   need(/let ready = ALIVE_GATE\.lock\(\)\.unwrap\(\)\.is_ready\(\);/.test(lib), '导航兜底必须读取同一把锁内的 ready')
 
@@ -788,7 +790,7 @@ function auditAliveNonce({ lib, gate, client }) {
   need(gate.includes('Some(_) => AliveVerdict::RejectedMismatch'), 'alive_gate 必须拒绝不匹配 nonce')
   need(gate.includes('AliveVerdict::RejectedNoCurrentNonce'), 'alive_gate 必须处理无当前页/无当前 nonce')
   need(gate.includes('AliveBody::Legacy'), 'alive_gate 必须保留旧 bundle 缺失字段兼容')
-  for (const name of ['null_nonce_is_rejected_and_never_sets_ready', 'mismatch_is_rejected_and_never_sets_ready', 'missing_field_is_legacy_only_when_a_page_is_loaded', 'new_page_rotates_nonce_and_clears_ready', 'invalidate_clears_nonce_and_ready']) {
+  for (const name of ['null_nonce_is_rejected_and_never_sets_ready', 'mismatch_is_rejected_and_never_sets_ready', 'missing_field_is_legacy_only_when_a_page_is_loaded', 'new_page_rotates_nonce_and_clears_ready', 'invalidate_clears_nonce_and_ready', 'started_dsh_page_rotates_nonce', 'started_non_dsh_page_invalidates_nonce', 'finished_never_rotates_or_rebuilds_nonce']) {
     need(gate.includes(`fn ${name}`), `alive_gate.rs 缺少负向/生命周期测试：${name}`)
   }
 
@@ -813,6 +815,7 @@ const aliveMutations = [
   ['删掉 nonce 顶层注入', 'lib', (s) => s.replaceAll('window.__DSH_SHELL_NONCE__=', 'window.__DSH_SHELL_NONCE_REMOVED__=')],
   ['Started 轮换退化为 Finished', 'lib', (s) => s.replace('page_event == tauri::webview::PageLoadEvent::Started', 'page_event == tauri::webview::PageLoadEvent::Finished')],
   ['给非 dsh 页也装 nonce', 'lib', (s) => s.replace('let is_dsh_page = is_dsh_loopback_page(payload.url());', 'let is_dsh_page = true;')],
+  ['Finished 补建 nonce 回归', 'lib', (s) => s.replace('PageLoadPolicy::Reuse => None,', 'PageLoadPolicy::Reuse => match new_window_nonce() { Ok(nonce) => { gate.begin_page_load(nonce); None } Err(err) => { gate.invalidate(); Some(err) } },')],
   ['把 null 当通过', 'gate', (s) => s.replace('AliveBody::Null => AliveVerdict::RejectedNull', 'AliveBody::Null => AliveVerdict::AcceptedCurrent')],
   ['把 mismatch 当通过', 'gate', (s) => s.replace('Some(_) => AliveVerdict::RejectedMismatch', 'Some(_) => AliveVerdict::AcceptedCurrent')],
   ['日志插值 body', 'lib', (s) => s.replace('let line = format!("client-ready (http): {}", decision.verdict.label());', 'let line = format!("client-ready (http): {body}");')],
