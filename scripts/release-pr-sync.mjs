@@ -14,8 +14,9 @@
 //     查询失败 / JSON 损坏 / 多个候选 ⇒ exit 1（fail closed）；确实没有 PR ⇒ 显式 SKIP（exit 0）。
 //     结果写入 $GITHUB_OUTPUT（found / branch / number / url / source）供后续 step 使用。
 //   sync --branch <headBranchName>
-//     断言当前分支与目标一致、工作树干净；执行 sync-cargo-lock-version.mjs；再执行
-//     test-manifest-consistency.mjs（原始树门禁）。只有门禁绿才 commit/push；最后用 git ls-remote
+//     断言当前分支与目标一致、工作树干净；校验 diagnostics 资源版本与 package.json 一致；
+//     执行 sync-cargo-lock-version.mjs；再执行 test-manifest-consistency.mjs（原始树门禁）。
+//     只有门禁绿才 commit/push；最后用 git ls-remote
 //     校验远端 head == 本地 HEAD。任一步失败 ⇒ exit 1，绝不“失败但继续”。
 //
 // 测试钩子（生产 workflow 不设置；与 DSH_LOCK_ROOT 同一模式）：
@@ -208,6 +209,31 @@ function lockVersionOf(lockPath) {
   return block.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1] ?? null
 }
 
+function assertDiagnosticsVersion() {
+  const pkgPath = join(ROOT, 'package.json')
+  const diagPath = join(ROOT, 'src-tauri', 'resources', 'diagnostics', 'package.json')
+  if (!existsSync(pkgPath)) fail(`找不到 ${pkgPath}`)
+  if (!existsSync(diagPath)) fail(`缺少 diagnostics 资源清单：${diagPath}`)
+  const readVersion = (path, label) => {
+    let parsed
+    try {
+      parsed = JSON.parse(readFileSync(path, 'utf8'))
+    } catch (error) {
+      fail(`${label} 不是合法 JSON：${error.message}`)
+    }
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.version !== 'string' || parsed.version === '') {
+      fail(`${label} 缺少字符串 version`)
+    }
+    return parsed.version
+  }
+  const pkgVersion = readVersion(pkgPath, 'package.json')
+  const diagVersion = readVersion(diagPath, 'src-tauri/resources/diagnostics/package.json')
+  if (pkgVersion !== diagVersion) {
+    fail(`diagnostics 资源版本不一致：package.json=${pkgVersion}，diagnostics/package.json=${diagVersion}`)
+  }
+  return diagVersion
+}
+
 function runNodeScript(script, label, extraEnv = {}) {
   const result = spawnSync(process.execPath, [join(SCRIPT_DIR, script)], {
     cwd: ROOT,
@@ -262,6 +288,9 @@ function cmdSync(argv) {
   if (current !== branch) fail(`当前检出分支是 ${current}，不是目标 ${branch} —— 拒绝在错误分支上提交`)
   const dirty = gitOrFail(['status', '--porcelain', '--untracked-files=no'], '检查工作树')
   if (dirty !== '') fail(`工作树有未提交的已跟踪改动，拒绝生成 release 同步提交：\n${dirty}`)
+  // 版本发布 PR 的四个 bump 文件之外，diagnostics 资源包也是随壳发布的版本文件；
+  // release-please extra-files 若未更新它，必须在任何 sync/commit/push 之前 fail closed。
+  const diagnosticsVersion = assertDiagnosticsVersion()
 
   const lockPath = join(ROOT, 'src-tauri', 'Cargo.lock')
   if (!existsSync(lockPath)) fail(`找不到 ${lockPath}`)
@@ -275,11 +304,12 @@ function cmdSync(argv) {
   const diff = git(['diff', '--quiet', '--', 'src-tauri/Cargo.lock'])
   if (diff.error) fail(`检查 Cargo.lock diff 失败：${diff.error.message}`)
   if (diff.status === 0) {
-    console.log(`PASS: Cargo.lock 的 dsh-desktop 已是 ${after}；原始树门禁通过（无需提交）`)
+    console.log(`PASS: Cargo.lock 的 dsh-desktop 已是 ${after}；diagnostics ${diagnosticsVersion} 一致；原始树门禁通过（无需提交）`)
     summarize([
       '### release PR: Cargo.lock 已是目标版本',
       `- 分支: \`${branch}\``,
       `- Cargo.lock dsh-desktop: ${after}（与 Cargo.toml 一致）`,
+      `- diagnostics 资源版本: ${diagnosticsVersion}（与 package.json 一致）`,
       '- 原始树门禁：PASS',
     ])
     return 0
@@ -304,11 +334,12 @@ function cmdSync(argv) {
   }
 
   const prNumber = process.env.RELEASE_PR_NUMBER || ''
-  console.log(`PASS: ${branch} 已同步并推送：Cargo.lock dsh-desktop ${before} -> ${after}，commit ${localSha.slice(0, 12)}（远端已校验）`)
+  console.log(`PASS: ${branch} 已同步并推送：Cargo.lock dsh-desktop ${before} -> ${after}，diagnostics ${diagnosticsVersion} 一致，commit ${localSha.slice(0, 12)}（远端已校验）`)
   summarize([
     `### release PR${prNumber ? ` #${prNumber}` : ''}: Cargo.lock 已同步并推送`,
     `- 分支: \`${branch}\``,
     `- Cargo.lock dsh-desktop: ${before} → ${after}`,
+    `- diagnostics 资源版本: ${diagnosticsVersion}（与 package.json 一致）`,
     '- 原始树门禁：PASS',
     `- commit: \`${localSha}\`（push 后用 git ls-remote 校验远端一致）`,
   ])

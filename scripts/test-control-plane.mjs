@@ -385,6 +385,16 @@ writeFileSync(join(kanbanDup, 'DUP_MARKER'), 'duplicate')
 const kanbanDupPkg = JSON.parse(readFileSync(join(kanbanDup, 'package.json'), 'utf8'))
 kanbanDupPkg.version = '0.0.0-dup'
 writeFileSync(join(kanbanDup, 'package.json'), JSON.stringify(kanbanDupPkg, null, 2) + '\n')
+// 独立验证“过滤”本身：下面两个目录的 package name 与真包**不同**，按包名去重
+// 不会挡住它们；只有跳过隐藏目录与 .bak- 目录的过滤逻辑才能阻止它们进入 runtime/manifest。
+const hiddenExtra = join(backupResources, 'preinstalled', '.dsh-hidden-extra')
+mkdirSync(hiddenExtra, { recursive: true })
+writeFileSync(join(hiddenExtra, 'package.json'), JSON.stringify({ name: 'dsh-hidden-extra', version: '0.0.0-hidden' }, null, 2) + '\n')
+writeFileSync(join(hiddenExtra, 'HIDDEN_MARKER'), 'hidden')
+const uniqueBak = join(backupResources, 'preinstalled', 'dsh-unique-backup.bak-456')
+mkdirSync(uniqueBak, { recursive: true })
+writeFileSync(join(uniqueBak, 'package.json'), JSON.stringify({ name: 'dsh-unique-backup', version: '0.0.0-bak-unique' }, null, 2) + '\n')
+writeFileSync(join(uniqueBak, 'BAK_UNIQUE_MARKER'), 'backup-unique')
 
 const backupRuntime = join(work, 'runtime-preinstalled-guard')
 const backupDsh = join(backupRuntime, 'node_modules', '@deepseek-ai', 'dsh')
@@ -429,6 +439,23 @@ assert.equal(guardPkg.version, kanbanRealPkg.version, 'real preinstalled dsh-kan
 assert.ok(!existsSync(join(backupRuntime, 'node_modules', 'dsh-kanban', 'BACKUP_MARKER')), 'backup dir is not copied')
 assert.ok(!existsSync(join(backupRuntime, 'node_modules', 'dsh-kanban', 'DUP_MARKER')), 'duplicate dir is not copied')
 assert.match(backupLogText(), /skip duplicate preinstalled dsh-kanban/, 'duplicate package name is skipped and logged')
+// 过滤单独失效（但保留去重）时，这两个不同包名的目录会被复制并进入 manifest。
+for (const [pkgName, marker] of [['dsh-hidden-extra', 'HIDDEN_MARKER'], ['dsh-unique-backup', 'BAK_UNIQUE_MARKER']]) {
+  assert.ok(!existsSync(join(backupRuntime, 'node_modules', pkgName)), `${pkgName} from hidden/.bak- dir must not be copied`)
+  assert.ok(!(guardManifest.preinstalled || []).includes(pkgName), `${pkgName} from hidden/.bak- dir must not enter manifest`)
+  assert.ok(!guardManifest.preinstalledVersions || !(pkgName in guardManifest.preinstalledVersions), `${pkgName} must not appear in preinstalledVersions`)
+  assert.ok(!backupLogText().includes(pkgName), `${pkgName} must not be mentioned as installed (manager.log: ${backupLogText().slice(0, 600)})`)
+}
+const guardManagerSrc = readFileSync(manager, 'utf8')
+const fnBody = (src, name) => {
+  const start = src.indexOf(`function ${name}(`)
+  if (start < 0) return ''
+  const next = src.indexOf('\nfunction ', start + 1)
+  return src.slice(start, next < 0 ? src.length : next)
+}
+for (const fn of ['preinstalledTopLevelEntries', 'applyPluginFloorGuard', 'ensurePreinstalled']) {
+  assert.match(fnBody(guardManagerSrc, fn), /preinstalledSourceDirNames\(srcRoot\)/, `${fn} must share the hidden/.bak- directory filter`)
+}
 backupChild.kill('SIGTERM')
 await new Promise((resolvePromise) => backupChild.on('exit', resolvePromise))
 

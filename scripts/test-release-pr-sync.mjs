@@ -59,9 +59,10 @@ const git = (args, cwd, env = {}) => {
 }
 
 // ── 夹具：最小仓库清单（四版本 + 文档计数门禁都能跑） ──────────────────────
-function writeManifestFixture(dir, { pkg = '1.2.3', tauri = '1.2.3', toml = '1.2.3', lock = '1.2.3' } = {}) {
+function writeManifestFixture(dir, { pkg = '1.2.3', tauri = '1.2.3', toml = '1.2.3', lock = '1.2.3', diagnostics = pkg } = {}) {
   mkdirSync(join(dir, 'scripts'), { recursive: true })
   mkdirSync(join(dir, 'src-tauri'), { recursive: true })
+  mkdirSync(join(dir, 'src-tauri', 'resources', 'diagnostics'), { recursive: true })
   writeFileSync(join(dir, 'package.json'), `${JSON.stringify({
     name: 'release-gate-fixture',
     version: pkg,
@@ -70,6 +71,11 @@ function writeManifestFixture(dir, { pkg = '1.2.3', tauri = '1.2.3', toml = '1.2
   writeFileSync(join(dir, 'src-tauri', 'tauri.conf.json'), `${JSON.stringify({ version: tauri }, null, 2)}\n`)
   writeFileSync(join(dir, 'src-tauri', 'Cargo.toml'), `[package]\nname = "dsh-desktop"\nversion = "${toml}"\n`)
   writeFileSync(join(dir, 'src-tauri', 'Cargo.lock'), `version = 4\n\n[[package]]\nname = "dsh-desktop"\nversion = "${lock}"\n`)
+  writeFileSync(join(dir, 'src-tauri', 'resources', 'diagnostics', 'package.json'), `${JSON.stringify({
+    name: 'dsh-desktop-diagnostics-resource',
+    private: true,
+    version: diagnostics,
+  }, null, 2)}\n`)
   writeFileSync(join(dir, 'README.md'), `# fixture\n\n${FIXTURE_DOC}\n`)
   writeFileSync(join(dir, 'CONTRIBUTING.md'), `# fixture\n\n${FIXTURE_DOC}\n`)
   writeFileSync(join(dir, 'scripts', 'none.mjs'), '// fixture：只为 package.json 的 script 目标存在性检查。\n')
@@ -177,9 +183,9 @@ check('A10 CLI resolve：多个候选 ⇒ exit 1（fail closed）', () => {
 })
 
 // ── B. sync 路径端到端（临时仓库 + bare remote） ───────────────────────────
-function makeSyncFixture({ lock = '1.2.2', tauri = '1.2.3', toml = '1.2.3', branch = RELEASE_BRANCH } = {}) {
+function makeSyncFixture({ lock = '1.2.2', tauri = '1.2.3', toml = '1.2.3', diagnostics = '1.2.3', branch = RELEASE_BRANCH } = {}) {
   const dir = tempDir('dsh-release-sync-')
-  writeManifestFixture(dir, { lock, tauri, toml })
+  writeManifestFixture(dir, { lock, tauri, toml, diagnostics })
   git(['init', '-q'], dir)
   git(['symbolic-ref', 'HEAD', `refs/heads/${branch}`], dir)
   git(['add', '-A'], dir)
@@ -244,6 +250,42 @@ check('B5 sync 之后门禁仍红 ⇒ 不提交、不 push（fail closed）', ()
   assert.match(`${result.out}\n${result.err}`, /FAIL/)
   assert.equal(git(['rev-parse', 'HEAD'], fixture.dir), localBefore)
   assert.equal(git(['rev-parse', `refs/heads/${fixture.branch}`], fixture.remote), remoteBefore)
+})
+
+check('B6 diagnostics 资源版本与 package.json 不一致 ⇒ 不提交、不 push（fail closed）', () => {
+  const fixture = makeSyncFixture({ diagnostics: '0.0.0-stale' })
+  const localBefore = git(['rev-parse', 'HEAD'], fixture.dir)
+  const remoteBefore = git(['rev-parse', `refs/heads/${fixture.branch}`], fixture.remote)
+  const result = runSync(fixture)
+  assert.equal(result.status, 1)
+  assert.match(`${result.out}\n${result.err}`, /diagnostics 资源版本不一致/)
+  assert.equal(git(['rev-parse', 'HEAD'], fixture.dir), localBefore)
+  assert.equal(git(['rev-parse', `refs/heads/${fixture.branch}`], fixture.remote), remoteBefore)
+  assert.equal(git(['status', '--porcelain'], fixture.dir), '', 'diagnostics 门禁失败前不得改动 Cargo.lock')
+})
+
+check('B7 diagnostics 清单为 null / 缺失 ⇒ 不提交、不 push（fail closed，错误可读）', () => {
+  const fixture = makeSyncFixture()
+  writeFileSync(join(fixture.dir, 'src-tauri', 'resources', 'diagnostics', 'package.json'), 'null\n')
+  git(['add', '-A'], fixture.dir)
+  git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'fixture: broken diagnostics'], fixture.dir)
+  const localBefore = git(['rev-parse', 'HEAD'], fixture.dir)
+  const result = runSync(fixture)
+  assert.equal(result.status, 1)
+  assert.match(`${result.out}\n${result.err}`, /diagnostics\/package\.json 缺少字符串 version/)
+  assert.equal(git(['rev-parse', 'HEAD'], fixture.dir), localBefore)
+  assert.equal(git(['status', '--porcelain'], fixture.dir), '')
+
+  const missing = makeSyncFixture()
+  rmSync(join(missing.dir, 'src-tauri', 'resources', 'diagnostics', 'package.json'))
+  git(['add', '-A'], missing.dir)
+  git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'fixture: missing diagnostics'], missing.dir)
+  const missingBefore = git(['rev-parse', 'HEAD'], missing.dir)
+  const missingResult = runSync(missing)
+  assert.equal(missingResult.status, 1)
+  assert.match(`${missingResult.out}\n${missingResult.err}`, /缺少 diagnostics 资源清单/)
+  assert.equal(git(['rev-parse', 'HEAD'], missing.dir), missingBefore)
+  assert.equal(git(['status', '--porcelain'], missing.dir), '')
 })
 
 // ── C. 原始树四版本门禁的负向对照 ──────────────────────────────────────────

@@ -101,6 +101,7 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { installTimeoutMs, probeTimeoutMs } from './lib/rehearse-timeouts.mjs'
 import {
   appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   rmSync, statSync, symlinkSync, writeFileSync,
@@ -511,7 +512,7 @@ await new Promise((resolvePromise) => {
     installMs = now() - startedAt
     step('install', 'fail', installMs, `超时 ${opts.timeoutSec}s`)
     resolvePromise()
-  }, opts.timeoutSec * 1000)
+  }, installTimeoutMs(opts.timeoutSec))
 
   const handleLog = (line) => {
     stdoutTail.push(line)
@@ -606,7 +607,7 @@ dshEntryOk = existsSync(join(tmp, `node_modules/${DSH_PKG}/lib/bin.js`))
   let wrote = false
   try {
     const out = execFileSync(process.execPath, probeArgs,
-      { encoding: 'utf8', timeout: Math.max(300_000, opts.timeoutSec * 1000), maxBuffer: 64 * 1024 * 1024 })
+      { encoding: 'utf8', timeout: probeTimeoutMs(opts.timeoutSec), maxBuffer: 64 * 1024 * 1024 })
     probeInfo.stdoutTail = out.trim().split('\n').slice(-14)
     wrote = true
   } catch (err) {
@@ -1592,7 +1593,7 @@ async function runUpgradeScenario() {
     let wrote = false
     try {
       const out = execFileSync(process.execPath, [PROBE, '--runtime', tmp, '--json', probeJson],
-        { encoding: 'utf8', timeout: Math.max(300_000, opts.timeoutSec * 1000), maxBuffer: 64 * 1024 * 1024 })
+        { encoding: 'utf8', timeout: probeTimeoutMs(opts.timeoutSec), maxBuffer: 64 * 1024 * 1024 })
       probe.stdoutTail = out.trim().split('\n').slice(-14)
       wrote = true
     } catch (err) {
