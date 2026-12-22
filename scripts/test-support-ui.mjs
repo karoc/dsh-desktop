@@ -398,6 +398,7 @@ const mutatedCopy = Buffer.from(diagSourceBytes);
 mutatedCopy[0] = mutatedCopy[0] === 0x2f ? 0x2e : 0x2f;
 ok(checkCopyConsistency(diagSourceBytes, mutatedCopy).length > 0, "负向对照：资源副本改一个字节必须变红");
 ok(/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(String(diagPkg.version)), "resources/diagnostics/package.json 携带合法版本号（当前 " + diagPkg.version + "，repo " + REPO_VERSION + "）");
+ok(diagPkg.version === REPO_VERSION, "resources/diagnostics/package.json 版本与 repo 一致（当前 " + diagPkg.version + "，repo " + REPO_VERSION + "）");
 
 section("6. bundled CLI 集成（临时 runtime，不读真实数据）");
 const tmp = mkdtempSync(join(tmpdir(), "support-ui-test-"));

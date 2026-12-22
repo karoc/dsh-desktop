@@ -96,16 +96,19 @@ CI 分层：PR 只跑快层（check + test，~5min，含三套 CI 辅助脚本�
 ## 发布（release-please 自动）
 
 1. 合并到 main 后，release-please 依据 Conventional Commits 自动：
-   版本 bump（Cargo.toml / tauri.conf.json / package.json 三处同步）→ CHANGELOG.md → 提 release PR。
-2. **合并 release PR 前，先在发布分支上跑一遍本地门禁**（见下「release PR 的门禁」）。
+   版本 bump（Cargo.toml / tauri.conf.json / package.json / src-tauri/resources/diagnostics/package.json）→ CHANGELOG.md → 提 release PR。
+2. **release-please workflow 自动同步版本 PR 的 Cargo.lock**：`.github/workflows/release-please.yml` 在同一 run 内
+   解析 open 的版本 PR 分支 → `scripts/release-pr-sync.mjs` sync `Cargo.lock` → 复跑原始树
+   `test-manifest-consistency` 门禁 → commit/push 并用 `git ls-remote` 校验远端；解析/同步/门禁/push 任一步失败
+   exit 1。见下「release PR 的门禁」；发布前仍建议按「替代验证」人工 backstop。
 3. 合并 release PR（**只能 admin 合并**，原因见下）→ release-please 自动打 `vX.Y.Z` tag。
-     ⚠️ **Cargo.lock 必须手工同步（实测结论，非兜底）**：release-please **不会**更新
-     `src-tauri/Cargo.lock` 里 `dsh-desktop` 的版本 —— `extra-files` 里的 toml+jsonpath 写法
-     在 **v0.12.0 与 v0.13.0 两次发布上都不生效**（该条目已被删除，免得让人误以为它会自动做）。
-     所以合并前**必须**在发布分支上把它改成新版本（`[[package]] name = "dsh-desktop"` 的 version），
-     再跑 `node scripts/test-manifest-consistency.mjs`（「四处版本一致」门禁会立刻抓到遗漏）。
-     为什么不能自动化替代：release-please 是 bot PR，其 workflow run 恒为 `action_required`，
-     所以 CI 门禁**在发布 PR 上根本不上报** —— 这一步只能靠这份清单 + 手工执行。
+     ⚠️ **`Cargo.lock` 仍不在 release-please 的 `extra-files` 能力内**：`extra-files` 的 toml+jsonpath 写法
+     在 **v0.12.0 与 v0.13.0 两次发布上都不生效**（该条目已被删除，免得让人误以为它会自动做）。因此由
+     `release-please.yml` 的 `scripts/release-pr-sync.mjs` 步骤自动同步并复跑门禁；若该 workflow 未运行或失败，
+     合并前须手工执行 `node scripts/sync-cargo-lock-version.mjs` 并复跑 `node scripts/test-manifest-consistency.mjs`。
+     不要手工合并停在旧 `Cargo.lock` 的版本 PR。
+     人和 bot PR 的差异：release-please 是 bot PR，其 build workflow run 恒为 `action_required`，
+     所以 CI 门禁**在发布 PR 上不会上报** —— 自动化门禁由 release-please workflow 承担，人工 backstop 仍建议保留。
    **并创建一个不带安装包的 GitHub Release**。
 4. **在 tag 上派发一次构建**，否则 Release 永远没有安装包：
    ```bash
@@ -122,12 +125,12 @@ release-please 是 bot 创建的 PR，它触发的 build run 状态是 **`action
 `BLOCKED`，`gh pr merge` 只会回 "base branch policy prohibits the merge"。人类 PR 的 build
 则正常 success。所以发布 PR 的唯一合并路径是 `gh pr merge <n> --squash --admin`。
 
-**替代验证（合并前必做）**：把发布分支取下来，跑
+**替代验证（合并前建议的 backstop）**：把发布分支取下来，跑
 
 ```bash
 git fetch origin release-please--branches--main
 git checkout FETCH_HEAD
-node -e "…四处版本一致性…"        # package.json / .release-please-manifest.json / tauri.conf.json / Cargo.toml
+node -e "…四处版本一致性 + diagnostics 资源版本…"  # package.json / tauri.conf.json / Cargo.toml / Cargo.lock + src-tauri/resources/diagnostics/package.json
 grep -n "^## \[<version>\]" CHANGELOG.md
 npm test                          # 50 条（另：npm run test:slow 跑安装卡死用例，约 3 分钟，不进 PR 门禁）
 node scripts/audit-preinstalled.mjs
@@ -137,7 +140,9 @@ node scripts/audit-preinstalled.mjs
 #     scripts/test-no-personal-paths.mjs 会在覆盖后立刻变红。
 ```
 
-四处版本一致 + CHANGELOG 有该版本段 + 门禁全绿，才 admin 合并。2026-09-22（v0.11.0）是第一次
+自动门禁位于 `.github/workflows/release-please.yml`（release-please action 后紧接 `release-pr-sync.mjs` resolve/sync，
+同一 run 内复跑原始树门禁）与构建门禁；bot PR 的 build PR CI 仍不会上报，因此人工 backstop 仍应执行。
+四处版本一致 + diagnostics 资源版本一致（`test-support-ui.mjs` 门禁）+ CHANGELOG 有该版本段 + 门禁全绿，才 admin 合并。2026-09-22（v0.11.0）是第一次
 按这个流程走：本地门禁全绿 → admin 合并 → tag/Release 生成 → `workflow_dispatch` 补上三个平台
 安装包。
 
@@ -191,6 +196,12 @@ gh CLI 默认读全局 `~/.config/gh/hosts.yml`。本项目使用**项目专用 
 | **三态退避（A6）** | `~/.dsh/state/<tool>.json` 记 `healthy`/`degraded`/`broken` + 退避 5→10→20→40→**封顶 60 分钟**；**只在跃迁时**发一条 issue 评论；broken 之后每轮 stdout 只有一行、**退出码 0**（否则与 systemd `Restart=on-failure` 叠成热循环）；403/404 这类不可重试错误**立即 broken**。`--reset-state` 只重置本地状态；`--no-backoff` 是负向对照 | `node scripts/dsh-watch.mjs --dry-run` 前先看状态文件；`node scripts/test-backoff-state.mjs`（`--no-backoff` 必须退回"每轮全量错误 + 0 条跃迁评论"） |
 | **保留（A8 / A9）** | 自动化日志：模板 `scripts/logrotate.dsh.conf` + README 的用户级安装与 timer（**装不装是用户动作**，仓库不动你的 systemd）。壳自身日志（2026-12-14）：`<runtime>/manager.log` 与 `<app_data>/dsh-desktop-session.log` 按 **2MiB 轮转、当前 + `.1`**（`scripts/lib/log-rotation.mjs` / `src-tauri/src/log_rotation.rs`，纯函数单测；追加前轮转、失败 fail-open；证据包 tail 跨 `.1` 读）。hang dump：**最新 2 份 + 14 天 + 总量 ≤1GiB**（`src-tauri/src/retention.rs` 的 `HANG_DUMP_POLICY`，单测钉住这三个数；"**永不清空目录**"是硬边界）；抓取侧另有**跨 URL 预算**：每壳进程 ≤2 份、任意两份间隔 ≥10 分钟（`src-tauri/src/dump_budget.rs` 的 `HANG_DUMP_BUDGET`，纯策略单测 + `scripts/test-dump-budget.mjs` 接线门禁）。Node 崩溃报告 `report.*.json`：**最新 10 份 + 14 天 + 总量 ≤256MiB**（`NODE_REPORT_POLICY`，按 mtime 排序；启动 + 清理缓存时执行）。`.detail.log` 自带 128KB 截断 | `systemctl --user list-timers | grep logrotate`；`du -sh <应用数据目录>/runtime/reports`；`node scripts/test-log-rotation.mjs`（真源自检 + 变异对照）；Rust 侧由 CI `check` job 的 `cargo test --lib` 覆盖 |
 | **Actions `schedule` 不是时钟（A7）** | 官方明确 `schedule` 不保证准时（可延迟数小时，也可能丢弃）。`dsh-watch.yml` 的 `*/15` 是"本机没在跑时的兜底覆盖"，**不是 SLA 主时钟**；SLA 的检测段 T0 取同版本**最早** issue 的 `createdAt`（与哪个写者建的无关），检测延迟**不进门禁** | `./scripts/gh run list --workflow dsh-watch.yml --json createdAt,startedAt` 与本机 timer 日志时间对比 |
+
+**自动化主机环境（rehearse）**：`dsh-rehearse` 安装段需要热 runtime 目录（默认 `~/dsh-desktop-rehearse-warm-runtime`，
+公共树不写死绝对路径）；不在默认位置时给 `dsh-release-autopilot` 设 `DSH_REHEARSE_WARM_STORE=<热 runtime 目录>`，
+它会显式传给 rehearse 的 `--warm-store`。安装段超时默认 900s，可用 `DSH_AUTOPILOT_REHEARSE_TIMEOUT=<秒>` 覆盖；
+autopilot 外层超时按安装段 + 探针段上限再加 120s 余量计算（默认 1920s）。
+换机或清理 home 后没有准备该目录会让 ② 预检失败；判据：`node scripts/test-autopilot-release-resume.mjs` 的 rehearse 环境配置与外层超时用例（缺失热 runtime 时由 rehearse 预检显式报错）。
 
 **门禁侧的对应要求**：这七层里凡是"能失败"的判据都必须带负向对照。`scripts/test-automation-gates.mjs`
 新增的 **doctor 组**跑 `dsh-doctor --self-test`（内置 gh 桩，不碰真实仓库），并用 **2 条变异对照**证明

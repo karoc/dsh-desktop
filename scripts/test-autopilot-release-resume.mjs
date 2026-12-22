@@ -33,6 +33,8 @@
 //    13b. 逐字抽取 fetchWithRetry 在 vm 里跑：注入 sleep 收到 [2000,5000]、3 次 git 调用、耗尽后
 //         transport=true；三个变异（sleep no-op / backoffs 全 0 / attempts=1）必须让断言不成立。
 //    13 删除了 elapsed>=6500 墙钟断言（卡 a8eb1fee：WSL NTP 时钟 step 把 7s 读成 5.4s → 假红）。
+//    rehearse 环境配置（2026-12-22）：warm-store / timeout 环境变量解析与参数生成；缺省时不得传
+//    --warm-store，非法 timeout 必须置错；外层超时必须覆盖 rehearse 安装段+探针段上限。
 //
 // 退出码：0 = 全部断言通过；1 = 有断言失败。
 // 只读仓库文件；所有桩、状态、日志都写在临时目录（`--keep` 保留现场）。
@@ -40,11 +42,12 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 // fetchWithRetry 的调用点测试要注入**与生产同一份**配置/重试实现（不复制常量）。
 import { FETCH_RETRY, retryTransport } from './lib/transport-retry.mjs'
+import { DEFAULT_REHEARSE_TIMEOUT_SEC, rehearseInstallArgs, rehearseOuterTimeoutMs, resolveRehearseConfig } from './lib/autopilot-rehearse-config.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(ROOT, 'scripts', 'dsh-release-autopilot.mjs')
@@ -654,9 +657,49 @@ console.log(`test-autopilot-release-resume：仓库 ${ROOT}\n临时目录 ${TMP}
   eq('资产核验到 3 个', 3, c.result?.assets?.length)
 }
 
-// 18. 负向对照：非传输错误（404）绝不重试 —— 否则「有重试」会退化成「什么都重试」。
+// 18. rehearse 环境可移植性：warm runtime / timeout 的环境变量解析与参数生成
 {
-  console.log('\n[18] 非传输错误（HTTP 404）⇒ 绝不重试（merge 仅 1 次、零退避）')
+  console.log('\n[18] rehearse 环境配置：warm-store / timeout 环境变量')
+  const defaultCfg = resolveRehearseConfig({})
+  eq('默认 timeout = 900', DEFAULT_REHEARSE_TIMEOUT_SEC, defaultCfg.timeoutSec)
+  eq('默认不指定 warmStore', null, defaultCfg.warmStore)
+  const defaultArgs = rehearseInstallArgs({ target: '0.3.0-rc.4', jsonPath: join(TMP, 'rehearse.json') })
+  check('默认不传 --warm-store', !defaultArgs.includes('--warm-store'))
+  eq('默认 --timeout 900', '900', defaultArgs[defaultArgs.indexOf('--timeout') + 1])
+
+  const warmDir = resolve(TMP, 'warm-runtime-fixture')
+  const envCfg = resolveRehearseConfig({
+    DSH_REHEARSE_WARM_STORE: warmDir,
+    DSH_AUTOPILOT_REHEARSE_TIMEOUT: '1200',
+  })
+  eq('env warmStore 已解析', warmDir, envCfg.warmStore)
+  eq('env timeout = 1200', 1200, envCfg.timeoutSec)
+  const envArgs = rehearseInstallArgs({ target: '0.3.0-rc.4', jsonPath: join(TMP, 'rehearse.json'), ...envCfg })
+  eq('--warm-store 显式传入', warmDir, envArgs[envArgs.indexOf('--warm-store') + 1])
+  eq('--timeout 使用 env 值', '1200', envArgs[envArgs.indexOf('--timeout') + 1])
+
+  let badTimeout = false
+  try { resolveRehearseConfig({ DSH_AUTOPILOT_REHEARSE_TIMEOUT: 'abc' }) } catch { badTimeout = true }
+  check('非法 timeout 必须置错', badTimeout)
+  let zeroTimeout = false
+  try { resolveRehearseConfig({ DSH_AUTOPILOT_REHEARSE_TIMEOUT: '0' }) } catch { zeroTimeout = true }
+  check('非正 timeout 必须置错', zeroTimeout)
+
+  eq('外层 timeout 覆盖 install+probe 最坏路径（900+900+120）', 1920 * 1000, rehearseOuterTimeoutMs(900))
+  eq('外层 timeout 保底 15 分钟（300+300+120 < 900）', 15 * 60 * 1000, rehearseOuterTimeoutMs(300))
+  eq('外层 timeout 随配置线性增长（1200+1200+120）', 2520 * 1000, rehearseOuterTimeoutMs(1200))
+
+  const src = readFileSync(SCRIPT, 'utf8')
+  check('源码契约：autopilot 使用 resolveRehearseConfig / rehearseInstallArgs',
+    /resolveRehearseConfig\(/.test(src) && /rehearseInstallArgs\(/.test(src))
+  check('源码契约：不再硬编码 --timeout 300', !/"--timeout",\s*'300'/.test(src))
+  check('源码契约：外层超时走 rehearseOuterTimeoutMs（覆盖安装+探针）',
+    /timeout:\s*rehearseOuterTimeoutMs\(REHEARSE\.timeoutSec\)/.test(src) && !/REHEARSE\.timeoutSec \+ 120/.test(src))
+}
+
+// 19. 负向对照：非传输错误（404）绝不重试 —— 否则「有重试」会退化成「什么都重试」。
+{
+  console.log('\n[19] 非传输错误（HTTP 404）⇒ 绝不重试（merge 仅 1 次、零退避）')
   const c = runCase('case18', { watch: NO_TARGET, scenario: releasePr({ merge404: true }) })
   eq('exit 1（合并真的失败了）', 1, c.status)
   eq('pr merge 只调用 1 次（404 不重试）', 1,

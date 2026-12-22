@@ -29,7 +29,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { appendFileSync, chmodSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, delimiter as pathDelimiter, join, relative, resolve } from 'node:path'
+import { isAbsolute, dirname, delimiter as pathDelimiter, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { createForwardProxy, providerHostsFromProfileDocument, providerHostsFromSettings } from './proxy.mjs'
@@ -1293,6 +1293,51 @@ function ensurePlugin(runtimeDir, resourceDir) {
     shippedShellPlugins.push(pkgName)
   }
   pruneStaleShellPlugins(runtimeDir, shippedShellPlugins)
+  mirrorClientPluginsForExternalHome(runtimeDir, args.home ?? join(runtimeDir, 'dsh-home'), shippedShellPlugins)
+}
+
+/**
+ * 默认 DSH_HOME=<runtime>/dsh-home 时，`<runtime>/node_modules` 在 profile 的
+ * 祖先目录链上，dsh 的 ESM resolver 能直接解析到 @dsh-desktop/*；一旦 --home
+ * 指向 runtime 之外的目录，那条链就断了，只有 patch overlay 注入的两个客户端
+ * 插件会报 Cannot find package。这里仅在该外部 home 的共享解析层
+ * <home>/profiles/node_modules/@dsh-desktop 镜像壳自有插件；只动 @dsh-desktop/*，
+ * 旧副本按 .bak-stale-* 挪开，不碰用户包或 profile bundles。
+ */
+function mirrorClientPluginsForExternalHome(runtimeDir, dshHome, shipped) {
+  const runtimeRoot = resolve(runtimeDir)
+  const homeRoot = resolve(dshHome)
+  const rel = relative(runtimeRoot, homeRoot)
+  const insideRuntime = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  if (insideRuntime) return
+  const destScope = join(homeRoot, 'profiles', 'node_modules', '@dsh-desktop')
+  mkdirSync(destScope, { recursive: true })
+  const shippedDirs = new Set()
+  for (const pkgName of shipped) {
+    const dirName = pkgName.slice('@dsh-desktop/'.length)
+    shippedDirs.add(dirName)
+    const src = join(runtimeDir, 'node_modules', pkgName)
+    if (!existsSync(src)) continue
+    const dest = join(destScope, dirName)
+    const updating = existsSync(dest) && !sameTree(src, dest)
+    if (!existsSync(dest) || updating) {
+      cpSync(src, dest, { recursive: true })
+      log(updating ? `updated external-home client plugin ${pkgName}` : `installed external-home client plugin ${pkgName}`)
+    }
+  }
+  const stamp = Date.now()
+  for (const entry of readdirSync(destScope)) {
+    if (entry.includes('.bak-stale-') || shippedDirs.has(entry)) continue
+    const dir = join(destScope, entry)
+    try {
+      if (!statSync(dir).isDirectory()) continue
+      renameSync(dir, `${dir}.bak-stale-${stamp}`)
+      log(`stale external-home client plugin moved aside: @dsh-desktop/${entry}`)
+    } catch (err) {
+      log(`stale external-home client plugin move failed (@dsh-desktop/${entry}): ${err.message}`)
+    }
+  }
+  log(`external DSH_HOME client plugins mirrored: ${shipped.join(', ')} -> ${destScope}`)
 }
 
 /**
@@ -1445,6 +1490,18 @@ function restoreProfileBundlesAfterUpdate(runtimeDir, before) {
 }
 
 /**
+ * Bundle source directories that are real packages; skip hidden/temp entries and
+ * backup copies like `dsh-kanban.bak-<stamp>` so a stale copy can never overwrite
+ * the shipped bundle or produce a duplicate `preinstalled` entry. Sorted for a
+ * deterministic first-wins result when two real dirs declare the same package name.
+ */
+function preinstalledSourceDirNames(srcRoot) {
+  return readdirSync(srcRoot)
+    .filter((name) => !name.startsWith('.') && !name.includes('.bak-'))
+    .sort()
+}
+
+/**
  * Top-level node_modules entries under which the preinstalled bundles install.
  * A bundle lands at `<runtime>/node_modules/<package.json name>`, so a scoped
  * package contributes its scope dir (`@karoc`) and an unscoped one its own
@@ -1454,18 +1511,18 @@ function restoreProfileBundlesAfterUpdate(runtimeDir, before) {
 function preinstalledTopLevelEntries(resourceDir) {
   const srcRoot = resolve(resourceDir, 'preinstalled')
   if (!existsSync(srcRoot)) return []
-  const entries = []
-  for (const dir of readdirSync(srcRoot)) {
+  const entries = new Set()
+  for (const dir of preinstalledSourceDirNames(srcRoot)) {
     const pkgJson = join(srcRoot, dir, 'package.json')
     if (!existsSync(pkgJson)) continue
     try {
       const name = JSON.parse(readFileSync(pkgJson, 'utf8')).name
-      if (typeof name === 'string' && name) entries.push(name.startsWith('@') ? name.split('/')[0] : name)
+      if (typeof name === 'string' && name) entries.add(name.startsWith('@') ? name.split('/')[0] : name)
     } catch {
       // Malformed bundle manifest: ensurePreinstalled skips it too.
     }
   }
-  return entries
+  return [...entries]
 }
 
 /**
@@ -1476,12 +1533,16 @@ function preinstalledTopLevelEntries(resourceDir) {
  */
 function applyPluginFloorGuard(runtimeDir, srcRoot) {
   const bundled = []
-  for (const name of readdirSync(srcRoot)) {
+  const seen = new Set()
+  for (const name of preinstalledSourceDirNames(srcRoot)) {
     const pkgJsonPath = join(srcRoot, name, 'package.json')
     if (!statSync(join(srcRoot, name)).isDirectory() || !existsSync(pkgJsonPath)) continue
     try {
       const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
-      bundled.push({ name: pkgJson.name ?? name, version: pkgJson.version ?? null, pkgJson })
+      const pkgName = pkgJson.name ?? name
+      if (seen.has(pkgName)) continue
+      seen.add(pkgName)
+      bundled.push({ name: pkgName, version: pkgJson.version ?? null, pkgJson })
     } catch { /* 坏包交给后面的一致性门禁报错 */ }
   }
   const enabled = snapshotWebProfileBundles(runtimeDir) ?? []
@@ -1618,30 +1679,36 @@ function ensurePreinstalled(runtimeDir, resourceDir) {
     log('no preinstalled bundles in resources')
     return
   }
-const guard = applyPluginFloorGuard(runtimeDir, srcRoot)
+  const guard = applyPluginFloorGuard(runtimeDir, srcRoot)
   const skip = new Set(guard.skipInstall.map((p) => p.name))
   const skipped = []
   const manifest = readShellManifest(runtimeDir)
   const names = []
   const versions = {}
-  for (const name of readdirSync(srcRoot)) {
+  const seen = new Set()
+  for (const name of preinstalledSourceDirNames(srcRoot)) {
     const src = join(srcRoot, name)
     if (!statSync(src).isDirectory()) continue
     // The package's true name comes from its manifest, not the dir name.
     const pkgJson = join(src, 'package.json')
     if (!existsSync(pkgJson)) continue
     const pkgMeta = JSON.parse(readFileSync(pkgJson, 'utf8'))
-const pkgName = pkgMeta.name ?? name
-      const pkgVersion = typeof pkgMeta.version === 'string' ? pkgMeta.version : null
-      if (skip.has(pkgName)) {
-        // 地板守卫拒装：**不**记进 preinstalled/preinstalledVersions —— 否则关于弹窗会显示
-        // runtime 里并不存在的版本，且「停用第三方插件」会把它误归为壳自带（2026-09-27 评审）。
-        skipped.push(`${pkgName}@${pkgVersion ?? '?'}`)
-        continue
-      }
-      names.push(pkgName)
-      // 版本顺手记下（关于弹窗/排查用；新增字段，不动 preinstalled: string[]）。
-      versions[pkgName] = pkgVersion
+    const pkgName = pkgMeta.name ?? name
+    const pkgVersion = typeof pkgMeta.version === 'string' ? pkgMeta.version : null
+    if (seen.has(pkgName)) {
+      log(`skip duplicate preinstalled ${pkgName} (${name})`)
+      continue
+    }
+    seen.add(pkgName)
+    if (skip.has(pkgName)) {
+      // 地板守卫拒装：**不**记进 preinstalled/preinstalledVersions —— 否则关于弹窗会显示
+      // runtime 里并不存在的版本，且「停用第三方插件」会把它误归为壳自带（2026-09-27 评审）。
+      skipped.push(`${pkgName}@${pkgVersion ?? '?'}`)
+      continue
+    }
+    names.push(pkgName)
+    // 版本顺手记下（关于弹窗/排查用；新增字段，不动 preinstalled: string[]）。
+    versions[pkgName] = pkgVersion
     const dest = join(runtimeDir, 'node_modules', pkgName)
     const updating = existsSync(dest) && !sameTree(src, dest)
     if (!existsSync(dest) || updating) {
@@ -1652,7 +1719,7 @@ const pkgName = pkgMeta.name ?? name
   }
   if (names.length === 0) return
   // Preserve other shell fields (devMode) while recording the list + versions.
-manifest.preinstalled = names
+  manifest.preinstalled = names
     manifest.preinstalledVersions = versions
     // 地板守卫拒装（未进 runtime）的：单独记账，供排查与界面区分「随壳发布但未启用」。
     manifest.preinstalledSkipped = skipped
