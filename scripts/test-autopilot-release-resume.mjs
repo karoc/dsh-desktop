@@ -34,7 +34,7 @@
 //         transport=true；三个变异（sleep no-op / backoffs 全 0 / attempts=1）必须让断言不成立。
 //    13 删除了 elapsed>=6500 墙钟断言（卡 a8eb1fee：WSL NTP 时钟 step 把 7s 读成 5.4s → 假红）。
 //    rehearse 环境配置（2026-12-22）：warm-store / timeout 环境变量解析与参数生成；缺省时不得传
-//    --warm-store，非法 timeout 必须置错。
+//    --warm-store，非法 timeout 必须置错；外层超时必须覆盖 rehearse 安装段+探针段上限。
 //
 // 退出码：0 = 全部断言通过；1 = 有断言失败。
 // 只读仓库文件；所有桩、状态、日志都写在临时目录（`--keep` 保留现场）。
@@ -47,7 +47,7 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 // fetchWithRetry 的调用点测试要注入**与生产同一份**配置/重试实现（不复制常量）。
 import { FETCH_RETRY, retryTransport } from './lib/transport-retry.mjs'
-import { DEFAULT_REHEARSE_TIMEOUT_SEC, rehearseInstallArgs, resolveRehearseConfig } from './lib/autopilot-rehearse-config.mjs'
+import { DEFAULT_REHEARSE_TIMEOUT_SEC, rehearseInstallArgs, rehearseOuterTimeoutMs, resolveRehearseConfig } from './lib/autopilot-rehearse-config.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(ROOT, 'scripts', 'dsh-release-autopilot.mjs')
@@ -685,10 +685,16 @@ console.log(`test-autopilot-release-resume：仓库 ${ROOT}\n临时目录 ${TMP}
   try { resolveRehearseConfig({ DSH_AUTOPILOT_REHEARSE_TIMEOUT: '0' }) } catch { zeroTimeout = true }
   check('非正 timeout 必须置错', zeroTimeout)
 
+  eq('外层 timeout 覆盖 install+probe 最坏路径（900+900+120）', 1920 * 1000, rehearseOuterTimeoutMs(900))
+  eq('外层 timeout 保底 15 分钟（300+300+120 < 900）', 15 * 60 * 1000, rehearseOuterTimeoutMs(300))
+  eq('外层 timeout 随配置线性增长（1200+1200+120）', 2520 * 1000, rehearseOuterTimeoutMs(1200))
+
   const src = readFileSync(SCRIPT, 'utf8')
   check('源码契约：autopilot 使用 resolveRehearseConfig / rehearseInstallArgs',
     /resolveRehearseConfig\(/.test(src) && /rehearseInstallArgs\(/.test(src))
   check('源码契约：不再硬编码 --timeout 300', !/"--timeout",\s*'300'/.test(src))
+  check('源码契约：外层超时走 rehearseOuterTimeoutMs（覆盖安装+探针）',
+    /timeout:\s*rehearseOuterTimeoutMs\(REHEARSE\.timeoutSec\)/.test(src) && !/REHEARSE\.timeoutSec \+ 120/.test(src))
 }
 
 // 19. 负向对照：非传输错误（404）绝不重试 —— 否则「有重试」会退化成「什么都重试」。

@@ -221,7 +221,7 @@ import {
 } from './lib/transport-retry.mjs'
 // AI-in-the-loop 升级（2026-11-28）：脚本修不了时把现场落成请求，由值班 agent 会话诊断。
 import { buildEscalation, lastHandledAt, shouldEscalate, writeEscalation } from './lib/escalation.mjs'
-import { rehearseInstallArgs, resolveRehearseConfig } from './lib/autopilot-rehearse-config.mjs'
+import { rehearseInstallArgs, rehearseOuterTimeoutMs, resolveRehearseConfig } from './lib/autopilot-rehearse-config.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
 const ROOT = join(dirname(SELF), '..')
@@ -1086,7 +1086,7 @@ function prepareRuntime(target) {
   // 这样 ② 适配前就能把目标版本装进临时 runtime（2026-11-18 首轮 rc.4 适配的失败根因）。
   const rehearseArgs = rehearseInstallArgs({ target, jsonPath, warmStore: REHEARSE.warmStore, timeoutSec: REHEARSE.timeoutSec })
   const r = run(NODE, [join(ROOT, 'scripts', 'dsh-rehearse.mjs'), ...rehearseArgs], {
-    timeout: Math.max(15 * 60 * 1000, (REHEARSE.timeoutSec + 120) * 1000),
+    timeout: rehearseOuterTimeoutMs(REHEARSE.timeoutSec),
   })
   if (!existsSync(jsonPath)) {
     const detail = persistDetail('dsh-rehearse', r)

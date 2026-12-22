@@ -130,7 +130,7 @@ release-please 是 bot 创建的 PR，它触发的 build run 状态是 **`action
 ```bash
 git fetch origin release-please--branches--main
 git checkout FETCH_HEAD
-node -e "…四处版本一致性 + diagnostics 资源版本…"  # package.json / .release-please-manifest.json / tauri.conf.json / Cargo.toml / src-tauri/resources/diagnostics/package.json
+node -e "…四处版本一致性 + diagnostics 资源版本…"  # package.json / tauri.conf.json / Cargo.toml / Cargo.lock + src-tauri/resources/diagnostics/package.json
 grep -n "^## \[<version>\]" CHANGELOG.md
 npm test                          # 50 条（另：npm run test:slow 跑安装卡死用例，约 3 分钟，不进 PR 门禁）
 node scripts/audit-preinstalled.mjs
@@ -199,8 +199,9 @@ gh CLI 默认读全局 `~/.config/gh/hosts.yml`。本项目使用**项目专用 
 
 **自动化主机环境（rehearse）**：`dsh-rehearse` 安装段需要热 runtime 目录（默认 `~/dsh-desktop-rehearse-warm-runtime`，
 公共树不写死绝对路径）；不在默认位置时给 `dsh-release-autopilot` 设 `DSH_REHEARSE_WARM_STORE=<热 runtime 目录>`，
-它会显式传给 rehearse 的 `--warm-store`。安装段超时默认 900s，可用 `DSH_AUTOPILOT_REHEARSE_TIMEOUT=<秒>` 覆盖。
-换机或清理 home 后没有准备该目录会让 ② 预检失败；判据：`node scripts/test-autopilot-release-resume.mjs` 的 rehearse 配置用例。
+它会显式传给 rehearse 的 `--warm-store`。安装段超时默认 900s，可用 `DSH_AUTOPILOT_REHEARSE_TIMEOUT=<秒>` 覆盖；
+autopilot 外层超时按安装段 + 探针段上限再加 120s 余量计算（默认 1920s）。
+换机或清理 home 后没有准备该目录会让 ② 预检失败；判据：`node scripts/test-autopilot-release-resume.mjs` 的 rehearse 环境配置与外层超时用例（缺失热 runtime 时由 rehearse 预检显式报错）。
 
 **门禁侧的对应要求**：这七层里凡是"能失败"的判据都必须带负向对照。`scripts/test-automation-gates.mjs`
 新增的 **doctor 组**跑 `dsh-doctor --self-test`（内置 gh 桩，不碰真实仓库），并用 **2 条变异对照**证明
