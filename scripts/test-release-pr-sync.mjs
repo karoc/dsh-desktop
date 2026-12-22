@@ -264,6 +264,30 @@ check('B6 diagnostics 资源版本与 package.json 不一致 ⇒ 不提交、不
   assert.equal(git(['status', '--porcelain'], fixture.dir), '', 'diagnostics 门禁失败前不得改动 Cargo.lock')
 })
 
+check('B7 diagnostics 清单为 null / 缺失 ⇒ 不提交、不 push（fail closed，错误可读）', () => {
+  const fixture = makeSyncFixture()
+  writeFileSync(join(fixture.dir, 'src-tauri', 'resources', 'diagnostics', 'package.json'), 'null\n')
+  git(['add', '-A'], fixture.dir)
+  git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'fixture: broken diagnostics'], fixture.dir)
+  const localBefore = git(['rev-parse', 'HEAD'], fixture.dir)
+  const result = runSync(fixture)
+  assert.equal(result.status, 1)
+  assert.match(`${result.out}\n${result.err}`, /diagnostics\/package\.json 缺少字符串 version/)
+  assert.equal(git(['rev-parse', 'HEAD'], fixture.dir), localBefore)
+  assert.equal(git(['status', '--porcelain'], fixture.dir), '')
+
+  const missing = makeSyncFixture()
+  rmSync(join(missing.dir, 'src-tauri', 'resources', 'diagnostics', 'package.json'))
+  git(['add', '-A'], missing.dir)
+  git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'fixture: missing diagnostics'], missing.dir)
+  const missingBefore = git(['rev-parse', 'HEAD'], missing.dir)
+  const missingResult = runSync(missing)
+  assert.equal(missingResult.status, 1)
+  assert.match(`${missingResult.out}\n${missingResult.err}`, /缺少 diagnostics 资源清单/)
+  assert.equal(git(['rev-parse', 'HEAD'], missing.dir), missingBefore)
+  assert.equal(git(['status', '--porcelain'], missing.dir), '')
+})
+
 // ── C. 原始树四版本门禁的负向对照 ──────────────────────────────────────────
 check('C1 未同步的树（Cargo.lock 落后）⇒ 门禁 exit 1', () => {
   const dir = tempDir('dsh-manifest-gate-')

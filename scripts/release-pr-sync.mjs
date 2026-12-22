@@ -221,7 +221,9 @@ function assertDiagnosticsVersion() {
     } catch (error) {
       fail(`${label} 不是合法 JSON：${error.message}`)
     }
-    if (typeof parsed.version !== 'string' || parsed.version === '') fail(`${label} 缺少 version`)
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.version !== 'string' || parsed.version === '') {
+      fail(`${label} 缺少字符串 version`)
+    }
     return parsed.version
   }
   const pkgVersion = readVersion(pkgPath, 'package.json')
