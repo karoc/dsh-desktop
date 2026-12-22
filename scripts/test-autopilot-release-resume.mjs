@@ -48,6 +48,7 @@ import { runInNewContext } from 'node:vm'
 // fetchWithRetry 的调用点测试要注入**与生产同一份**配置/重试实现（不复制常量）。
 import { FETCH_RETRY, retryTransport } from './lib/transport-retry.mjs'
 import { DEFAULT_REHEARSE_TIMEOUT_SEC, rehearseInstallArgs, rehearseOuterTimeoutMs, resolveRehearseConfig } from './lib/autopilot-rehearse-config.mjs'
+import { installTimeoutMs, probeTimeoutMs } from './lib/rehearse-timeouts.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(ROOT, 'scripts', 'dsh-release-autopilot.mjs')
@@ -688,6 +689,9 @@ console.log(`test-autopilot-release-resume：仓库 ${ROOT}\n临时目录 ${TMP}
   eq('外层 timeout 覆盖 install+probe 最坏路径（900+900+120）', 1920 * 1000, rehearseOuterTimeoutMs(900))
   eq('外层 timeout 保底 15 分钟（300+300+120 < 900）', 15 * 60 * 1000, rehearseOuterTimeoutMs(300))
   eq('外层 timeout 随配置线性增长（1200+1200+120）', 2520 * 1000, rehearseOuterTimeoutMs(1200))
+  eq('安装段 timeout 与内部公式同源', 1200 * 1000, installTimeoutMs(1200))
+  eq('探针段保底 300s', 300 * 1000, probeTimeoutMs(120))
+  eq('探针段随 timeout 增长', 1200 * 1000, probeTimeoutMs(1200))
 
   const src = readFileSync(SCRIPT, 'utf8')
   check('源码契约：autopilot 使用 resolveRehearseConfig / rehearseInstallArgs',
@@ -695,6 +699,16 @@ console.log(`test-autopilot-release-resume：仓库 ${ROOT}\n临时目录 ${TMP}
   check('源码契约：不再硬编码 --timeout 300', !/"--timeout",\s*'300'/.test(src))
   check('源码契约：外层超时走 rehearseOuterTimeoutMs（覆盖安装+探针）',
     /timeout:\s*rehearseOuterTimeoutMs\(REHEARSE\.timeoutSec\)/.test(src) && !/REHEARSE\.timeoutSec \+ 120/.test(src))
+
+  // dsh-rehearse 的内部超时必须来自同一个纯模块，不能再次内联公式（否则测试的
+  // 1920/2520 数值断言会与真实内部超时脱节；这里直接钉住两个使用点）。
+  const rehearseSrc = readFileSync(join(ROOT, 'scripts', 'dsh-rehearse.mjs'), 'utf8')
+  check('源码契约：dsh-rehearse 安装段走 installTimeoutMs',
+    /installTimeoutMs\(opts\.timeoutSec\)/.test(rehearseSrc))
+  check('源码契约：dsh-rehearse 探针段走 probeTimeoutMs（两处）',
+    (rehearseSrc.match(/probeTimeoutMs\(opts\.timeoutSec\)/g) || []).length === 2)
+  check('源码契约：dsh-rehearse 不再内联安装/探针超时公式',
+    !/opts\.timeoutSec \* 1000/.test(rehearseSrc) && !/Math\.max\(300_000, opts\.timeoutSec \* 1000\)/.test(rehearseSrc))
 }
 
 // 19. 负向对照：非传输错误（404）绝不重试 —— 否则「有重试」会退化成「什么都重试」。

@@ -98,7 +98,8 @@ CI 分层：PR 只跑快层（check + test，~5min，含三套 CI 辅助脚本�
 1. 合并到 main 后，release-please 依据 Conventional Commits 自动：
    版本 bump（Cargo.toml / tauri.conf.json / package.json / src-tauri/resources/diagnostics/package.json）→ CHANGELOG.md → 提 release PR。
 2. **release-please workflow 自动同步版本 PR 的 Cargo.lock**：`.github/workflows/release-please.yml` 在同一 run 内
-   解析 open 的版本 PR 分支 → `scripts/release-pr-sync.mjs` sync `Cargo.lock` → 复跑原始树
+   解析 open 的版本 PR 分支 → `scripts/release-pr-sync.mjs` 校验 diagnostics 资源版本与 `package.json` 一致 →
+   sync `Cargo.lock` → 复跑原始树
    `test-manifest-consistency` 门禁 → commit/push 并用 `git ls-remote` 校验远端；解析/同步/门禁/push 任一步失败
    exit 1。见下「release PR 的门禁」；发布前仍建议按「替代验证」人工 backstop。
 3. 合并 release PR（**只能 admin 合并**，原因见下）→ release-please 自动打 `vX.Y.Z` tag。
@@ -141,7 +142,7 @@ node scripts/audit-preinstalled.mjs
 ```
 
 自动门禁位于 `.github/workflows/release-please.yml`（release-please action 后紧接 `release-pr-sync.mjs` resolve/sync，
-同一 run 内复跑原始树门禁）与构建门禁；bot PR 的 build PR CI 仍不会上报，因此人工 backstop 仍应执行。
+先校验 diagnostics 资源版本，再在同一 run 内复跑原始树门禁）与构建门禁；bot PR 的 build PR CI 仍不会上报，因此人工 backstop 仍应执行。
 四处版本一致 + diagnostics 资源版本一致（`test-support-ui.mjs` 门禁）+ CHANGELOG 有该版本段 + 门禁全绿，才 admin 合并。2026-09-22（v0.11.0）是第一次
 按这个流程走：本地门禁全绿 → admin 合并 → tag/Release 生成 → `workflow_dispatch` 补上三个平台
 安装包。

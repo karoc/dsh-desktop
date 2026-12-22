@@ -21,7 +21,7 @@
 # 现在由 scripts/release-pr-sync.mjs 统一处理：
 #   resolve：action 输出为空时**显式查询 open release PR**（gh pr list）；查询失败 / 多个候选 ⇒ exit 1；
 #            确无 PR 才是显式 SKIP（exit 0）。
-#   sync：检出该 PR 分支 → 同步 Cargo.lock → **同一 run 复跑原始树四版本门禁** → commit/push →
+#   sync：检出该 PR 分支 → 校验 diagnostics 资源版本 → 同步 Cargo.lock → **同一 run 复跑原始树四版本门禁** → commit/push →
 #            git ls-remote 校验远端 head。sync/门禁/push 任一失败 ⇒ exit 1（fail closed）。
 # 普通 PR / main / tag 的 build.yml 不再预同步 Cargo.lock（漂移必须红，不允许被 CI 修绿）。
 name: release-please

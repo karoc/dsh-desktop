@@ -389,7 +389,7 @@ dsh 页面以纯远程页面加载，只授予 loopback 权限
 **数据位置**：默认 `DSH_HOME = <runtime>/dsh-home`（桌面端自包含，不继承系统环境的
 `DSH_HOME`，也不碰浏览器版共用的 `~/.dsh`）——这也是必要设计：壳自有的客户端插件包藏在
 `<runtime>/node_modules/@dsh-desktop/` 里，profile 的模块解析沿目录链向上能找到它。用
-`--home <dir>` 指向 runtime 之外的目录时，manager 会把 `@dsh-desktop/client-*` 镜像到
+`--home <dir>`（manager CLI 选项，桌面壳不会传）指向 runtime 之外的目录时，manager 会把 `@dsh-desktop/client-*` 镜像到
 `<dir>/profiles/node_modules/@dsh-desktop/`（只动该命名空间）；手工启动 dsh（不经 manager）时
 须自行设 `DSH_HOME=<runtime>/dsh-home`，或把插件放进对应 profile 的解析链。
 
@@ -502,8 +502,10 @@ Electron 壳一致。切换后**必须刷新页面**（注入前缀只在页面�
 
 这是官方桌面端出现前的临时壳：dsh 本体永远是官方 npm 包，届时替换壳即可。
 数据说明：官方版本地数据在 `~/.dsh`；桌面端默认把 `DSH_HOME` 独立在运行时目录
-（避免两个客户端互踩）。想无缝沿用官方数据，设 `DSH_HOME=~/.dsh` 并把通知插件
-装进该 profile 即可（见"安全说明"）。
+（避免两个客户端互踩）。壳的 manager 不继承系统环境里的 `DSH_HOME`，因此设
+`DSH_HOME=~/.dsh` 不会让桌面端自动沿用官方数据；如需迁移官方数据，请先备份数据目录，
+再按“安全说明”和“升级/回滚”说明恢复（不要用环境变量把壳的 profile 指到 `~/.dsh`）。
+`--home` 只是 manager 的 CLI 覆盖选项，桌面壳不会传。
 
 ## 开发流程（GitHub Flow）
 
@@ -526,7 +528,8 @@ Windows 安装包由 GitHub Actions（`.github/workflows/build.yml`）在 `windo
 1) 功能合并进 main 后，release-please 依据 Conventional Commits 自动开 release PR
    （版本 bump：Cargo.toml / tauri.conf.json / package.json / resources/diagnostics/package.json + CHANGELOG.md）
 2) `.github/workflows/release-please.yml` 在同一 run 内解析版本 PR 分支 → `scripts/release-pr-sync.mjs`
-   同步派生 `Cargo.lock` → 复跑原始树门禁 → 提交/推送并校验远端（任一步失败 exit 1）。合并前仍建议
+   先校验 diagnostics 资源版本与 `package.json` 一致 → 同步派生 `Cargo.lock` → 复跑原始树门禁 →
+   提交/推送并校验远端（任一步失败 exit 1，diagnostics 不一致时在改动 `Cargo.lock` 前即失败）。合并前仍建议
    在发布分支做人工 backstop（四处版本一致 / diagnostics 资源版本 / CHANGELOG 有该版本段 / npm test / 预装审计），
    再用 `gh pr merge --squash --admin` 合并 —— 该 PR 由 bot 创建，它的 CI run 恒为
    `action_required`（GitHub 不自动跑 bot PR 的 workflow），所以 check/test 永不上报、
