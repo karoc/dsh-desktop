@@ -775,8 +775,9 @@ function auditAliveNonce({ lib, gate, client }) {
   need(/\{\{nonce_js\}const run=\(\)=>/.test(inject), 'nonce 赋值必须在 eval 顶层、早于延迟 DOMContentLoaded 的 run()')
   need(!/const run=\(\)=>\{[\s\S]*nonce_js/.test(inject), '不得把 nonce 赋值塞进 DOMContentLoaded/run 延迟块')
 
-  // 生命周期：Started 轮换；Finished 复用（无 nonce 时补建）；server-url / reload 作废。
-  need(/payload\.event\(\)/.test(lib) && /PageLoadEvent::Started \|\| !gate\.has_nonce\(\)/.test(lib), 'on_page_load 必须按 event 只在 Started（或无 nonce 兜底）轮换')
+  // 生命周期：只在 Started 轮换；Finished 复用；非 dsh 页不装 nonce；server-url / reload 作废。
+  need(/payload\.event\(\)/.test(lib) && /if page_event == tauri::webview::PageLoadEvent::Started \{/.test(lib), 'on_page_load 必须按 event 只在 Started 轮换（不在 Finished 补建/轮换）')
+  need(lib.includes('let is_dsh_page = is_dsh_loopback_page(payload.url());') && lib.includes('if !is_dsh_page {'), '非 dsh 启动页不得安装 nonce（必须 invalidate）')
   need(lib.includes('gate.begin_page_load(nonce)'), '新文档必须调用 begin_page_load 轮换并清 ready')
   need(lib.includes('ALIVE_GATE.lock().unwrap().invalidate()'), '新 server-url / reload 必须 invalidate 旧 nonce 与 ready')
   need(/let ready = ALIVE_GATE\.lock\(\)\.unwrap\(\)\.is_ready\(\);/.test(lib), '导航兜底必须读取同一把锁内的 ready')
@@ -810,7 +811,8 @@ if (aliveFails.length > 0) {
 }
 const aliveMutations = [
   ['删掉 nonce 顶层注入', 'lib', (s) => s.replaceAll('window.__DSH_SHELL_NONCE__=', 'window.__DSH_SHELL_NONCE_REMOVED__=')],
-  ['Started 轮换退化为 Finished', 'lib', (s) => s.replace('page_event == tauri::webview::PageLoadEvent::Started || !gate.has_nonce()', 'page_event == tauri::webview::PageLoadEvent::Finished')],
+  ['Started 轮换退化为 Finished', 'lib', (s) => s.replace('page_event == tauri::webview::PageLoadEvent::Started', 'page_event == tauri::webview::PageLoadEvent::Finished')],
+  ['给非 dsh 页也装 nonce', 'lib', (s) => s.replace('let is_dsh_page = is_dsh_loopback_page(payload.url());', 'let is_dsh_page = true;')],
   ['把 null 当通过', 'gate', (s) => s.replace('AliveBody::Null => AliveVerdict::RejectedNull', 'AliveBody::Null => AliveVerdict::AcceptedCurrent')],
   ['把 mismatch 当通过', 'gate', (s) => s.replace('Some(_) => AliveVerdict::RejectedMismatch', 'Some(_) => AliveVerdict::AcceptedCurrent')],
   ['日志插值 body', 'lib', (s) => s.replace('let line = format!("client-ready (http): {}", decision.verdict.label());', 'let line = format!("client-ready (http): {body}");')],

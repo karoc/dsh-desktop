@@ -95,10 +95,6 @@ impl AliveGate {
         self.rejected_logged = false;
     }
 
-    pub(crate) fn has_nonce(&self) -> bool {
-        self.nonce.is_some()
-    }
-
     pub(crate) fn current_nonce(&self) -> Option<&str> {
         self.nonce.as_deref()
     }
@@ -227,7 +223,7 @@ mod tests {
         page.handle_alive(AliveBody::Nonce("n1".into()));
         page.invalidate();
         assert!(!page.is_ready());
-        assert!(!page.has_nonce());
+        assert_eq!(page.current_nonce(), None);
         assert_eq!(page.handle_alive(AliveBody::Legacy).verdict, AliveVerdict::RejectedNoCurrentNonce);
         assert_eq!(page.handle_alive(AliveBody::Nonce("n1".into())).verdict, AliveVerdict::RejectedNoCurrentNonce);
         assert!(!page.is_ready());

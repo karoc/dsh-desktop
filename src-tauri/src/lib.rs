@@ -4506,6 +4506,14 @@ fn is_shell_local_url(u: &tauri::Url) -> bool {
             .unwrap_or(false)
 }
 
+/// dsh 页面只可能是本机回环 http 页。launcher / about:blank 等非 dsh 文档
+/// 不安装 nonce（并清掉旧 nonce），避免旧 bundle 的缺失字段兼容请求在启动页
+/// 阶段误置 ready；新插件只在 dsh 页运行，fail-closed 不受影响。
+fn is_dsh_loopback_page(u: &tauri::Url) -> bool {
+    u.scheme() == "http"
+        && matches!(u.host_str(), Some("127.0.0.1") | Some("localhost") | Some("::1"))
+}
+
 // ── dsh web 鉴权 cookie 清理（2026-09-20「cookie-431」修复）──────────────────
 // 背景：dsh web 的鉴权 cookie 名绑定 authority（`dsh-auth-<base64url(sha256(
 // host:port))>`），而壳用 `dsh web --port 0`（每轮随机端口）→ 每一轮"完成的
@@ -6554,14 +6562,17 @@ pub fn run() {
                 // Tauri/WebView2 对同一文档发 Started 与 Finished 两次 on_page_load。
                 // 每个文档只在 Started 轮换一次 nonce 并清 ready；Finished 复用同一个
                 // nonce 重新注入（覆盖 Started 注入时机不稳），绝不在 Finished 再轮换，
-                // 否则插件可能带着 Started 的 N1 发过 /alive，随后被 N2 判 mismatch。
-                // 若某平台只送达 Finished，则在没有 nonce 时补建一个。
+                // 也不在 Finished 补建：wry 各后端都会发 Started；若在新 server-url
+                // invalidate 之后给旧文档的 Finished 补 nonce，旧页会重新拿到能力
+                // 并误置 ready。非 dsh 页（launcher/about:blank）只 invalidate，不装 nonce。
                 let page_event = payload.event();
                 let loaded = payload.url().to_string();
+                let is_shell_page = is_shell_local_url(payload.url());
+                let is_dsh_page = is_dsh_loopback_page(payload.url());
                 *LAST_MAIN_LOADED.lock().unwrap() = Some(loaded.clone());
                 // 本地启动页加载完成 = 权威的 LAUNCHER_URL（setup 时可能拿到
                 // about:blank，见那里的注释）。故障后回退导航依赖它。
-                if is_shell_local_url(payload.url()) {
+                if is_shell_page {
                     *LAUNCHER_URL.lock().unwrap() = Some(loaded.clone());
                 }
                 let data = webview
@@ -6571,15 +6582,20 @@ pub fn run() {
                     .unwrap_or_else(|_| std::path::PathBuf::from("."));
                 let nonce_error = {
                     let mut gate = ALIVE_GATE.lock().unwrap();
-                    if page_event == tauri::webview::PageLoadEvent::Started || !gate.has_nonce() {
-                        match new_window_nonce() {
-                            Ok(nonce) => {
-                                gate.begin_page_load(nonce);
-                                None
-                            }
-                            Err(err) => {
-                                gate.invalidate();
-                                Some(err)
+                    if page_event == tauri::webview::PageLoadEvent::Started {
+                        if !is_dsh_page {
+                            gate.invalidate();
+                            None
+                        } else {
+                            match new_window_nonce() {
+                                Ok(nonce) => {
+                                    gate.begin_page_load(nonce);
+                                    None
+                                }
+                                Err(err) => {
+                                    gate.invalidate();
+                                    Some(err)
+                                }
                             }
                         }
                     } else {

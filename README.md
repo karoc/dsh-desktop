@@ -415,9 +415,10 @@ userinfo（`https://user:pass@host` 的钓鱼形态）、反斜杠与超长串�
 就是这条兜底失控（排查方法在维护者内部技能里，不随仓库分发）。
 
 **导航兜底有终点，不再无限重载（源码审计 F1 修复）**：页面"真正可用"仍以客户端插件回连
-`/alive` 为准。壳在主窗口每个文档 `Started` 时生成一次性随机 nonce 并立即注入
+`/alive` 为准。壳在主窗口每个 dsh 回环文档 `Started` 时生成一次性随机 nonce 并立即注入
 `window.__DSH_SHELL_NONCE__`（`Finished` 复用同一 nonce 重新注入）；只有带本页 nonce 的
-`/alive` 才置 ready。旧 bundle 请求体**无 `nonce` 字段**按兼容放行（记 `nonce=legacy`）；
+`/alive` 才置 ready；launcher 等非 dsh 页不装 nonce。旧 bundle 请求体**无 `nonce` 字段**
+按兼容放行（记 `nonce=legacy`；该兼容不区分来源，升级后旧 bundle 尚未替换时仍是已知窗口）；
 显式 `nonce: null`、不匹配、非法/非字符串一律忽略并返回 409（不置 ready、不清升级标记；
 每页拒绝日志最多一次且只记分类标签，nonce 与请求 body 永不落日志）。外部浏览器即使加载同一
 dsh 页面也拿不到壳注入的 nonce，无法误把页面标成就绪。若该信号始终缺失（插件被地板守卫隔离、
