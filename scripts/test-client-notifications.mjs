@@ -21,10 +21,17 @@ const clientJs = readFileSync(join(root, '..', 'plugins', 'dsh-client-notificati
 let calls = [] // collected /notify POSTs (url + parsed body)
 let allPosts = [] // every fetch (incl. the /alive canary)
 let focus = false
+let aliveResponder = null // optional (body) => boolean for /alive status simulation
 globalThis.__DSH_BRIDGE_PORT__ = '39999'
 let pendingOpenSid = null // what GET /pending-open should answer
 globalThis.fetch = (url, opts = {}) => {
   allPosts.push([String(url), opts])
+  if (String(url).includes('/alive') && aliveResponder) {
+    let body = {}
+    try { body = JSON.parse(opts.body || '{}') } catch { body = {} }
+    const ok = !!aliveResponder(body)
+    return Promise.resolve({ ok, status: ok ? 200 : 409, json: async () => ({}) })
+  }
   if (String(url).includes('/notify')) {
     calls.push([String(url), JSON.parse(opts.body || '{}')])
   }
@@ -152,6 +159,12 @@ assert.ok(
   allPosts.some((e) => e[0].includes('/alive')),
   'apply() must ping the /alive canary once',
 )
+{
+  const alivePost = allPosts.find((e) => String(e[0]).includes('/alive'))
+  const aliveBody = JSON.parse(alivePost[1].body)
+  assert.ok(Object.prototype.hasOwnProperty.call(aliveBody, 'nonce'), 'new bundle /alive must include the nonce key')
+  assert.equal(aliveBody.nonce, null, 'no shell nonce yet ⇒ explicit null (never undefined/omitted)')
+}
 
 // ── scenario 2: session appears, then pendingInteraction -> "needs you" ─────
 // One fresh session per interaction kind (a session already notified keeps
@@ -741,5 +754,68 @@ assert.ok(appJs.includes('exit.autoRestart'), 'D1: launcher must read exit.autoR
 assert.ok(appJs.includes('仅恢复服务，不代表问题已修复'), 'D1: banner must NOT promise a fix')
 assert.ok(appJs.includes('已停止自动重启'), 'D1: banner must state when auto-restart stopped')
 
-console.log('PASS — notification plugin behavioral test (23 notification + 9 aggregate + 1 open-path + 3 P1-4 boot-safety + 3 P1-2/P1-3/P2-4 regression + 1 D1 banner-contract scenarios)')
+// ── scenario 41: /alive nonce handshake ─────────────────────────────────────
+// New shell returns 409 for null/mismatch; the plugin must re-read the injected
+// nonce on each retry, stop once accepted, and never emit an omitted nonce key.
+{
+  globalThis.__DSH_NOTIFY_ALIVE_RETRY_MS__ = [10, 20]
+  delete globalThis.__DSH_SHELL_NONCE__
+  aliveResponder = (body) => body.nonce === 'good-nonce'
+  state = { ids: [], byId: {}, current: undefined, phase: 'ready', subagentsByParent: {}, jobsBySession: {}, currentAddress: undefined }
+  statusMap = new Map()
+  calls = []
+  allPosts = []
+  // eslint-disable-next-line no-eval
+  eval(clientJs)
+  const disposeAlive = windowStub.__handoff.factory().apply(ctx)
+  await new Promise((r) => setTimeout(r, 3))
+  assert.ok(allPosts.some((e) => String(e[0]).includes('/alive')), '41: first attempt fires immediately')
+  globalThis.__DSH_SHELL_NONCE__ = 'good-nonce' // shell injects after module eval
+  await new Promise((r) => setTimeout(r, 70))
+  const aliveBodies = allPosts
+    .filter((e) => String(e[0]).includes('/alive'))
+    .map((e) => JSON.parse(e[1].body))
+  assert.equal(aliveBodies.length, 2, '41: rejected first attempt retries once with the injected nonce, then stops')
+  assert.equal(aliveBodies[0].nonce, null, '41: first retry payload explicitly carried null')
+  assert.equal(aliveBodies[1].nonce, 'good-nonce', '41: retry re-reads the injected nonce')
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(allPosts.filter((e) => String(e[0]).includes('/alive')).length, 2, '41: no retry after accepted handshake')
+  disposeAlive()
+
+  // External browser / failed injection: no nonce ever appears ⇒ exactly 3 attempts (0/10/30ms), all null.
+  delete globalThis.__DSH_SHELL_NONCE__
+  aliveResponder = () => false
+  state = { ids: [], byId: {}, current: undefined, phase: 'ready', subagentsByParent: {}, jobsBySession: {}, currentAddress: undefined }
+  statusMap = new Map()
+  calls = []
+  allPosts = []
+  // eslint-disable-next-line no-eval
+  eval(clientJs)
+  const disposeNoNonce = windowStub.__handoff.factory().apply(ctx)
+  await new Promise((r) => setTimeout(r, 80))
+  const nullBodies = allPosts
+    .filter((e) => String(e[0]).includes('/alive'))
+    .map((e) => JSON.parse(e[1].body))
+  assert.equal(nullBodies.length, 3, '41: no injected nonce ⇒ bounded to 3 attempts')
+  assert.ok(nullBodies.every((b) => b.nonce === null), '41: every unauthenticated attempt carries explicit null')
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(allPosts.filter((e) => String(e[0]).includes('/alive')).length, 3, '41: retries stop after 4s budget (shortened here)')
+  disposeNoNonce()
+
+  // Dispose must cancel a pending retry timer (remount/dispose must not leak posts).
+  allPosts = []
+  calls = []
+  // eslint-disable-next-line no-eval
+  eval(clientJs)
+  const disposePending = windowStub.__handoff.factory().apply(ctx)
+  await new Promise((r) => setTimeout(r, 2))
+  disposePending()
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(allPosts.filter((e) => String(e[0]).includes('/alive')).length, 1, '41: dispose cancels pending /alive retries')
+  aliveResponder = null
+  delete globalThis.__DSH_NOTIFY_ALIVE_RETRY_MS__
+  delete globalThis.__DSH_SHELL_NONCE__
+}
+
+console.log('PASS — notification plugin behavioral test (23 notification + 9 aggregate + 1 open-path + 3 P1-4 boot-safety + 3 P1-2/P1-3/P2-4 regression + 1 D1 banner-contract + 1 /alive nonce handshake scenario)')
 process.exit(0)

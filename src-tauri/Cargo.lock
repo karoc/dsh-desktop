@@ -827,6 +827,7 @@ dependencies = [
 name = "dsh-desktop"
 version = "0.35.6"
 dependencies = [
+ "getrandom 0.3.4",
  "notify-rust",
  "serde",
  "serde_json",

@@ -735,5 +735,93 @@ if (/function pluginFailureText\(\) \{\s*const t = \(document\.body/.test(chrome
   throw new Error('旧的整页 pluginFailureText 实现仍在源码里')
 }
 
+// ── 14. /alive 窗口 nonce 接线（源码契约 + 变异对照）────────────────────────
+// 判定状态机本身由 src-tauri/src/alive_gate.rs 的单测覆盖；这里钉住真实接线：
+// nonce 顶层立即注入、Started 才轮换、拒绝不写 ready/不落 body、插件两处 /alive
+// 都带显式 nonce 字段并有限重试。每个变异都必须让审计变红。
+const aliveGateRs = readFileSync(join(root, 'src-tauri', 'src', 'alive_gate.rs'), 'utf8')
+const clientPluginJs = readFileSync(join(root, 'plugins', 'dsh-client-notifications', 'client.js'), 'utf8')
+function auditAliveNonce({ lib, gate, client }) {
+  const fails = []
+  const need = (ok, msg) => { if (!ok) fails.push(msg) }
+
+  need(/^mod alive_gate;$/m.test(lib), 'lib.rs 必须声明 mod alive_gate')
+  need(!/tauri::|serde_json|getrandom/.test(gate), 'alive_gate.rs 必须保持零依赖 std（不引 tauri/serde_json/getrandom）')
+  need(!/AtomicBool/.test(lib) || !/static CLIENT_READY/.test(lib), '不能再保留独立的 CLIENT_READY AtomicBool（ready 与 nonce 必须同锁）')
+  need(/static ALIVE_GATE: Mutex<AliveGate> = Mutex::new\(AliveGate::new\(\)\);/.test(lib), 'lib.rs 必须有 ALIVE_GATE 单锁状态')
+  need(/getrandom::fill/.test(lib), 'lib.rs 必须用 getrandom 生成 nonce')
+  need(!/CLIENT_READY/.test(lib), 'lib.rs 不应再有旧 CLIENT_READY 读写')
+
+  // 拒绝/接受都只记录分类标签，绝不能把 body 或 nonce 写进日志。
+  need(!/client-ready \(http\): \{body\}/.test(lib), 'client-ready 日志不能插值 body（会泄露 nonce）')
+  const aliveArmStart = lib.indexOf('("POST", "/alive") =>')
+  const aliveArmEnd = lib.indexOf('("POST", "/log") =>', aliveArmStart)
+  const aliveArm = aliveArmStart >= 0 && aliveArmEnd > aliveArmStart ? lib.slice(aliveArmStart, aliveArmEnd) : ''
+  need(aliveArm.includes('parse_alive_body(&body)'), '/alive 必须解析 body 并走 AliveBody 分类')
+  need(aliveArm.includes('gate.handle_alive('), '/alive 必须调用 ALIVE_GATE.handle_alive')
+  need(aliveArm.includes('decision.verdict.label()'), '/alive 日志必须只用静态分类标签')
+  need(!/\{body\}/.test(aliveArm) && !/log_line\([^\n]*body/.test(aliveArm), '/alive 分支不得把 body 写入日志')
+  need(aliveArm.includes('("409 Conflict", String::new())'), '被拒 /alive 必须返回非 2xx 供新插件重试（旧插件不解析响应）')
+  need(aliveArm.includes('clear_upgrade_marker(app)'), '/alive 接受路径仍须清升级标记')
+  const rejectedIdx = aliveArm.indexOf('} else {')
+  const clearIdx = aliveArm.indexOf('clear_upgrade_marker(app)')
+  need(clearIdx > 0 && rejectedIdx > clearIdx, 'clear_upgrade_marker 只能在接受分支执行')
+
+  // 注入：nonce 赋值必须在 eval 顶层（在 DOMContentLoaded 延后块/const run 之前）。
+  const injectStart = lib.indexOf('fn inject_shell_chrome(')
+  const injectEnd = lib.indexOf('fn b64(', injectStart)
+  const inject = injectStart >= 0 && injectEnd > injectStart ? lib.slice(injectStart, injectEnd) : ''
+  need(inject.includes('window.__DSH_SHELL_NONCE__'), 'inject_shell_chrome 必须注入 window.__DSH_SHELL_NONCE__')
+  need(/\{\{nonce_js\}const run=\(\)=>/.test(inject), 'nonce 赋值必须在 eval 顶层、早于延迟 DOMContentLoaded 的 run()')
+  need(!/const run=\(\)=>\{[\s\S]*nonce_js/.test(inject), '不得把 nonce 赋值塞进 DOMContentLoaded/run 延迟块')
+
+  // 生命周期：Started 轮换；Finished 复用（无 nonce 时补建）；server-url / reload 作废。
+  need(/payload\.event\(\)/.test(lib) && /PageLoadEvent::Started \|\| !gate\.has_nonce\(\)/.test(lib), 'on_page_load 必须按 event 只在 Started（或无 nonce 兜底）轮换')
+  need(lib.includes('gate.begin_page_load(nonce)'), '新文档必须调用 begin_page_load 轮换并清 ready')
+  need(lib.includes('ALIVE_GATE.lock().unwrap().invalidate()'), '新 server-url / reload 必须 invalidate 旧 nonce 与 ready')
+  need(/let ready = ALIVE_GATE\.lock\(\)\.unwrap\(\)\.is_ready\(\);/.test(lib), '导航兜底必须读取同一把锁内的 ready')
+
+  // 纯模块：null/mismatch/malformed/无当前页必须被拒绝；只允许 missing-field 走 legacy。
+  need(gate.includes('AliveBody::Null => AliveVerdict::RejectedNull'), 'alive_gate 必须拒绝 null（fail-closed）')
+  need(gate.includes('Some(expected) if got == expected => AliveVerdict::AcceptedCurrent'), 'alive_gate 必须只接受匹配的当前 nonce')
+  need(gate.includes('Some(_) => AliveVerdict::RejectedMismatch'), 'alive_gate 必须拒绝不匹配 nonce')
+  need(gate.includes('AliveVerdict::RejectedNoCurrentNonce'), 'alive_gate 必须处理无当前页/无当前 nonce')
+  need(gate.includes('AliveBody::Legacy'), 'alive_gate 必须保留旧 bundle 缺失字段兼容')
+  for (const name of ['null_nonce_is_rejected_and_never_sets_ready', 'mismatch_is_rejected_and_never_sets_ready', 'missing_field_is_legacy_only_when_a_page_is_loaded', 'new_page_rotates_nonce_and_clears_ready', 'invalidate_clears_nonce_and_ready']) {
+    need(gate.includes(`fn ${name}`), `alive_gate.rs 缺少负向/生命周期测试：${name}`)
+  }
+
+  // 插件：统一发送器 + 显式 nonce 字段 + 重读/重试/停止/清理。
+  need(!client.includes("post('/alive'"), '插件不能再绕过统一发送器直接 post /alive')
+  need(client.includes('nonce: shellNonce()'), '插件 /alive payload 必须显式携带 nonce 字段（null 也要保留 key）')
+  need(client.includes('function shellNonce()'), '插件必须每轮读取 shell nonce')
+  need(client.includes('reportAliveShape(msg)'), 'reportShape 必须走同一 /alive 发送器')
+  need(client.includes('startAlivePing()'), '插件 apply 必须启动 /alive 握手')
+  need(client.includes('[1500, 2500]'), '默认重试节奏应为 0/1.5s/4s（累积 1500+2500ms）')
+  need(client.includes('if (res && res.ok)'), '插件必须按 2xx 停止重试，409 时继续')
+  need(client.includes('if (aliveTimer) { clearTimeout(aliveTimer)'), 'dispose 必须清理 /alive 重试定时器')
+  return fails
+}
+
+const aliveFiles = { lib: libRs, gate: aliveGateRs, client: clientPluginJs }
+const aliveFails = auditAliveNonce(aliveFiles)
+if (aliveFails.length > 0) {
+  throw new Error('/alive nonce 接线审计失败：\n  - ' + aliveFails.join('\n  - '))
+}
+const aliveMutations = [
+  ['删掉 nonce 顶层注入', 'lib', (s) => s.replaceAll('window.__DSH_SHELL_NONCE__=', 'window.__DSH_SHELL_NONCE_REMOVED__=')],
+  ['Started 轮换退化为 Finished', 'lib', (s) => s.replace('page_event == tauri::webview::PageLoadEvent::Started || !gate.has_nonce()', 'page_event == tauri::webview::PageLoadEvent::Finished')],
+  ['把 null 当通过', 'gate', (s) => s.replace('AliveBody::Null => AliveVerdict::RejectedNull', 'AliveBody::Null => AliveVerdict::AcceptedCurrent')],
+  ['把 mismatch 当通过', 'gate', (s) => s.replace('Some(_) => AliveVerdict::RejectedMismatch', 'Some(_) => AliveVerdict::AcceptedCurrent')],
+  ['日志插值 body', 'lib', (s) => s.replace('let line = format!("client-ready (http): {}", decision.verdict.label());', 'let line = format!("client-ready (http): {body}");')],
+  ['插件 payload 删掉显式 nonce', 'client', (s) => s.replace('const payload = { loaded: true, nonce: shellNonce() }', 'const payload = { loaded: true }')],
+  ['reportShape 绕过统一发送器', 'client', (s) => s.replace('reportAliveShape(msg)', "post('/alive', { loaded: true, shape: msg })")],
+]
+for (const [label, file, mutate] of aliveMutations) {
+  const mutated = { ...aliveFiles, [file]: mutate(aliveFiles[file]) }
+  assert.notEqual(mutated[file], aliveFiles[file], `alive mutation 必须真的改动源码：${label}`)
+  assert.ok(auditAliveNonce(mutated).length > 0, `alive mutation 注入缺陷后审计仍然全绿：${label}`)
+}
+
 console.log('PASS — shell chrome contract (menus, actions, bridge, IPC)')
 process.exit(0)

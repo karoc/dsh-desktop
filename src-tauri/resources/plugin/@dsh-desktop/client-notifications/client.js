@@ -39,6 +39,18 @@ window.__ModuleLoader__.load({
     const END_TITLE = 'dsh 任务已结束'
     // Manager replaces the literal token with the live bridge port.
     const BRIDGE_PORT = globalThis.__DSH_BRIDGE_PORT__ || '__DSH_BRIDGE_PORT__'
+    // /alive handshake retries: attempt 0 at module load, then retries at
+    // +1.5s and +2.5s (cumulative 4s). New shell rejects missing/null/mismatched
+    // nonce with 409; old shell returns 200 and the first attempt is enough.
+    // Tests may shorten the delays with the same escape-hatch pattern as
+    // __DSH_NOTIFY_READY_TIMEOUT_MS__.
+    const ALIVE_RETRY_DELAYS_MS = (() => {
+      const override = globalThis.__DSH_NOTIFY_ALIVE_RETRY_MS__
+      if (Array.isArray(override) && override.length === 2 && override.every((n) => Number.isFinite(n) && n >= 0)) {
+        return override
+      }
+      return [1500, 2500]
+    })()
 
     // ── service resolution WITHOUT required inject (P1-4) ────────────────────
     // cordis 4.1's `Inject` type is `string[] | { [name]: interceptConfig }` —
@@ -90,6 +102,74 @@ window.__ModuleLoader__.load({
         headers: { 'Content-Type': 'application/json', 'X-DSH-Shell': '1' },
         body: JSON.stringify(payload || {}),
       }).catch(() => {})
+    }
+
+    // Automatic state for the /alive handshake; initialized before apply().
+    let aliveTimer = null
+    let aliveInFlight = false
+    let pendingAliveShape = null
+
+    function shellNonce() {
+      try {
+        const value = globalThis.__DSH_SHELL_NONCE__
+        return typeof value === 'string' && value.length > 0 ? value : null
+      } catch { return null }
+    }
+
+    // Every /alive producer (main canary + reportShape) must go through this
+    // single sender so the `nonce` key is always present: explicit null when
+    // not injected (JSON.stringify would drop an undefined key, which the shell
+    // would misread as a legacy old-bundle request).
+    function postAlive(extra) {
+      if (!BRIDGE_PORT || String(BRIDGE_PORT).startsWith('__DSH')) {
+        return Promise.resolve({ ok: false, noBridge: true, status: 0 })
+      }
+      const payload = { loaded: true, nonce: shellNonce() }
+      if (extra && extra.shape !== undefined) payload.shape = extra.shape
+      return fetch(`http://127.0.0.1:${BRIDGE_PORT}/alive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-DSH-Shell': '1' },
+        body: JSON.stringify(payload),
+      }).then((r) => ({ ok: !!(r && r.ok), status: r && r.status })).catch(() => ({ ok: false, status: 0 }))
+    }
+
+    function sendAliveAttempt(attemptIndex) {
+      if (disposed) return
+      const shape = pendingAliveShape
+      const extra = shape !== null ? { shape } : null
+      aliveInFlight = true
+      postAlive(extra).then((res) => {
+        aliveInFlight = false
+        if (disposed) return
+        if (res && res.noBridge) return
+        if (res && res.ok) {
+          if (shape !== null && pendingAliveShape === shape) pendingAliveShape = null
+          // A shape report that arrived while the request was in flight still
+          // needs delivery; start a fresh handshake for it.
+          if (pendingAliveShape !== null) sendAliveAttempt(0)
+          return
+        }
+        if (attemptIndex < ALIVE_RETRY_DELAYS_MS.length) {
+          aliveTimer = setTimeout(() => {
+            aliveTimer = null
+            sendAliveAttempt(attemptIndex + 1)
+          }, ALIVE_RETRY_DELAYS_MS[attemptIndex])
+          if (aliveTimer && typeof aliveTimer.unref === 'function') aliveTimer.unref()
+        }
+      })
+    }
+
+    function startAlivePing() {
+      if (disposed) return
+      if (!BRIDGE_PORT || String(BRIDGE_PORT).startsWith('__DSH')) return
+      if (!aliveInFlight && aliveTimer === null) sendAliveAttempt(0)
+    }
+
+    function reportAliveShape(msg) {
+      pendingAliveShape = msg
+      if (disposed) return
+      if (!BRIDGE_PORT || String(BRIDGE_PORT).startsWith('__DSH')) return
+      if (!aliveInFlight && aliveTimer === null) sendAliveAttempt(0)
     }
 
     // Decision trail: every judgment the plugin makes is posted to the shell's
@@ -291,7 +371,7 @@ window.__ModuleLoader__.load({
         // { items } too so a future shape change can never silently kill us.
         // Worst case we surface diagnosis via the /alive canary instead of
         // going quiet.
-        const reportShape = (msg) => { try { post('/alive', { loaded: true, shape: msg }) } catch { /* ignore */ } }
+        const reportShape = (msg) => { try { reportAliveShape(msg) } catch { /* ignore */ } }
         let shapeReported = false
         const shapeOf = (snap) => {
           if (snap && Array.isArray(snap.ids) && snap.byId && typeof snap.byId === 'object') {
@@ -564,8 +644,10 @@ window.__ModuleLoader__.load({
         wireList()
         wireStatus()
         // Diagnostic canary: tells the shell this module loaded and the bridge
-        // is reachable (no toast, no tauri dependency).
-        post('/alive', { loaded: true })
+        // is reachable (no toast, no tauri dependency). The nonce is read on
+        // every attempt (never captured once): the shell may inject it after
+        // module evaluation, and retries must pick it up.
+        startAlivePing()
         // The shell only pushes focus on Focused events, which do NOT fire for
         // a window that was already focused when the page loaded (e.g. after a
         // reload). Pull the initial value once so the first suppression
@@ -593,6 +675,7 @@ window.__ModuleLoader__.load({
         const stopPolling = pollPendingOpen(ctx)
         return () => {
           disposed = true
+          if (aliveTimer) { clearTimeout(aliveTimer); aliveTimer = null }
           if (unsubscribe) unsubscribe()
           if (unsubscribeStatus) unsubscribeStatus()
           if (listTimer) clearTimeout(listTimer)
