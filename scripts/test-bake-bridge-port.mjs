@@ -9,6 +9,7 @@
 // 负向对照（本套件自证可失败，改坏任意一处即红）：
 //   ① 把 checkScriptSyntax 换成"永不失败"（或删掉 manager 里的调用）→ 第 4 条与接线断言必红；
 //   ② 把 bakeBridgePortSource 改回"替换全部出现"（连不带引号的读取路径一起换）→ 第 1 条必红。
+//   ③ 让 bakeBridgePortSource 只替换占位符、不处理已烘焙的旧端口 → 换端口用例必红。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { bakeBridgePortSource, checkScriptSyntax, normalizeBakedBridgePort, PORT_PLACEHOLDER } from './bake-port.mjs'
@@ -85,6 +86,23 @@ check('归一化不会掩盖其他改动', () => {
   const baked = bakeBridgePortSource(REAL_SAMPLE, 57360).source
   const changed = baked.replace("id: 'demo'", "id: 'changed'")
   assert.notEqual(normalizeBakedBridgePort(changed), normalizeBakedBridgePort(REAL_SAMPLE))
+})
+
+check('换端口：已烘焙的旧端口可以重烘为新端口，读取路径原样保留', () => {
+  const baked = bakeBridgePortSource(REAL_SAMPLE, 57360).source
+  const { source, changed } = bakeBridgePortSource(baked, 61001)
+  assert.equal(changed, true, '旧端口→新端口必须 changed=true（manager 才会写盘）')
+  assert.ok(source.includes("globalThis.__DSH_BRIDGE_PORT__ || '61001'"), 'fallback 应写入新端口')
+  assert.ok(!source.includes("'57360'"), '旧端口应被替换')
+  assert.ok(source.includes('globalThis.__DSH_BRIDGE_PORT__'), 'globalThis 读取路径必须保留')
+  assert.equal(checkScriptSyntax(source).ok, true, '重烘后的脚本仍必须通过写前校验')
+})
+
+check('换端口幂等：已烘焙端口与本轮端口相同则不触发写盘', () => {
+  const baked = bakeBridgePortSource(REAL_SAMPLE, 57360).source
+  const again = bakeBridgePortSource(baked, 57360)
+  assert.equal(again.changed, false)
+  assert.equal(again.source, baked)
 })
 
 check('接线断言：manager 在写盘前真的调用了校验，且失败时保留原文件', () => {

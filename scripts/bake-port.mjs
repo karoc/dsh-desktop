@@ -11,17 +11,24 @@ export const PORT_PLACEHOLDER = "'__DSH_BRIDGE_PORT__'"
 /**
  * 生成"烘焙后的源码"（纯函数，不碰磁盘）。
  *
- * **只替换带引号的字面量** `'__DSH_BRIDGE_PORT__'`：不带引号的
+ * 端口跨重启会变化，而已经烘焙过的文件里占位符已被替换成上一轮端口；因此先把任意
+ * 已烘焙的 fallback `globalThis.__DSH_BRIDGE_PORT__ || '<旧端口>'` 归一化回占位符，
+ * 再把**带引号的字面量** `'__DSH_BRIDGE_PORT__'` 替换成本轮端口。只替换带引号的
+ * 字面量（或由 normalizeBakedBridgePort 产出占位符后再替换）：不带引号的
  * `globalThis.__DSH_BRIDGE_PORT__` 是读取路径，必须原样保留 —— 早先的替换把它改成
  * `globalThis.12345`，那是 SyntaxError，`<script src>` 整个文件失效、插件全灭
  * （与 0.18.0 顶栏事故同族：整段静默死亡）。
+ *
+ * 端口未变且 fallback 已是规范形态时返回原文、`changed=false`（不触发写盘）；
+ * 没有任何占位符/fallback 的夹具也返回原文、`changed=false`。
  *
  * @param {string} raw 原始 client.js 内容
  * @param {string|number} port 桥端口
  * @returns {{source: string, changed: boolean}}
  */
 export function bakeBridgePortSource(raw, port) {
-  const next = raw.split(PORT_PLACEHOLDER).join(`'${port}'`)
+  const normalized = normalizeBakedBridgePort(raw)
+  const next = normalized.split(PORT_PLACEHOLDER).join(`'${port}'`)
   return { source: next, changed: next !== raw }
 }
 

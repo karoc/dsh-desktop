@@ -8,7 +8,7 @@
 // stays alive) so no real install / network is involved. DSH_DESKTOP_NO_UPDATE=1
 // keeps the registry check off.
 import { spawn } from 'node:child_process'
-import { cpSync, mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { cpSync, lstatSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -459,6 +459,41 @@ for (const fn of ['preinstalledTopLevelEntries', 'applyPluginFloorGuard', 'ensur
 backupChild.kill('SIGTERM')
 await new Promise((resolvePromise) => backupChild.on('exit', resolvePromise))
 
+// ── shared fixtures for profile-shadow scenarios ───────────────────────────
+const makeDirLink = (target, linkPath) => {
+  mkdirSync(dirname(linkPath), { recursive: true })
+  symlinkSync(target, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+  assert.equal(lstatSync(linkPath).isSymbolicLink(), true, 'fixture link must be a symlink/junction: ' + linkPath)
+}
+const writeFakePluginDir = (dir, pkgName) => {
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: pkgName, version: '0.0.0-fixture' }, null, 2))
+  writeFileSync(join(dir, 'client.js'), "const BRIDGE_PORT = globalThis.__DSH_BRIDGE_PORT__ || '__DSH_BRIDGE_PORT__'\n")
+}
+const normPath = (p) => (process.platform === 'win32' ? p.toLowerCase() : p)
+const bakedPortOf = (clientJsPath) => {
+  const m = /globalThis\.__DSH_BRIDGE_PORT__ \|\| '([^']*)'/.exec(readFileSync(clientJsPath, 'utf8'))
+  return m ? m[1] : null
+}
+const logBakEntries = (scopeDir) =>
+  readdirSync(scopeDir).filter((entry) => entry.includes('.bak-stale-')).sort()
+const waitForProcessExit = (proc) => new Promise((resolvePromise) => {
+  if (proc.exitCode !== null || proc.signalCode !== null) { resolvePromise(proc.exitCode); return }
+  proc.once('exit', (code) => resolvePromise(code))
+})
+const prepareFakeRuntime = (runtimeDir, urlPort) => {
+  const dsh = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
+  mkdirSync(join(dsh, 'lib'), { recursive: true })
+  writeFileSync(join(dsh, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.9-test' }))
+  writeFileSync(join(dsh, 'lib', 'bin.js'), [
+    "process.stdout.write(JSON.stringify({ t: 'url', url: 'http://127.0.0.1:" + urlPort + "' }) + '\\n')",
+    'setInterval(() => {}, 1000)',
+    '',
+  ].join('\n'))
+  mkdirSync(join(runtimeDir, 'node_modules', 'pnpm', 'bin'), { recursive: true })
+  writeFileSync(join(runtimeDir, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'), '// pnpm stub\n')
+}
+
 // ── scenario 11: --home 指向 runtime 之外时镜像客户端插件到外部 home 共享解析层 ──
 // 默认 home 位于 runtime 之下，ESM 祖先链能到 runtime/node_modules；外部 home 的
 // 解析链不经过 runtime，若不镜像，patch 注入的 @dsh-desktop/client-notifications 与
@@ -474,12 +509,25 @@ setInterval(() => {}, 1000)
 `)
 mkdirSync(join(extRuntime, 'node_modules', 'pnpm', 'bin'), { recursive: true })
 writeFileSync(join(extRuntime, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'), '// pnpm stub\n')
+// Pre-seed the two shadow shapes the manager must quarantine: (a) a stale
+// profile-local link in profiles/web/node_modules that wins resolution, and
+// (b) a link occupying the external-home mirror slot itself. Neither target
+// may be written through.
+const extFakeResources = join(work, 'ext-fake-app-resources')
+writeFakePluginDir(join(extFakeResources, 'client-notifications'), '@dsh-desktop/client-notifications')
+const extPlaceholderBefore = readFileSync(join(extFakeResources, 'client-notifications', 'client.js'), 'utf8')
+const extWebScope = join(extHome, 'profiles', 'web', 'node_modules', '@dsh-desktop')
+const extMirrorScope = join(extHome, 'profiles', 'node_modules', '@dsh-desktop')
+// Web profile scope itself is a stale link; the mirror slot has a stale link entry.
+makeDirLink(extFakeResources, extWebScope)
+makeDirLink(join(extFakeResources, 'client-notifications'), join(extMirrorScope, 'client-notifications'))
 const extChild = spawn(process.execPath, [
   manager,
   '--runtime-dir', extRuntime,
   '--resource-dir', resources,
   '--patch', join(work, 'patch.yml'),
   '--home', extHome,
+  '--bridge-port', '61003',
   '--cwd', work,
 ], {
   stdio: ['pipe', 'pipe', 'pipe'],
@@ -489,9 +537,16 @@ const extChild = spawn(process.execPath, [
 const extLog = join(extRuntime, 'manager.log')
 const extLogText = () => (existsSync(extLog) ? readFileSync(extLog, 'utf8') : '')
 gateDeadline = Date.now() + 60_000
+const extReady = await until(() => extLogText().includes('startup phase=client-plugins'))
+extChild.kill('SIGTERM')
+await waitForProcessExit(extChild)
 assert.ok(
-  await until(() => existsSync(join(extHome, 'profiles', 'node_modules', '@dsh-desktop', 'client-notifications', 'package.json'))),
+  extReady,
   `external DSH_HOME mirrors client plugins (manager.log: ${extLogText().slice(0, 600)})`,
+)
+assert.ok(
+  existsSync(join(extHome, 'profiles', 'node_modules', '@dsh-desktop', 'client-notifications', 'package.json')),
+  'external DSH_HOME mirrors client-notifications',
 )
 assert.ok(
   existsSync(join(extHome, 'profiles', 'node_modules', '@dsh-desktop', 'client-preinstalled', 'package.json')),
@@ -502,9 +557,174 @@ for (const pkg of ['@dsh-desktop/client-notifications', '@dsh-desktop/client-pre
   assert.ok(extResolve.resolve(pkg), `external DSH_HOME profile can resolve ${pkg}`)
 }
 assert.match(extLogText(), /external DSH_HOME client plugins mirrored/, 'manager logs the external-home mirror')
-extChild.kill('SIGTERM')
-await new Promise((resolvePromise) => extChild.on('exit', resolvePromise))
+// Mirror hardening: both stale links are moved aside (not followed), their
+// target stays an unbaked fixture, and the real mirror gets the baked copy.
+assert.equal(bakedPortOf(join(extMirrorScope, 'client-notifications', 'client.js')), '61003', 'external mirror must receive the baked live port')
+assert.equal(bakedPortOf(join(extRuntime, 'node_modules', '@dsh-desktop', 'client-notifications', 'client.js')), '61003', 'runtime copy is baked before mirroring')
+assert.equal(readFileSync(join(extFakeResources, 'client-notifications', 'client.js'), 'utf8'), extPlaceholderBefore, 'mirror/quarantine must not write through the stale link target')
+assert.equal(existsSync(extWebScope), false, 'stale web profile @dsh-desktop scope link must be moved aside')
+assert.ok(readdirSync(dirname(extWebScope)).some((e) => e.startsWith('@dsh-desktop.bak-stale-')), 'stale web profile scope backup kept')
+assert.match(extLogText(), /stale profile client plugin scope moved aside/, 'scope-level quarantine is logged')
+assert.ok(logBakEntries(extMirrorScope).some((e) => e.startsWith('client-notifications.bak-stale-')), 'stale mirror-slot link moved aside')
+assert.equal(lstatSync(join(extMirrorScope, 'client-notifications')).isSymbolicLink(), false, 'mirror slot must be a real directory after hardening')
+const extMirrorPkg = extResolve.resolve('@dsh-desktop/client-notifications/package.json')
+assert.ok(normPath(extMirrorPkg).startsWith(normPath(join(extMirrorScope, 'client-notifications'))), 'resolution must land on the baked mirror, not the old web shadow: ' + extMirrorPkg)
 
-console.log('PASS — manager control plane (14 scenarios)')
+// ── scenario 12: 默认 home 的 profile 层遮蔽隔离 + 重启后重烘新桥端口 ──────────
+// 默认 home 下 Node 从 profiles/web 向上解析；web/profile/node_modules 任一层的
+// @dsh-desktop/<shipped> 都会遮蔽 <runtime>/node_modules 的烘焙副本。场景同时验证：
+// (a) 旧 symlink/junction 与旧副本都被改名成 .bak-stale-*、不跟随链接写穿、不误伤
+//     其他包；(b) 第一次启动烘端口 A，第二次启动在同一 runtime 上必须重烘成 B 且不整树重拷。
+async function runFixtureManagerOnce(runtimeDir, port, homeDir = null) {
+  const logPath = join(runtimeDir, 'manager.log')
+  const offset = existsSync(logPath) ? readFileSync(logPath, 'utf8').length : 0
+  let out = ''
+  let err = ''
+  let urlSeen = false
+  const args = [
+    manager,
+    '--runtime-dir', runtimeDir,
+    '--resource-dir', resources,
+    '--patch', join(work, 'patch.yml'),
+    '--bridge-port', String(port),
+    '--cwd', work,
+  ]
+  if (homeDir) args.push('--home', homeDir)
+  const proc = spawn(process.execPath, args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, DSH_DESKTOP_NO_UPDATE: '1' },
+    windowsHide: true,
+  })
+  proc.stdout.on('data', (chunk) => {
+    out += String(chunk)
+    if (out.includes('"t":"url"')) urlSeen = true
+  })
+  proc.stderr.on('data', (chunk) => { err += String(chunk) })
+  const deadline = Date.now() + 30_000
+  let snippet = ''
+  let ready = false
+  while (Date.now() < deadline) {
+    if (existsSync(logPath)) {
+      snippet = readFileSync(logPath, 'utf8').slice(offset)
+      if (urlSeen && snippet.includes('bridge port baked: ' + port) && snippet.includes('startup phase=client-plugins')) {
+        ready = true
+        break
+      }
+    }
+    if (proc.exitCode !== null) break
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 100))
+  }
+  if (!ready) {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try { proc.kill('SIGTERM') } catch { /* ignore */ }
+    }
+    await waitForProcessExit(proc)
+    throw new Error('fixture manager did not reach client-plugins for port ' + port + ': ' + err + ' / ' + out.slice(-500))
+  }
+  proc.kill('SIGTERM')
+  const code = await waitForProcessExit(proc)
+  assert.equal(code, 0, 'fixture manager exits 0 on SIGTERM; stderr=' + err)
+  return snippet
+}
+
+const shadowRuntime = join(work, 'runtime-shadow')
+const shadowDsh = join(shadowRuntime, 'node_modules', '@deepseek-ai', 'dsh')
+mkdirSync(join(shadowDsh, 'lib'), { recursive: true })
+writeFileSync(join(shadowDsh, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.9-test' }))
+writeFileSync(join(shadowDsh, 'lib', 'bin.js'), [
+  "process.stdout.write(JSON.stringify({ t: 'url', url: 'http://127.0.0.1:19997' }) + '\\n')",
+  'setInterval(() => {}, 1000)',
+  '',
+].join('\n'))
+mkdirSync(join(shadowRuntime, 'node_modules', 'pnpm', 'bin'), { recursive: true })
+writeFileSync(join(shadowRuntime, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'), '// pnpm stub\n')
+
+const shadowHome = join(shadowRuntime, 'dsh-home')
+const fakeResources = join(work, 'fake-app-resources')
+writeFakePluginDir(join(fakeResources, 'client-notifications'), '@dsh-desktop/client-notifications')
+const placeholderBefore = readFileSync(join(fakeResources, 'client-notifications', 'client.js'), 'utf8')
+const webScope = join(shadowHome, 'profiles', 'web', 'node_modules', '@dsh-desktop')
+const sharedScope = join(shadowHome, 'profiles', 'node_modules', '@dsh-desktop')
+const homeScope = join(shadowHome, 'node_modules', '@dsh-desktop')
+makeDirLink(join(fakeResources, 'client-notifications'), join(webScope, 'client-notifications'))
+writeFakePluginDir(join(sharedScope, 'client-preinstalled'), '@dsh-desktop/client-preinstalled')
+writeFakePluginDir(join(homeScope, 'client-notifications'), '@dsh-desktop/client-notifications')
+// Unrelated entries must survive both boots untouched.
+mkdirSync(join(webScope, 'keep-me'), { recursive: true })
+writeFileSync(join(webScope, 'keep-me', 'package.json'), JSON.stringify({ name: '@dsh-desktop/keep-me' }))
+mkdirSync(join(shadowHome, 'profiles', 'web', 'node_modules', 'some-user-plugin'), { recursive: true })
+writeFileSync(join(shadowHome, 'profiles', 'web', 'node_modules', 'some-user-plugin', 'package.json'), JSON.stringify({ name: 'some-user-plugin' }))
+
+const firstSnippet = await runFixtureManagerOnce(shadowRuntime, 61011)
+assert.match(firstSnippet, /bridge port baked: 61011/, 'first boot bakes port A')
+assert.match(firstSnippet, /stale profile client plugin moved aside: @dsh-desktop\/client-notifications/, 'web profile symlink shadow moved aside')
+assert.match(firstSnippet, /stale profile client plugin moved aside: @dsh-desktop\/client-preinstalled/, 'shared profile copy shadow moved aside')
+assert.equal(bakedPortOf(join(shadowRuntime, 'node_modules', '@dsh-desktop', 'client-notifications', 'client.js')), '61011', 'runtime client-notifications gets port A')
+assert.ok(existsSync(join(shadowRuntime, 'node_modules', '@dsh-desktop', 'client-preinstalled', 'client.js')), 'runtime client-preinstalled is installed')
+assert.equal(readFileSync(join(fakeResources, 'client-notifications', 'client.js'), 'utf8'), placeholderBefore, 'quarantine must not write through the stale link target')
+assert.equal(existsSync(join(webScope, 'client-notifications')), false, 'web profile shadow is gone from resolution')
+assert.ok(logBakEntries(webScope).some((e) => e.startsWith('client-notifications.bak-stale-')), 'web profile shadow backup kept')
+assert.equal(existsSync(join(sharedScope, 'client-preinstalled')), false, 'shared profile shadow is gone from resolution')
+assert.ok(logBakEntries(sharedScope).some((e) => e.startsWith('client-preinstalled.bak-stale-')), 'shared profile shadow backup kept')
+assert.equal(existsSync(join(homeScope, 'client-notifications')), false, 'home-layer shadow is gone from resolution')
+assert.ok(logBakEntries(homeScope).some((e) => e.startsWith('client-notifications.bak-stale-')), 'home-layer shadow backup kept')
+assert.ok(existsSync(join(webScope, 'keep-me', 'package.json')), 'unrelated @dsh-desktop entry preserved')
+assert.ok(existsSync(join(shadowHome, 'profiles', 'web', 'node_modules', 'some-user-plugin', 'package.json')), 'unrelated third-party plugin preserved')
+assert.equal(existsSync(join(shadowHome, 'profiles', 'web', 'node_modules', '@dsh-desktop', 'client-preinstalled')), false, 'default home must not receive a profile-local shell plugin copy')
+const shadowResolve = createRequire(join(shadowHome, 'profiles', 'web', 'cordis.yml'))
+for (const [pkg, dirName] of [
+  ['@dsh-desktop/client-notifications', 'client-notifications'],
+  ['@dsh-desktop/client-preinstalled', 'client-preinstalled'],
+]) {
+  const resolved = shadowResolve.resolve(pkg + '/package.json')
+  assert.ok(
+    normPath(resolved).startsWith(normPath(join(shadowRuntime, 'node_modules', '@dsh-desktop', dirName))),
+    'default home must resolve ' + pkg + ' to the runtime baked copy, got ' + resolved,
+  )
+}
+
+const secondSnippet = await runFixtureManagerOnce(shadowRuntime, 61012)
+assert.match(secondSnippet, /bridge port baked: 61012/, 'second boot re-bakes port B')
+assert.ok(!secondSnippet.includes('updated client plugin @dsh-desktop/client-notifications'), 'port change should only rewrite client.js, not recopy the plugin tree')
+assert.ok(!secondSnippet.includes('stale profile client plugin'), 'no shadow remains to move on second boot')
+assert.equal(bakedPortOf(join(shadowRuntime, 'node_modules', '@dsh-desktop', 'client-notifications', 'client.js')), '61012', 'runtime client-notifications re-baked from A to B')
+assert.equal(existsSync(join(webScope, 'client-notifications')), false, 'second boot does not recreate the shadow')
+const resolvedAgain = shadowResolve.resolve('@dsh-desktop/client-notifications/package.json')
+assert.ok(
+  normPath(resolvedAgain).startsWith(normPath(join(shadowRuntime, 'node_modules', '@dsh-desktop', 'client-notifications'))),
+  'second boot still resolves to the runtime baked copy: ' + resolvedAgain,
+)
+
+// ── scenario 13: 中间目录为链接时隔离必须跳过，不得穿越移走 runtime 插件 ──
+// 审计补充：lstat 只保证不跟随最终条目；profiles/web 或 profiles 若是链接，
+// 旧实现可能穿过它扫描并改名 runtime/node_modules/@dsh-desktop 自己的烘焙源。
+const guardRuntime = join(work, 'runtime-guard')
+prepareFakeRuntime(guardRuntime, 19997)
+const guardHome = join(guardRuntime, 'dsh-home')
+mkdirSync(join(guardHome, 'profiles'), { recursive: true })
+makeDirLink(guardRuntime, join(guardHome, 'profiles', 'web'))
+const guardSnippet = await runFixtureManagerOnce(guardRuntime, 61013)
+const guardScope = join(guardRuntime, 'node_modules', '@dsh-desktop')
+assert.match(guardSnippet, /profile client plugin shadow scan skipped: .*profiles.web is not a real directory/, 'intermediate-link scan must be skipped for the non-real profiles/web component')
+for (const pkg of ['client-notifications', 'client-preinstalled']) {
+  assert.ok(lstatSync(join(guardScope, pkg)).isDirectory(), 'runtime baked plugin must survive the guarded scan: ' + pkg)
+}
+assert.ok(!readdirSync(guardScope).some((e) => e.includes('.bak-stale-')), 'no runtime backup entries were created')
+
+const mirrorGuardRuntime = join(work, 'runtime-mirror-guard')
+prepareFakeRuntime(mirrorGuardRuntime, 19997)
+const mirrorGuardHome = join(work, 'mirror-guard-home')
+mkdirSync(mirrorGuardHome, { recursive: true })
+makeDirLink(mirrorGuardRuntime, join(mirrorGuardHome, 'profiles'))
+const mirrorGuardSnippet = await runFixtureManagerOnce(mirrorGuardRuntime, 61014, mirrorGuardHome)
+const mirrorGuardScope = join(mirrorGuardRuntime, 'node_modules', '@dsh-desktop')
+assert.match(mirrorGuardSnippet, /external-home client plugin mirror skipped:/, 'mirror through an intermediate link must be skipped with a log')
+for (const pkg of ['client-notifications', 'client-preinstalled']) {
+  assert.ok(lstatSync(join(mirrorGuardScope, pkg)).isDirectory(), 'mirror guard must leave runtime plugins intact: ' + pkg)
+}
+assert.ok(!readdirSync(mirrorGuardScope).some((e) => e.includes('.bak-stale-')), 'mirror guard must not create backups inside runtime scope')
+assert.equal(lstatSync(join(mirrorGuardHome, 'profiles')).isSymbolicLink(), true, 'the fixture intermediate link itself is left untouched')
+
+console.log('PASS — manager control plane (16 scenarios)')
 rmSync(work, { recursive: true, force: true })
 process.exit(0)

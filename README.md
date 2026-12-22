@@ -207,7 +207,7 @@ npm run test:chrome-bootstrap   # 同一条链路的**纯 Node 门禁**（进 `n
                             # 删契约的 `if (rootEl)` 守卫 ⇒ 极早时序变红；删自愈的 observe 注册 ⇒ 自愈变红。
                             # 做不到的：顶栏"真的在视口顶部"、菜单尺寸/滚动条仍归 test:chrome-real（本套件的
                             # getBoundingClientRect 是桩常量，不对几何下结论）
-npm run test:control     # manager 控制面（12 场景，含版本地板闸门）
+npm run test:control     # manager 控制面（16 场景，含版本地板闸门）
 npm run test:proxy       # 内置正向代理（13 场景，含「客户端 RST 不得打死 manager」的回归）
 npm run test:launcher-settings  # 代理设置窗口（6 场景）
 npm run test:shell-chrome       # 壳顶栏契约（菜单 id ↔ ACTIONS ↔ lib.rs 桥/命令）
@@ -392,6 +392,18 @@ dsh 页面以纯远程页面加载，只授予 loopback 权限
 `--home <dir>`（manager CLI 选项，桌面壳不会传）指向 runtime 之外的目录时，manager 会把 `@dsh-desktop/client-*` 镜像到
 `<dir>/profiles/node_modules/@dsh-desktop/`（只动该命名空间）；手工启动 dsh（不经 manager）时
 须自行设 `DSH_HOME=<runtime>/dsh-home`，或把插件放进对应 profile 的解析链。
+
+每次 manager 启动都会把当前桥端口重新烘焙进 `<runtime>/node_modules/@dsh-desktop/*/client.js`
+（端口未变时不写盘）。为防 profile 层的历史链接/旧副本遮蔽烘焙副本，manager 还会检查
+默认 home 的 `profiles/web/node_modules/@dsh-desktop`、`profiles/node_modules/@dsh-desktop` 与
+`node_modules/@dsh-desktop`；`--home` 指向 runtime 之外时只检查
+`<dir>/profiles/web/node_modules/@dsh-desktop`（`<dir>/profiles/node_modules/@dsh-desktop` 是
+manager 维护的镜像层，不按阴影清理，但镜像前会隔离非真实目录/含链接的目标，避免写穿）。
+若 `@dsh-desktop` scope 本身不是真实目录（例如历史链接），整个 scope 改名为 `.bak-stale-*`
+备份；若是真实目录，只把其中**随包分发的同名壳插件**（`@dsh-desktop/<shipped>`；Windows/macOS
+按大小写不敏感匹配）改名为 `.bak-stale-*`（保留备份、不删除、不碰其他包、不跟随最终条目链接）。
+父级目录链（`profiles`、`profiles/web`、`node_modules` 等）里发现符号链接/junction/非目录，或解析后
+落进 runtime `node_modules` 时，跳过该层并记日志，不穿越扫描；改名失败只记日志并继续启动。
 
 **外链能力边界（2026-10-23 起）**：页面（含被注入的第三方内容）**只能交出一个 URL 字符串**，
 "打开哪个程序、传什么参数"这类 shell 执行能力永不下放。壳在 Rust 侧用 `validate_external_url`
