@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
 
+mod alive_gate;
 mod dump_budget;
 mod job_object;
 mod log_rotation;
@@ -26,6 +27,7 @@ mod nav_recovery;
 mod retention;
 mod startup_cleanup;
 mod web_dump;
+use alive_gate::{page_load_policy, AliveBody, AliveGate, PageLoadPolicy};
 use manager_guard::{MgrPhase, ManagerExit, ManagerGuard};
 use nav_recovery::{
     nav_fallback_interval_secs, nav_fallback_terminal_message, nav_fallback_terminal_notice,
@@ -430,10 +432,38 @@ static LAST_MAIN_LOADED: Mutex<Option<String>> = Mutex::new(None);
 /// 约 160 次/秒 `main page load`、单次事故 25,708 行，CPU 打满、连确认窗都渲染不出来
 /// （触发条件：dsh 起不来，例如刚清过缓存或升级失败）。有这份状态才能按退避窗口去重。
 static NAV_GUARD_LAST: Mutex<Option<(String, std::time::Instant, u32)>> = Mutex::new(None);
-/// 页面"真正可用"信号：桥收到 client 的 /alive（= 页面 JS 已运行并回连）。
-/// 只有这个能证明 webview 渲染完成；URL 层/on_page_load 都可能"空转"。
-/// 每次 server-url 事件（新 dsh web 地址）时 reset，由导航兜底驱动重试。
-static CLIENT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 页面"真正可用"信号 + 当前主窗口页 nonce，放在同一把锁里的同一状态中：
+/// 桥收到带正确 nonce 的 /alive（或旧 bundle 的无字段兼容请求）才置 ready；
+/// 新主文档 Started / 新 server-url / 手动 reload / main page 刷新都会轮换或
+/// 作废 nonce 并清 ready，避免旧文档迟到请求误把新页标成可用。
+static ALIVE_GATE: Mutex<AliveGate> = Mutex::new(AliveGate::new());
+
+/// 128-bit per-document nonce. Failure must fail closed (never fall back to a
+/// predictable/time-based value): the caller logs it and invalidates the gate.
+fn new_window_nonce() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| format!("getrandom: {err}"))?;
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+/// Parse `/alive` JSON into the pure gate's body shape. Only wire parsing uses
+/// serde_json; comparison/state transitions live in zero-dependency alive_gate.rs.
+fn parse_alive_body(body: &str) -> AliveBody {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(map)) => match map.get("nonce") {
+            None => AliveBody::Legacy,
+            Some(serde_json::Value::Null) => AliveBody::Null,
+            Some(serde_json::Value::String(nonce)) => AliveBody::Nonce(nonce.clone()),
+            Some(_) => AliveBody::Malformed,
+        },
+        _ => AliveBody::Malformed,
+    }
+}
 /// 导航兜底的**有界**状态机（源码审计 F1，条件性 P1）搬到了零依赖的
 /// src-tauri/src/nav_recovery.rs：纯 std 逻辑在只有 rustc 的机器上也能
 /// rustc --test 跑同一批断言（同 retention.rs 的取舍；Linux 无 gtk/webkit 时
@@ -1778,6 +1808,22 @@ mod bridge_body_limit_tests {
         assert!(clamp_bridge_body_len(Some(&(MAX_BRIDGE_BODY_BYTES + 1).to_string())).is_err());
         assert!(clamp_bridge_body_len(Some("abc")).is_err());
         assert!(clamp_bridge_body_len(Some("-1")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod alive_parse_tests {
+    use super::{parse_alive_body, AliveBody};
+
+    #[test]
+    fn parses_legacy_null_nonce_and_malformed_shapes() {
+        assert_eq!(parse_alive_body(r#"{"loaded":true}"#), AliveBody::Legacy);
+        assert_eq!(parse_alive_body(r#"{"loaded":true,"nonce":null}"#), AliveBody::Null);
+        assert_eq!(parse_alive_body(r#"{"loaded":true,"nonce":"n1"}"#), AliveBody::Nonce("n1".into()));
+        assert_eq!(parse_alive_body(r#"{"nonce":1}"#), AliveBody::Malformed);
+        assert_eq!(parse_alive_body(r#"{"nonce":{}}"#), AliveBody::Malformed);
+        assert_eq!(parse_alive_body("not-json"), AliveBody::Malformed);
+        assert_eq!(parse_alive_body("[]"), AliveBody::Malformed);
     }
 }
 
@@ -3371,13 +3417,28 @@ fn handle_bridge_conn(stream: &mut TcpStream, app: &AppHandle) {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
-            // 页面 JS 已运行：导航兜底以此作为"真正渲染完成"信号。
-            CLIENT_READY.store(true, std::sync::atomic::Ordering::SeqCst);
-            // 启动成功 = 本次升级（若有）已确认可用 → 清掉归因标记（S9）。
-            clear_upgrade_marker(app);
-            log_line(&data, &format!("client-ready (http): {body}"));
-            eprintln!("[dsh-desktop] client-ready (http): {body}");
-            ("200 OK", String::new())
+            // 页面 JS 已运行且（新 bundle）带着本页注入的 nonce：导航兜底以此为
+            // "真正渲染完成"信号。判定与置位在同一把 ALIVE_GATE 锁内完成；返回值
+            // 不含请求 body 或 nonce 值，日志也绝不记录它们。
+            let decision = {
+                let mut gate = ALIVE_GATE.lock().unwrap();
+                gate.handle_alive(parse_alive_body(&body))
+            };
+            if decision.verdict.accepted() {
+                // 启动成功 = 本次升级（若有）已确认可用 → 清掉归因标记（S9）。
+                clear_upgrade_marker(app);
+                let line = format!("client-ready (http): {}", decision.verdict.label());
+                log_line(&data, &line);
+                eprintln!("[dsh-desktop] {line}");
+                ("200 OK", String::new())
+            } else {
+                // 拒绝必须返回非 2xx：新插件据此重试；旧插件不解析响应，200/409
+                // 都能兼容。拒绝日志每页最多记一次，且只含分类标签。
+                if decision.log_rejection {
+                    log_line(&data, &format!("client-ready ignored: {}", decision.verdict.label()));
+                }
+                ("409 Conflict", String::new())
+            }
         }
         ("POST", "/log") => {
             let data = app
@@ -4086,9 +4147,9 @@ fn start_server(app: &AppHandle) -> Result<(), String> {
                             }
                             let _ = handle.emit("server-url", url);
                             *LIVE_DSH_URL.lock().unwrap() = Some(url.to_string());
-                            // 新地址到来：页面可用信号重置，导航兜底会持续驱动
-                            // 到新页面的 /alive 出现（旧 alive 不代表新页面就绪）。
-                            CLIENT_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+                            // 新地址到来：当前页 nonce 与 ready 一起作废，导航兜底会持续
+                            // 驱动到新页面重新注入 nonce 并回连 /alive（旧 alive 不代表新页就绪）。
+                            ALIVE_GATE.lock().unwrap().invalidate();
                             // 新地址 = 新的一轮：清零导航兜底的计数/终态。上一轮终态
                             // 写的 lastError 已在上面清空，这里同步清掉"原文"记录，
                             // 避免以后误清其它故障摘要。
@@ -4360,6 +4421,9 @@ fn bridge_available() -> bool {
 fn refresh_main_page(app: &AppHandle, source: &str) {
     let _ = retry_nav_fallback_impl(app, source);
     MANUAL_REFRESH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // 整页 reload 前先作废旧页 nonce/ready：新页 Started 会生成新 nonce，
+    // 旧文档迟到的 /alive 不能让 reload 期间看起来已就绪。
+    ALIVE_GATE.lock().unwrap().invalidate();
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.reload();
     }
@@ -4440,6 +4504,14 @@ fn is_shell_local_url(u: &tauri::Url) -> bool {
         && u.host_str()
             .map(|h| h == "tauri.localhost" || h.ends_with(".localhost"))
             .unwrap_or(false)
+}
+
+/// dsh 页面只可能是本机回环 http 页。launcher / about:blank 等非 dsh 文档
+/// 不安装 nonce（并清掉旧 nonce），避免旧 bundle 的缺失字段兼容请求在启动页
+/// 阶段误置 ready；新插件只在 dsh 页运行，fail-closed 不受影响。
+fn is_dsh_loopback_page(u: &tauri::Url) -> bool {
+    u.scheme() == "http"
+        && matches!(u.host_str(), Some("127.0.0.1") | Some("localhost") | Some("::1"))
 }
 
 // ── dsh web 鉴权 cookie 清理（2026-09-20「cookie-431」修复）──────────────────
@@ -5765,6 +5837,19 @@ fn inject_shell_chrome(app: &AppHandle) {
     let Some(w) = app.get_webview_window("main") else {
         return;
     };
+    // Per-document nonce：只在 eval 顶层立即赋值，不能等 DOMContentLoaded
+    // （插件可能早于 DOM 就绪发 /alive；延迟会让首轮握手错过）。该赋值独立于
+    // chrome 脚本执行，即使 chrome 自身抛错也不影响 nonce 已安装。
+    let nonce_js = {
+        let gate = ALIVE_GATE.lock().unwrap();
+        match gate.current_nonce() {
+            Some(nonce) => format!(
+                "window.__DSH_SHELL_NONCE__={};",
+                serde_json::to_string(nonce).unwrap_or_else(|_| "null".into())
+            ),
+            None => "window.__DSH_SHELL_NONCE__=null;".into(),
+        }
+    };
     let mut prefix = format!(
         "window.__DSH_SHELL_VERSION__={};window.__DSH_PRODUCT_NAME__={};window.__DSH_BUILD_DATE__={};window.__DSH_TITLEBAR_CONTRACT__={}",
         serde_json::to_string(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| "\"\"".into()),
@@ -5804,7 +5889,7 @@ fn inject_shell_chrome(app: &AppHandle) {
     // 现在：等 DOM 就绪再注入（`readyState==='loading'` ⇒ 挂一次性 DOMContentLoaded），并把 eval 的报错**写进日志**，
     // 让"注入失败"从此可见（静默失败改为响亮失败）。
     let js = format!(
-        "(()=>{{const run=()=>{{{prefix};{SHELL_CHROME}}};\
+        "(()=>{{{nonce_js}const run=()=>{{{prefix};{SHELL_CHROME}}};\
          if(document.readyState==='loading'){{document.addEventListener('DOMContentLoaded',run,{{once:true}})}}else{{run()}}}})()"
     );
     if let Err(err) = w.eval(js) {
@@ -6474,11 +6559,20 @@ pub fn run() {
         // on; see WindowConfig having no icon field in Tauri v2).
         .on_page_load(|webview, payload| {
             if webview.label() == "main" {
+                // Tauri/WebView2 对同一文档发 Started 与 Finished 两次 on_page_load。
+                // 每个文档只在 Started 轮换一次 nonce 并清 ready；Finished 复用同一个
+                // nonce 重新注入（覆盖 Started 注入时机不稳），绝不在 Finished 再轮换，
+                // 也不在 Finished 补建：wry 各后端都会发 Started；若在新 server-url
+                // invalidate 之后给旧文档的 Finished 补 nonce，旧页会重新拿到能力
+                // 并误置 ready。非 dsh 页（launcher/about:blank）只 invalidate，不装 nonce。
+                let page_event = payload.event();
                 let loaded = payload.url().to_string();
+                let is_shell_page = is_shell_local_url(payload.url());
+                let is_dsh_page = is_dsh_loopback_page(payload.url());
                 *LAST_MAIN_LOADED.lock().unwrap() = Some(loaded.clone());
                 // 本地启动页加载完成 = 权威的 LAUNCHER_URL（setup 时可能拿到
                 // about:blank，见那里的注释）。故障后回退导航依赖它。
-                if is_shell_local_url(payload.url()) {
+                if is_shell_page {
                     *LAUNCHER_URL.lock().unwrap() = Some(loaded.clone());
                 }
                 let data = webview
@@ -6486,6 +6580,32 @@ pub fn run() {
                     .path()
                     .app_data_dir()
                     .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let nonce_error = {
+                    let mut gate = ALIVE_GATE.lock().unwrap();
+                    match page_load_policy(
+                        page_event == tauri::webview::PageLoadEvent::Started,
+                        is_dsh_page,
+                    ) {
+                        PageLoadPolicy::Rotate => match new_window_nonce() {
+                            Ok(nonce) => {
+                                gate.begin_page_load(nonce);
+                                None
+                            }
+                            Err(err) => {
+                                gate.invalidate();
+                                Some(err)
+                            }
+                        },
+                        PageLoadPolicy::Invalidate => {
+                            gate.invalidate();
+                            None
+                        }
+                        PageLoadPolicy::Reuse => None,
+                    }
+                };
+                if let Some(err) = nonce_error {
+                    log_line(&data, &format!("alive nonce generation failed: {err}"));
+                }
                 // 只记 origin：页面 URL 的 query 带启动 token，绝不落日志（F14）。
                 log_line(&data, &format!("main page load: {}", redacted_nav_target(&loaded)));
                 inject_shell_chrome(webview.app_handle());
@@ -6662,7 +6782,7 @@ pub fn run() {
                         // 逃逸/停车的目标：启动页 + #nav-recovery（见 helper 注释）。
                         // 每 tick 取一次：启动页 URL 可能在窗口重建后变化。
                         let launcher = launcher_recovery_url();
-                        let ready = CLIENT_READY.load(std::sync::atomic::Ordering::SeqCst);
+                        let ready = ALIVE_GATE.lock().unwrap().is_ready();
                         // 目标可用性探测（2026-12-14 死胡同）：目标进程没起来/不应答时
                         // 导航会创建一个永远 pending 的请求，下一轮 navigate 又把它取消，
                         // 页面永远停在原文档上（线上复现：dsh 健康但页面停在启动页）。

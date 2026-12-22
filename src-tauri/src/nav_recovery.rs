@@ -21,7 +21,7 @@
 //! 的 `NavigationCompleted` 上，回调里报的是 `ICoreWebView2::Source()`（**当前文档**）
 //! —— 失败导航（连接被拒）同样会触发该事件，但 Source 还是上一次的文档，于是
 //! "main page load 一直是旧 URL"。结论：**URL 层不能当就绪证据**，唯一可信的是
-//! 桥收到 `/alive`（`CLIENT_READY`）。
+//! 桥收到本页 nonce 匹配的 `/alive`（`ALIVE_GATE.is_ready()`）。
 //!
 //! 旧实现因此有两个洞：
 //! 1) 兜底只会在同一个 URL 上反复 navigate（3/6/12/24/30s，8 次后终态），从不换
