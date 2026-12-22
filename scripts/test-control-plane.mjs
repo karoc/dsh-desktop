@@ -705,7 +705,7 @@ mkdirSync(join(guardHome, 'profiles'), { recursive: true })
 makeDirLink(guardRuntime, join(guardHome, 'profiles', 'web'))
 const guardSnippet = await runFixtureManagerOnce(guardRuntime, 61013)
 const guardScope = join(guardRuntime, 'node_modules', '@dsh-desktop')
-assert.match(guardSnippet, /profile client plugin shadow scan skipped:/, 'intermediate-link scan must be skipped with a log')
+assert.match(guardSnippet, /profile client plugin shadow scan skipped: .*profiles.web is not a real directory/, 'intermediate-link scan must be skipped for the non-real profiles/web component')
 for (const pkg of ['client-notifications', 'client-preinstalled']) {
   assert.ok(lstatSync(join(guardScope, pkg)).isDirectory(), 'runtime baked plugin must survive the guarded scan: ' + pkg)
 }
