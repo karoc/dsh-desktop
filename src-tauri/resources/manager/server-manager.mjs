@@ -27,7 +27,7 @@
 //   7. on signal, kill the whole dsh tree (taskkill /T /F on Windows).
 
 import { execFile, spawn } from 'node:child_process'
-import { appendFileSync, chmodSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, dirname, delimiter as pathDelimiter, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,7 +35,7 @@ import { promisify } from 'node:util'
 import { createForwardProxy, providerHostsFromProfileDocument, providerHostsFromSettings } from './proxy.mjs'
 import { allowsVersionSwitch, nextUpgradeMarker, upgradeMarkerPath } from './upgrade-marker.mjs'
 import { parsePatchOverlay, planPatchPluginGuard, planPluginGuard, stripPatchPlugins } from './plugin-floor.mjs'
-import { planShellPluginCleanup } from './shell-plugins.mjs'
+import { BAK_STALE_MARK, SHELL_PLUGIN_SCOPE, planShellPluginCleanup } from './shell-plugins.mjs'
 import { bakeBridgePortSource, checkScriptSyntax, normalizeBakedBridgePort } from './bake-port.mjs'
 import {
   decidePatienceExtension, decideWatchdogRestart, PRE_DUMP_PATIENCE_MS, STARTUP_MUTE_MS,
@@ -1286,14 +1286,18 @@ function ensurePlugin(runtimeDir, resourceDir) {
       log(updating ? `updated client plugin ${pkgName}` : `installed client plugin ${pkgName}`)
     }
     // Bake the live bridge port into the served client.js (idempotent: skips
-    // the write when the port is unchanged). sameTree cannot compare the baked
+    // the write when the port is unchanged; re-bakes an older port when the
+    // bridge port changes across restarts). sameTree cannot compare the baked
     // copy byte-for-byte against the placeholder source; ensurePlugin passes a
     // normalizer for exactly this file.
     bakeBridgePort(dest)
     shippedShellPlugins.push(pkgName)
   }
   pruneStaleShellPlugins(runtimeDir, shippedShellPlugins)
-  mirrorClientPluginsForExternalHome(runtimeDir, args.home ?? join(runtimeDir, 'dsh-home'), shippedShellPlugins)
+  const dshHome = resolve(args.home ?? join(runtimeDir, 'dsh-home'))
+  const externalHome = !isPathInsideRuntime(runtimeDir, dshHome)
+  if (externalHome) mirrorClientPluginsForExternalHome(runtimeDir, dshHome, shippedShellPlugins)
+  quarantineProfileClientPluginShadows(runtimeDir, dshHome, shippedShellPlugins, { externalHome })
 }
 
 /**
@@ -1302,16 +1306,34 @@ function ensurePlugin(runtimeDir, resourceDir) {
  * 指向 runtime 之外的目录，那条链就断了，只有 patch overlay 注入的两个客户端
  * 插件会报 Cannot find package。这里仅在该外部 home 的共享解析层
  * <home>/profiles/node_modules/@dsh-desktop 镜像壳自有插件；只动 @dsh-desktop/*，
- * 旧副本按 .bak-stale-* 挪开，不碰用户包或 profile bundles。
+ * 旧副本按 .bak-stale-* 挪开，不碰用户包或 profile bundles。写镜像前把非真实
+ * 目录/含链接的目标先隔离，避免 cpSync/readdir 跟随符号链接写穿到安装目录。
  */
 function mirrorClientPluginsForExternalHome(runtimeDir, dshHome, shipped) {
-  const runtimeRoot = resolve(runtimeDir)
   const homeRoot = resolve(dshHome)
-  const rel = relative(runtimeRoot, homeRoot)
-  const insideRuntime = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
-  if (insideRuntime) return
+  if (isPathInsideRuntime(runtimeDir, homeRoot)) return
   const destScope = join(homeRoot, 'profiles', 'node_modules', '@dsh-desktop')
-  mkdirSync(destScope, { recursive: true })
+  mkdirSync(dirname(destScope), { recursive: true })
+  // `profiles/node_modules` 本身若是 symlink/junction，不跟随写进目标；留日志跳过。
+  const parentStat = lstatOrNull(dirname(destScope))
+  if (!parentStat || !isRealDirectory(parentStat)) {
+    log(`external-home client plugin mirror skipped: ${dirname(destScope)} is not a real directory`)
+    return
+  }
+  const stamp = Date.now()
+  const scopeStat = lstatOrNull(destScope)
+  if (scopeStat && !isRealDirectory(scopeStat)) {
+    try {
+      const dst = movePathAside(destScope, stamp)
+      log(`stale external-home client plugin scope moved aside: ${destScope} -> ${dst}`)
+    } catch (err) {
+      log(`stale external-home client plugin scope move failed (${destScope}): ${err.message}`)
+      return
+    }
+  } else if (!scopeStat) {
+    mkdirSync(destScope, { recursive: true })
+  }
+  if (lstatOrNull(destScope) === null) mkdirSync(destScope, { recursive: true })
   const shippedDirs = new Set()
   for (const pkgName of shipped) {
     const dirName = pkgName.slice('@dsh-desktop/'.length)
@@ -1319,13 +1341,23 @@ function mirrorClientPluginsForExternalHome(runtimeDir, dshHome, shipped) {
     const src = join(runtimeDir, 'node_modules', pkgName)
     if (!existsSync(src)) continue
     const dest = join(destScope, dirName)
-    const updating = existsSync(dest) && !sameTree(src, dest)
-    if (!existsSync(dest) || updating) {
+    const destStat = lstatOrNull(dest)
+    if (destStat && (!isRealDirectory(destStat) || treeHasNonRegularEntry(dest))) {
+      try {
+        const dst = movePathAside(dest, stamp)
+        log(`stale external-home client plugin moved aside: @dsh-desktop/${dirName} -> ${dst}`)
+      } catch (err) {
+        log(`stale external-home client plugin move failed (@dsh-desktop/${dirName}): ${err.message}`)
+        continue
+      }
+    }
+    const destExists = lstatOrNull(dest) !== null
+    const updating = destExists && !sameTree(src, dest)
+    if (!destExists || updating) {
       cpSync(src, dest, { recursive: true })
       log(updating ? `updated external-home client plugin ${pkgName}` : `installed external-home client plugin ${pkgName}`)
     }
   }
-  const stamp = Date.now()
   for (const entry of readdirSync(destScope)) {
     if (entry.includes('.bak-stale-') || shippedDirs.has(entry)) continue
     const dir = join(destScope, entry)
@@ -1338,6 +1370,141 @@ function mirrorClientPluginsForExternalHome(runtimeDir, dshHome, shipped) {
     }
   }
   log(`external DSH_HOME client plugins mirrored: ${shipped.join(', ')} -> ${destScope}`)
+}
+
+function isPathInsideRuntime(runtimeDir, target) {
+  const rel = relative(resolve(runtimeDir), resolve(target))
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+function lstatOrNull(path) {
+  try { return lstatSync(path) } catch (err) {
+    if (err && err.code === 'ENOENT') return null
+    throw err
+  }
+}
+
+function isRealDirectory(stat) {
+  return Boolean(stat) && stat.isDirectory() && !stat.isSymbolicLink()
+}
+
+// 任一符号链接/junction/非普通文件都视为不可安全覆盖的目录树；
+// 避免 readdirRecursive / cpSync 跟随链接写穿到目标（例如旧的 app resources）。
+function treeHasNonRegularEntry(path) {
+  let stat
+  try { stat = lstatSync(path) } catch { return true }
+  if (stat.isSymbolicLink()) return true
+  if (stat.isDirectory()) {
+    let entries
+    try { entries = readdirSync(path) } catch { return true }
+    return entries.some((entry) => treeHasNonRegularEntry(join(path, entry)))
+  }
+  return !stat.isFile()
+}
+
+function nextStalePath(path, stamp) {
+  const base = `${path}${BAK_STALE_MARK}${stamp}`
+  let candidate = base
+  let n = 1
+  while (lstatOrNull(candidate) !== null) candidate = `${base}-${n++}`
+  return candidate
+}
+
+function movePathAside(path, stamp) {
+  const dest = nextStalePath(path, stamp)
+  renameSync(path, dest)
+  return dest
+}
+
+function shippedClientPluginDirNames(shipped) {
+  const dirs = new Set()
+  for (const pkgName of shipped) {
+    if (!pkgName.startsWith(SHELL_PLUGIN_SCOPE)) continue
+    const dirName = pkgName.slice(SHELL_PLUGIN_SCOPE.length)
+    if (dirName && !dirName.includes('/') && !dirName.includes('\\')) dirs.add(dirName)
+  }
+  return dirs
+}
+
+function profileShadowScopes(runtimeDir, homeRoot, externalHome) {
+  const scopes = [join(homeRoot, 'profiles', 'web', 'node_modules')]
+  if (!externalHome) {
+    // Node 的包解析从 web profile 逐级向上；默认 home 下这些层都位于
+    // <runtime>/node_modules（烘焙副本）之前，任何同名壳插件副本都会遮蔽它。
+    scopes.push(join(homeRoot, 'profiles', 'node_modules'), join(homeRoot, 'node_modules'))
+  }
+  const runtimeScope = resolve(runtimeDir, 'node_modules', '@dsh-desktop')
+  const seen = new Set()
+  const out = []
+  for (const scope of scopes) {
+    const atDsh = join(resolve(scope), '@dsh-desktop')
+    // --home 指向 runtime 本身时，<home>/node_modules/@dsh-desktop 就是烘焙源，
+    // 绝不能把自己的运行时副本当阴影移走。
+    if (samePath(atDsh, runtimeScope)) continue
+    const key = process.platform === 'win32' ? atDsh.toLowerCase() : atDsh
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(resolve(scope))
+  }
+  return out
+}
+
+function samePath(a, b) {
+  const left = resolve(a)
+  const right = resolve(b)
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
+}
+
+/**
+ * 默认 home 的 profile 层（profiles/web/node_modules、profiles/node_modules、
+ * node_modules）里若有壳自有同名插件，会优先于 <runtime>/node_modules 的烘焙副本
+ * 被 Node 解析到。历史手工 workaround（如指向 app resources 未烘焙占位符的
+ * junction/symlink）会让壳 WebView 因注入 __DSH_BRIDGE_PORT__ 仍可用、外部浏览器
+ * 却拿不到有效端口。这里只把 shipped 名称的壳自有条目改名为 .bak-stale-*（保留
+ * 备份、不跟随链接、不删除、不碰第三方包）；解析于是自然回落到 runtime 烘焙副本。
+ * 外部 home 只清理 web profile 层：其 profiles/node_modules 是 mirrorClientPlugins...
+ * 自己维护的镜像层。
+ */
+function quarantineProfileClientPluginShadows(runtimeDir, dshHome, shipped, { externalHome }) {
+  const shippedDirs = shippedClientPluginDirNames(shipped)
+  if (shippedDirs.size === 0) return
+  const stamp = Date.now()
+  for (const nodeModulesDir of profileShadowScopes(runtimeDir, resolve(dshHome), externalHome)) {
+    // node_modules 本身不是真实目录（例如被手工指向别处）：不穿越过去改名。
+    const nmStat = lstatOrNull(nodeModulesDir)
+    if (!nmStat) continue
+    if (!isRealDirectory(nmStat)) {
+      log(`profile client plugin shadow scan skipped: ${nodeModulesDir} is not a real directory`)
+      continue
+    }
+    const scopeDir = join(nodeModulesDir, '@dsh-desktop')
+    const scopeStat = lstatOrNull(scopeDir)
+    if (!scopeStat) continue
+    if (!isRealDirectory(scopeStat)) {
+      try {
+        const dst = movePathAside(scopeDir, stamp)
+        log(`stale profile client plugin scope moved aside: ${scopeDir} -> ${dst}`)
+      } catch (err) {
+        log(`stale profile client plugin scope move failed (${scopeDir}): ${err.message}`)
+      }
+      continue
+    }
+    let entries
+    try { entries = readdirSync(scopeDir) } catch (err) {
+      log(`profile client plugin shadow scan failed (${scopeDir}): ${err.message}`)
+      continue
+    }
+    for (const entry of entries) {
+      if (!shippedDirs.has(entry)) continue
+      const entryPath = join(scopeDir, entry)
+      try {
+        const dst = movePathAside(entryPath, stamp)
+        log(`stale profile client plugin moved aside: @dsh-desktop/${entry} (${scopeDir} -> ${dst})`)
+      } catch (err) {
+        log(`stale profile client plugin move failed (@dsh-desktop/${entry} in ${scopeDir}): ${err.message}`)
+      }
+    }
+  }
 }
 
 /**
@@ -1731,9 +1898,12 @@ function bakeBridgePort(dest) {
   if (!args.bridgePort) return
   const p = join(dest, 'client.js')
   const raw = readFileSync(p, 'utf8')
-  // Replace ONLY the quoted literal `'__DSH_BRIDGE_PORT__'` — the unquoted
-  // `globalThis.__DSH_BRIDGE_PORT__` read path must survive (replacing it
-  // produced `globalThis.12345`, a SyntaxError that killed plugin loading).
+  // bakeBridgePortSource normalizes any previously baked fallback port back to
+  // the quoted placeholder and then writes the live port into that literal —
+  // so a changed bridge port rewrites this one file instead of leaving the old
+  // port behind. The unquoted `globalThis.__DSH_BRIDGE_PORT__` read path must
+  // survive (replacing it produced `globalThis.12345`, a SyntaxError that killed
+  // plugin loading).
   const { source: next, changed } = bakeBridgePortSource(raw, args.bridgePort)
   if (!changed) return
   // 2026-10-17（审计遗留①）：**先证明结果是合法脚本，再落盘**。就地改写插件源码一旦写出

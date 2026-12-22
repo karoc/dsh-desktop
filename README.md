@@ -393,6 +393,14 @@ dsh 页面以纯远程页面加载，只授予 loopback 权限
 `<dir>/profiles/node_modules/@dsh-desktop/`（只动该命名空间）；手工启动 dsh（不经 manager）时
 须自行设 `DSH_HOME=<runtime>/dsh-home`，或把插件放进对应 profile 的解析链。
 
+每次 manager 启动都会把当前桥端口重新烘焙进 `<runtime>/node_modules/@dsh-desktop/*/client.js`
+（端口未变时不写盘）。为防 profile 层的历史链接/旧副本遮蔽烘焙副本，manager 还会检查
+`profiles/web/node_modules/@dsh-desktop`、`profiles/node_modules/@dsh-desktop` 与
+`node_modules/@dsh-desktop`：只把其中**随包分发的同名壳插件**（`@dsh-desktop/<shipped>`）
+改名为 `.bak-stale-*` 备份（不跟随符号链接/junction、不删除、不碰其他包；外部 home 的
+`profiles/node_modules/@dsh-desktop` 是 manager 镜像层，不按阴影清理，但镜像前会隔离非真实
+目录/含链接的目标，避免写穿）。
+
 **外链能力边界（2026-10-23 起）**：页面（含被注入的第三方内容）**只能交出一个 URL 字符串**，
 "打开哪个程序、传什么参数"这类 shell 执行能力永不下放。壳在 Rust 侧用 `validate_external_url`
 校验后交系统浏览器（Windows `ShellExecuteW`、Linux `xdg-open`）—— 不经过 `cmd`/shell 拼命令，

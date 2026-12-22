@@ -23,6 +23,8 @@
 //      （R3：`webview-debug` + dev identifier 双重锁，正式版误带 feature 也必须拒绝 env）
 //   ⑫ 往随包资源注入本机 HOME 路径 ⇒ test-no-personal-paths 必须红
 //      （SEC-4：安装包曾把作者本机路径与内部工作区名发给每个用户；该门禁是这条约定的唯一守卫）
+//   ⑬ 桥端口烘焙退回只替换占位符（旧端口不重烘）⇒ test-bake-bridge-port 必须红
+//   ⑭ manager 禁用 profile 层 @dsh-desktop 遮蔽清理 ⇒ test-control-plane 必须红
 //
 // 约定（2026-10-31 起）：新增/修改一个"守行为"的门禁，就同时给这里加一条注入对照；确实不能加（如纯静态
 // 文档门禁），在 PR 里写明理由。没有这一条，门禁本身的可失败性就没人验证。
@@ -295,6 +297,27 @@ const controls = [
     target: 'src-tauri/resources/ui/shell-chrome.js',
     mutate: (s) => s.replace(/r\.dshVersion/g, 'updateInfo.current'),
     suite: 'scripts/test-shell-chrome.mjs',
+  },
+  {
+    // 2026-12-23（card-c6c42f9a）：跨重启旧桥端口不重烘。退回只替换占位符的实现 ⇒ 换端口用例必须红。
+    name: '桥端口烘焙退回只替换占位符（旧端口不重烘）⇒ 烘焙门禁必须红',
+    target: 'scripts/bake-port.mjs',
+    mutate: (s) => s.replace(
+      'const normalized = normalizeBakedBridgePort(raw)',
+      'const normalized = raw // mutation-control: 旧桥端口不再归一化重烘',
+    ),
+    suite: 'scripts/test-bake-bridge-port.mjs',
+  },
+  {
+    // 2026-12-23（card-c6c42f9a）：profile 层旧 @dsh-desktop 符号链接/副本遮蔽 runtime 烘焙副本。
+    // 禁用清理调用 ⇒ scenario 11/12 必须红。
+    name: 'manager 禁用 profile 层 @dsh-desktop 遮蔽清理 ⇒ control-plane 门禁必须红',
+    target: 'scripts/server-manager.mjs',
+    mutate: (s) => s.replace(
+      '  quarantineProfileClientPluginShadows(runtimeDir, dshHome, shippedShellPlugins, { externalHome })',
+      '  // mutation-control: 禁用 profile 层 @dsh-desktop 遮蔽清理',
+    ),
+    suite: 'scripts/test-control-plane.mjs',
   },
 ]
 
