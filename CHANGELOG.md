@@ -21,6 +21,18 @@
 >
 > 详情见 `.agents/notes/implemented/bug-fix/2026-09-08-legacy-uninstaller-name-kill.md`。
 
+## [0.35.7](https://github.com/karoc/dsh-desktop/compare/v0.35.6...v0.35.7) (2026-12-22)
+
+
+### Bug Fixes
+
+* **dsh:** 适配上游 dsh 0.3.0-rc.4（地板 0.3.0-rc.2 → 0.3.0-rc.4） ([#44](https://github.com/karoc/dsh-desktop/issues/44)) ([4c1e47f](https://github.com/karoc/dsh-desktop/commit/4c1e47f0b8e61f961972fb11ecaa614bb34388bc)), closes [#41](https://github.com/karoc/dsh-desktop/issues/41) [#40](https://github.com/karoc/dsh-desktop/issues/40)
+* **manager:** 重烘跨重启桥端口并隔离 profile 层壳插件遮蔽 ([#48](https://github.com/karoc/dsh-desktop/issues/48)) ([e7b16e6](https://github.com/karoc/dsh-desktop/commit/e7b16e6744e5fc42d14f1dafdd94d567affcc830))
+* next-version baseline hardening (rehearse, diagnostics, manager guards) ([#45](https://github.com/karoc/dsh-desktop/issues/45)) ([4e6acac](https://github.com/karoc/dsh-desktop/commit/4e6acacb8c8f2ef4a9ee89865caf2e22b91b0a56))
+* **release:** 发布 PR 增加 diagnostics 版本门禁并收口审计残差 ([#46](https://github.com/karoc/dsh-desktop/issues/46)) ([250f676](https://github.com/karoc/dsh-desktop/commit/250f676144951c09cb5175c4023c369b97595d29))
+* **shell:** show installed dsh version in About even when update check fails ([#42](https://github.com/karoc/dsh-desktop/issues/42)) ([ca88c4c](https://github.com/karoc/dsh-desktop/commit/ca88c4c356fb6a6739e3e6df41ca612ec303694e))
+* **shell:** 用窗口 nonce 绑定 /alive 就绪信号 ([#47](https://github.com/karoc/dsh-desktop/issues/47)) ([145da62](https://github.com/karoc/dsh-desktop/commit/145da627d2f796891c8b0bf05a4db6f712b73100))
+
 ## [0.35.6](https://github.com/karoc/dsh-desktop/compare/v0.35.5...v0.35.6) (2026-12-14)
 
 
